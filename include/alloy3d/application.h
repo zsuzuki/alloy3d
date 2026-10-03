@@ -6,6 +6,7 @@
 #include <alloy3d/render_options.h>
 
 #include <alloy3d/lighting.h>
+#include <alloy3d/sunlight_mask.h>
 #include <alloy3d/model.h>
 #include <alloy3d/model_instance.h>
 #include <alloy3d/model_screen_space.h>
@@ -140,6 +141,11 @@ public:
   }
   // Returns false on unsupported custom contexts; bundled host throws on invalid settings.
   virtual bool SetDirectionalShadow3D(const DirectionalShadow3D &shadow) { return false; }
+  // Upload immutable R8 texels once. Empty texels retain the tile. Default OFF.
+  // A changed light direction disables the tile at render time.
+  virtual bool SetSunlightMask3D(const SunlightMask3D &mask, std::span<const uint8_t> texels = {}) { return false; }
+  // Persistent per-model ground receiver flag, copied at submission. Default false.
+  virtual bool SetModelSunlightReceiver3D(bool receiver) { return false; }
   // Persistent scene state, evaluated at render time like the directional light.
   // Returns false on unsupported contexts. Invalid settings throw without changing state.
   virtual bool SetFog3D(const Fog3D &fog) { return false; }

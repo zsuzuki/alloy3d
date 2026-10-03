@@ -75,6 +75,7 @@ struct MaterialUniforms
   simd_float2 coverage;  // dither interval
   simd_float4 wind;      // direction XZ, strength, time * frequency
   simd_float4 windShape; // base height, inverse height range, placement phase, reserved
+  simd_float4 sunlightReceiver; // x: receives optional ground sunlight tile
 };
 
 struct ModelInstanceUniforms
@@ -137,4 +138,11 @@ struct VertexDataModel3D
   float16x4_t color;
 #endif
   simd_float4 tangent; // xyz tangent, w handedness; w=0 derives a frame from UVs
+};
+
+struct SunlightMaskUniforms {
+ matrix_float4x4 viewToWorld;
+ simd_float4 rect; // minX, minZ, inverse sizeX, inverse sizeZ
+ simd_float4 transition; // centerX, centerZ, inner, outer
+ simd_float4 control; // enabled, edgeFade, reserved, reserved
 };

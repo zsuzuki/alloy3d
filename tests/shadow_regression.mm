@@ -21,6 +21,49 @@ static void Model(Draw3D *draw, MetalModel *model, float x = -.3f, float z = 1, 
             scale:{scale, scale, scale}
             color:{1, 1, 1, alpha}];
 }
+static void TestSunlight(Harness &h,const std::filesystem::path &root) {
+ alloy3d::CameraData camera;camera.buildModelView({0,0,5},{0,0,0},{0,1,0});camera.buildOrthographic(4,1,.1,20);
+ auto receiver=h.Load(root/"single_sided.glb");auto caster=h.Load(root/"single_sided.glb");
+ alloy3d::DirectionalLight3D light;light.direction={.8f,0,-1};light.ambient=.2f;light.diffuse=.8f;[h.draw setDirectionalLight:light];
+ alloy3d::DirectionalShadow3D shadow;shadow.resolution=512;shadow.bounds={{-2,-2,-.2f},{2,2,2}};shadow.depthBias=.002f;
+ [h.draw setDirectionalShadow:shadow];
+ auto scene=[&](bool receives,bool cast){[h.draw setModelSunlightReceiver:receives];Model(h.draw,receiver,0,0,4);[h.draw setModelSunlightReceiver:false];
+  if(cast){[h.draw setModelVisibility:alloy3d::ModelVisibility3D{false,true}];Model(h.draw,caster);[h.draw setModelVisibility:alloy3d::ModelVisibility3D{}];}};
+ auto baseline=h.Run(camera,[&]{scene(true,false);});
+ alloy3d::SunlightMask3D tile;tile.enabled=true;tile.width=tile.height=4;tile.rect={-2,-1,4,2};tile.bakedDirection=light.direction;tile.dynamicCenter={20,20};tile.dynamicInner=4;tile.dynamicOuter=5;tile.edgeFade=.01f;
+ std::vector<uint8_t> texels(16,128);[h.draw setSunlightMask:tile texels:texels];
+ auto masked=h.Run(camera,[&]{scene(true,false);});
+ Check(Red(At(masked,0))<Red(At(baseline,0))-8,"static sunlight mask did not shade receiver");
+ // Finite directions with the same orientation must not depend on their magnitude.
+ tile.bakedDirection = light.direction * 1e20f;
+ [h.draw setSunlightMask:tile texels:{}];
+ Check(masked == h.Run(camera,[&]{scene(true,false);}),
+       "large baked direction disabled sunlight mask");
+ tile.bakedDirection = light.direction;
+ [h.draw setSunlightMask:tile texels:{}];
+ Check(baseline==h.Run(camera,[&]{scene(false,false);}),"sunlight mask affected nonreceiver");
+ auto changed=light;changed.direction={-.8f,0,-1};[h.draw setDirectionalLight:changed];
+ tile.enabled=false;[h.draw setSunlightMask:tile texels:{}];auto changedOff=h.Run(camera,[&]{scene(true,false);});
+ tile.enabled=true;[h.draw setSunlightMask:tile texels:{}];Check(changedOff==h.Run(camera,[&]{scene(true,false);}),"wrong-sun mask was applied");
+ [h.draw setDirectionalLight:light];tile.dynamicCenter={0,0};[h.draw setSunlightMask:tile texels:{}];
+ Check(baseline==h.Run(camera,[&]{scene(true,false);}),"near sunlight tile did not yield to dynamic shadow");
+ tile.dynamicCenter={20,20};tile.rect={-.4f,-1,.8f,2};tile.edgeFade=.1f;[h.draw setSunlightMask:tile texels:{}];
+ auto outside=h.Run(camera,[&]{scene(true,false);});Check(Red(At(outside,1))==Red(At(baseline,1)),"tile shadow leaked outside world bounds");
+ tile.rect={-2,-1,4,2};tile.edgeFade=.01f;[h.draw setSunlightMask:tile texels:{}];shadow.enabled=true;[h.draw setDirectionalShadow:shadow];
+ tile.enabled=false;[h.draw setSunlightMask:tile texels:{}];auto dynamic=h.Run(camera,[&]{scene(true,true);});
+ tile.enabled=true;[h.draw setSunlightMask:tile texels:{}];auto both=h.Run(camera,[&]{scene(true,true);});
+ Check(std::abs(Red(At(dynamic,.5f))-Red(At(both,.5f)))<=2,"static mask doubled a dynamic caster shadow");
+ bool rejected=false;auto bad=tile;bad.dynamicOuter=bad.dynamicInner;
+ try{[h.draw setSunlightMask:bad texels:{}];}catch(const std::invalid_argument &){rejected=true;}
+ Check(rejected,"invalid sunlight transition accepted");Check(both==h.Run(camera,[&]{scene(true,true);}),"invalid mask changed live settings");
+ // Instanced receiver exercises world-coordinate reconstruction and per-draw state.
+ shadow.enabled=false;[h.draw setDirectionalShadow:shadow];
+ auto instances=h.Run(camera,[&]{[h.draw setModelSunlightReceiver:true];std::vector<Instance> p={{{0,0,0},{0,0,0},{4,4,4},{1,1,1,1}}};[h.draw drawModelInstances:receiver instances:p];[h.draw setModelSunlightReceiver:false];});
+ Check(masked==instances,"instanced and individual sunlight receivers differ");
+ tile.enabled=false;[h.draw setSunlightMask:tile texels:{}];[receiver release];[caster release];
+ std::printf("sunlight mask: direction magnitude, wrong sun, bounds, near handoff, dynamic caster, instances, validation passed\n");
+}
+
 static void Test(Harness &h, const std::filesystem::path &root)
 {
   alloy3d::CameraData camera;
@@ -361,6 +404,7 @@ int main(int argc, char **argv)
           Check([h.draw setModelShader:shader parameters:{0, 0, 0, 0}], "shader rejected");
         }
         Test(h, argv[2]);
+        TestSunlight(h, argv[2]);
       }
       [device release];
       return 0;

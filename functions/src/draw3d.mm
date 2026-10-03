@@ -79,6 +79,7 @@ struct DrawModel3D
   simd_float2                       coverage = {0, 1};
   alloy3d::ModelWind3D              wind;
   alloy3d::ModelVisibility3D        visibility;
+  bool                              sunlightReceiver = false;
   float                             softDistance = 0;
   alloy3d::ModelScreenSpace3D       screenSpace;
   NSUInteger                        instanceOffset = 0;
@@ -103,7 +104,7 @@ struct DrawModel3D
         alphaToCoverage(other.alphaToCoverage), normalStrength(other.normalStrength),
         materialDetail(other.materialDetail), transmission(other.transmission),
         coverage(other.coverage), wind(other.wind), visibility(other.visibility),
-        softDistance(other.softDistance), screenSpace(other.screenSpace),
+        softDistance(other.softDistance), sunlightReceiver(other.sunlightReceiver), screenSpace(other.screenSpace),
         instanceOffset(other.instanceOffset), instanceCount(other.instanceCount)
   {
   }
@@ -125,10 +126,11 @@ struct DrawModel3D
     visibility       = source.visibility;
     softDistance     = source.softDistance;
     screenSpace      = source.screenSpace;
+    sunlightReceiver = source.sunlightReceiver;
   }
   bool sameStyle(const DrawModel3D &other) const
   {
-    return screenSpace.refraction == other.screenSpace.refraction &&
+    return sunlightReceiver == other.sunlightReceiver && screenSpace.refraction == other.screenSpace.refraction &&
            screenSpace.refractionPixels == other.screenSpace.refractionPixels &&
            screenSpace.reflection == other.screenSpace.reflection &&
            screenSpace.maxDistance == other.screenSpace.maxDistance &&
@@ -286,6 +288,9 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
   SimpleLock                   primLock_;
   SimpleLock                   planeLock_;
   alloy3d::DirectionalShadow3D shadowSettings_;
+  alloy3d::SunlightMask3D sunlightSettings_;
+  id<MTLTexture> sunlightTexture_;
+  bool modelSunlightReceiver_;
   alloy3d::Fog3D               fogSettings_;
   alloy3d::HemisphereLight3D   hemisphereSettings_;
   alloy3d::HeightFog3D         heightFogSettings_;
@@ -678,6 +683,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
   for (auto pipeline : pipelineStateModelInstances_)
     [pipeline release];
   [whiteTexture_ release];
+  [sunlightTexture_ release];
   [shadowFallback_ release];
   [super dealloc];
 }
@@ -1159,6 +1165,37 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
   diffuseIntensity_ = light.diffuse;
 }
 
+- (void)setModelSunlightReceiver:(bool)receiver { modelSunlightReceiver_ = receiver; }
+- (void)setSunlightMask:(const alloy3d::SunlightMask3D &)settings texels:(std::span<const uint8_t>)texels
+{
+  auto direction = simd_make_double3(settings.bakedDirection.x,
+                                     settings.bakedDirection.y,
+                                     settings.bakedDirection.z);
+  if (!(std::isfinite(settings.rect.x) && std::isfinite(settings.rect.y) && std::isfinite(settings.rect.z) && std::isfinite(settings.rect.w)) || settings.rect.z <= 0 || settings.rect.w <= 0 ||
+      !(std::isfinite(settings.bakedDirection.x) && std::isfinite(settings.bakedDirection.y) && std::isfinite(settings.bakedDirection.z)) || simd_length(direction) < 1e-6f ||
+      !(std::isfinite(settings.dynamicCenter.x) && std::isfinite(settings.dynamicCenter.y)) || !std::isfinite(settings.dynamicInner) ||
+      !std::isfinite(settings.dynamicOuter) || settings.dynamicInner < 0 || settings.dynamicOuter <= settings.dynamicInner ||
+      !std::isfinite(settings.edgeFade) || settings.edgeFade <= 0 ||
+      settings.width > 4096 || settings.height > 4096 ||
+      (settings.enabled && (!settings.width || !settings.height)) ||
+      (!texels.empty() && texels.size() != size_t(settings.width)*settings.height))
+    throw std::invalid_argument("Invalid sunlight mask settings or texel count");
+  if (texels.empty() && settings.enabled && (!sunlightTexture_ || sunlightTexture_.width != settings.width || sunlightTexture_.height != settings.height))
+    throw std::invalid_argument("Sunlight mask requires matching uploaded texels");
+  if (!texels.empty()) {
+    auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:settings.width height:settings.height mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageShaderRead;
+    auto texture = [device_ newTextureWithDescriptor:desc];
+    if (!texture) throw std::bad_alloc();
+    [texture replaceRegion:MTLRegionMake2D(0,0,settings.width,settings.height) mipmapLevel:0 withBytes:texels.data() bytesPerRow:settings.width];
+    [sunlightTexture_ release]; sunlightTexture_ = texture;
+  }
+  direction = simd_normalize(direction);
+  sunlightSettings_ = settings;
+  sunlightSettings_.bakedDirection = simd_make_float3(direction.x, direction.y, direction.z);
+}
+
 - (void)setDirectionalShadow:(const alloy3d::DirectionalShadow3D &)settings
 {
   alloy3d::BuildDirectionalShadowCamera3D(
@@ -1474,6 +1511,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
   drawModelList_.back().visibility       = modelVisibility_;
   drawModelList_.back().softDistance     = softDistance_;
   drawModelList_.back().screenSpace      = screenSpace_;
+  drawModelList_.back().sunlightReceiver = modelSunlightReceiver_;
   drawModelList_.back().coverage         = modelCoverage_;
 }
 
@@ -1515,6 +1553,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
       drawModelList_.back().visibility       = modelVisibility_;
       drawModelList_.back().softDistance     = softDistance_;
       drawModelList_.back().screenSpace      = screenSpace_;
+  drawModelList_.back().sunlightReceiver = modelSunlightReceiver_;
       drawModelList_.back().coverage         = i.coverage;
     }
     return;
@@ -1537,6 +1576,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
     drawModelList_.back().visibility       = modelVisibility_;
     drawModelList_.back().softDistance     = softDistance_;
     drawModelList_.back().screenSpace      = screenSpace_;
+  drawModelList_.back().sunlightReceiver = modelSunlightReceiver_;
   }
   catch (...)
   {
@@ -1652,6 +1692,15 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
       [renderEncoder setCullMode:MTLCullModeNone];
       [self prepareInstances:mdlview];
 
+      SunlightMaskUniforms sunlight{};
+      sunlight.viewToWorld = simd_inverse(mdlview);
+      const auto &tile = sunlightSettings_;
+      sunlight.rect = {tile.rect.x,tile.rect.y,1.f/tile.rect.z,1.f/tile.rect.w};
+      sunlight.transition = {tile.dynamicCenter.x,tile.dynamicCenter.y,tile.dynamicInner,tile.dynamicOuter};
+      const bool matchingSun = simd_dot(tile.bakedDirection,lightDirection_) >= .99999f;
+      sunlight.control = {tile.enabled && sunlightTexture_ && matchingSun ? 1.f : 0.f,tile.edgeFade,0,0};
+      [renderEncoder setFragmentBytes:&sunlight length:sizeof(sunlight) atIndex:7];
+      [renderEncoder setFragmentTexture:sunlightTexture_ ? sunlightTexture_ : whiteTexture_ atIndex:7];
       auto drawPart = [&](const DrawModel3D &dmodel, ModelPart *part, bool blend)
       {
         [renderEncoder setFragmentSamplerState:[self modelSampler:dmodel.maxAnisotropy] atIndex:0];
@@ -1695,6 +1744,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
                                     dmodel.screenSpace.maxDistance};
         material.screenThickness = dmodel.screenSpace.thickness;
         material.coverage        = dmodel.coverage;
+        material.sunlightReceiver = {dmodel.sunlightReceiver ? 1.f : 0.f,0,0,0};
         SetWindUniforms(material, dmodel);
         [renderEncoder setVertexBytes:&material
                                length:sizeof(material)

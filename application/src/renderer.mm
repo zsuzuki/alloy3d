@@ -403,6 +403,11 @@ public:
     return true;
   }
 
+  bool SetSunlightMask3D(const alloy3d::SunlightMask3D &mask, std::span<const uint8_t> texels) override
+  { [draw3d_ setSunlightMask:mask texels:texels]; return true; }
+  bool SetModelSunlightReceiver3D(bool receiver) override
+  { [draw3d_ setModelSunlightReceiver:receiver]; return true; }
+
   void SetLight3D(simd_float3 direction, float ambient, float diffuse) override
   {
     [draw3d_ setLightDirection:direction ambient:ambient diffuse:diffuse];

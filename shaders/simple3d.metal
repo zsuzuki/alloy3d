@@ -135,7 +135,7 @@ vertex v2f modelVert3d(device const VertexDataModel3D *vertexData [[buffer(0)]],
   if ((material.highlight.x > 0 && material.highlight.z != 0 && material.parameters.w == 0) ||
       material.normalMapping.x != 0 || material.transmission.w > 0 || material.softDistance > 0 ||
       material.screenSurface.x > 0 || material.screenSurface.z > 0 ||
-      cameraData.heightFogColorDensity.w > 0)
+      cameraData.heightFogColorDensity.w > 0 || material.sunlightReceiver.x > 0)
 #endif
     o.viewPosition = (cameraData.worldTransform * position).xyz;
   o.normal         = UnitModelNormal(cameraData.worldNormalTransform * normal);
@@ -177,7 +177,7 @@ vertex v2f modelInstanceVert3d(device const VertexDataModel3D     *vertexData [[
   if ((material.highlight.x > 0 && material.highlight.z != 0 && material.parameters.w == 0) ||
       material.normalMapping.x != 0 || material.transmission.w > 0 || material.softDistance > 0 ||
       material.screenSurface.x > 0 || material.screenSurface.z > 0 ||
-      cameraData.heightFogColorDensity.w > 0)
+      cameraData.heightFogColorDensity.w > 0 || material.sunlightReceiver.x > 0)
 #endif
     o.viewPosition = (instance.modelView * position).xyz;
   o.normal         = UnitModelNormal(instance.normalTransform * normal);
@@ -288,7 +288,9 @@ fragment half4 modelFrag3d(
     texture2d<half, access::sample> tex [[texture(0)]], depth2d<float> shadowMap [[texture(1)]],
     sampler colorSampler [[sampler(0)]], texture2d<half> normalMap [[texture(2)]],
     texture2d<half> roughnessMap [[texture(3)]], texture2d<half> occlusionMap [[texture(4)]],
-    texture2d<half> sceneColor [[texture(5)]], texture2d<float> sceneDepth [[texture(6)]]
+    texture2d<half> sceneColor [[texture(5)]], texture2d<float> sceneDepth [[texture(6)]],
+    texture2d<half> sunlightMap [[texture(7)]],
+    constant SunlightMaskUniforms &sunlight [[buffer(7)]]
 #ifdef ALLOY3D_CUSTOM_SURFACE
                                                ,
     constant float4 &parameters [[buffer(6)]]
@@ -404,6 +406,21 @@ fragment half4 modelFrag3d(
   half  diffuse      = half(saturate(dot(n, l)) * saturate(cameraData.lightColorAndDiffuse.w));
   half  shadow =
       unlit ? half(1) : ShadowVisibility(in.shadowPosition, cameraData.shadowParameters, shadowMap);
+  if (!unlit && material.sunlightReceiver.x > 0 && sunlight.control.x > 0) {
+    float2 world = (sunlight.viewToWorld * float4(in.viewPosition,1)).xz;
+    float2 uv = (world - sunlight.rect.xy) * sunlight.rect.zw;
+    if (all(uv >= 0) && all(uv <= 1)) {
+      constexpr sampler maskSampler(address::clamp_to_edge, filter::linear);
+      float staticVisibility = float(sunlightMap.sample(maskSampler,uv).r);
+      float2 metresToEdge = min(uv,1-uv) / sunlight.rect.zw;
+      float edgeWeight = smoothstep(0.f,sunlight.control.y,min(metresToEdge.x,metresToEdge.y));
+      float2 delta = abs(world-sunlight.transition.xy);
+      float farWeight = smoothstep(sunlight.transition.z,sunlight.transition.w,max(delta.x,delta.y));
+      // Two observations of the same sun: never multiply their occlusion.
+      // Dynamic character/leaf shadows remain present throughout the transition.
+      shadow = min(shadow,half(mix(1.f,staticVisibility,farWeight*edgeWeight)));
+    }
+  }
   half3 lightColor = half3(cameraData.lightColorAndDiffuse.xyz);
   half3 litColor =
       unlit ? baseColor.rgb : baseColor.rgb * (ambientColor + diffuse * shadow * lightColor);

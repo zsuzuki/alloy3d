@@ -1,6 +1,7 @@
 //
 // Copyright 2024 Y.Suzuki(wave.suzuki.z@gmail.com)
 //
+#include <alloy3d/sunlight_mask.h>
 #import <MetalKit/MetalKit.h>
 #import <alloy3d/camera.h>
 #include <alloy3d/lighting.h>
@@ -138,6 +139,8 @@ enum class ScenePhase
 - (void)setLightDirection:(simd_float3)direction ambient:(float)ambient diffuse:(float)diffuse;
 - (void)setDirectionalLight:(const alloy3d::DirectionalLight3D &)light;
 - (void)setDirectionalShadow:(const alloy3d::DirectionalShadow3D &)shadow;
+- (void)setSunlightMask:(const alloy3d::SunlightMask3D &)settings texels:(std::span<const uint8_t>)texels;
+- (void)setModelSunlightReceiver:(bool)receiver;
 - (void)setFog:(const alloy3d::Fog3D &)fog;
 - (void)setHemisphereLight:(const alloy3d::HemisphereLight3D &)light;
 // Encode before the color pass, using the same queue, camera and current frame page.
