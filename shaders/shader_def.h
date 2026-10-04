@@ -76,6 +76,8 @@ struct MaterialUniforms
   simd_float4 wind;      // direction XZ, strength, time * frequency
   simd_float4 windShape; // base height, inverse height range, placement phase, reserved
   simd_float4 sunlightReceiver; // x: receives optional ground sunlight tile
+  simd_float4 pbr;              // metallic factor, emissive texture present, reserved
+  simd_float4 emissive;         // linear RGB factor * KHR emissive strength
 };
 
 struct ModelInstanceUniforms

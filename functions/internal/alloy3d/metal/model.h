@@ -16,6 +16,11 @@
 @property(readonly) _Nullable id<MTLTexture> roughnessTexture;
 @property(readonly) _Nullable id<MTLTexture> occlusionTexture;
 @property(readonly) float                    roughness;
+@property(readonly) float                    metallic;
+@property(readonly) simd_float3              emissive;
+@property(readonly) _Nullable id<MTLTexture> emissiveTexture;
+// Static node parity; zero requires per-fragment winding (skinned/degenerate).
+@property(readonly) NSInteger                hardwareCullParity;
 @property(readonly) float                    occlusionStrength;
 @property(readonly) NSUInteger               indexCount;
 @property(readonly) simd_float4              baseColor;

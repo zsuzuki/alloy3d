@@ -29,6 +29,16 @@ namespace
 {
 constexpr float Pi = 3.14159265358979323846f;
 
+MTLCullMode ModelCullMode(ModelPart *part, bool instanced, simd_float3 scale)
+{
+  if (part.doubleSided || instanced || part.hardwareCullParity == 0)
+    return MTLCullModeNone;
+  const float det = scale.x * scale.y * scale.z;
+  if (!std::isfinite(det) || det == 0)
+    return MTLCullModeNone;
+  return (det < 0 ? -1 : 1) * part.hardwareCullParity < 0 ? MTLCullModeFront : MTLCullModeBack;
+}
+
 struct DrawText3D
 {
   Texture    *texture;
@@ -1456,6 +1466,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
         [encoder setVertexBuffer:instanceBuffers_[pageIndex_].buffer()
                           offset:offset * sizeof(ModelInstanceUniforms)
                          atIndex:BufferIndexInstances];
+      [encoder setCullMode:ModelCullMode(part, instanced, draw.scale)];
       [encoder setFragmentSamplerState:[self modelSampler:draw.maxAnisotropy] atIndex:0];
       MaterialUniforms material{
           {float(part.alphaMode), part.alphaCutoff, float(part.doubleSided), float(part.unlit)},
@@ -1705,6 +1716,8 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
       {
         [renderEncoder setFragmentSamplerState:[self modelSampler:dmodel.maxAnisotropy] atIndex:0];
         const bool instanced = dmodel.instanceCount != 0;
+        [renderEncoder setFrontFacingWinding:MTLWindingCounterClockwise];
+        [renderEncoder setCullMode:ModelCullMode(part, instanced, dmodel.scale)];
         const bool coverage =
             part.alphaMode == 1 && dmodel.alphaToCoverage && sampleCount_ > 1 && !blend;
         const int mode     = coverage ? 2 : int(blend);
@@ -1735,6 +1748,8 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
             part.roughness,
             part.occlusionStrength,
             float((part.roughnessTexture ? 1 : 0) | (part.occlusionTexture ? 2 : 0))};
+        material.pbr = {part.metallic, part.emissiveTexture ? 1.f : 0.f, 0, 0};
+        material.emissive = simd_make_float4(part.emissive, 0);
         material.transmission =
             simd_make_float4(dmodel.transmission.color, dmodel.transmission.strength);
         material.softDistance    = blend ? dmodel.softDistance : 0;
@@ -1785,6 +1800,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
         [renderEncoder
             setFragmentTexture:part.occlusionTexture ? part.occlusionTexture : whiteTexture_
                        atIndex:4];
+        [renderEncoder setFragmentTexture:part.emissiveTexture ? part.emissiveTexture : whiteTexture_ atIndex:8];
         [renderEncoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
                                   indexCount:part.indexCount
                                    indexType:MTLIndexTypeUInt32

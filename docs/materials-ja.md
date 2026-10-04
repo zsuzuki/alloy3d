@@ -94,7 +94,7 @@ python3 tools/generate_material_fixtures.py --check
 RGBの変更は[モデルのカスタムシェーダー](custom-shaders-ja.md)に対応しています。
 [簡易ハイライト](highlights-ja.md)でモデル単位にツヤを加えられます。
 [法線マップ](normal-maps-ja.md)で凹凸による陰影に対応します。
-[粗さとAO](surface-detail-ja.md)は選択式の簡易照明として使えます。金属度とIBLは今後の対象です。
+[粗さとAO](surface-detail-ja.md)は選択式の簡易照明として使えます。金属度は同じ設定で有効になり、直接光のGGX反射と拡散抑制に対応します。IBLは未対応です。
 テクスチャは埋め込み画像／TEXCOORD_0／固定repeatに対応します。
 読み込み時に[ミップマップ](mipmaps-ja.md)を生成し、linear＋mip linearで補間します。
 MASKの細部はアルファの平均化により遠景で変化する場合があります。
@@ -105,3 +105,7 @@ MASKの細部はアルファの平均化により遠景で変化する場合が�
 
 `SetTransparentBatching3D(true)` を指定すると、ソート後に連続する同一パーツ・設定をまとめます。
 詳細は[半透明バッチ](transparent-batching-ja.md)を参照してください。
+
+静的な片面パーツは色・影パスでハードウェアカリングします。負のnode/placement変換ではFrontをカリングします。スキン、インスタンス、特異変換は既存のフラグメント判定を維持します。
+
+emissiveFactor/textureとKHR_materials_emissive_strengthはGLBから読み込みます。発光画像はsRGBとして線形化し、線形因子を乗算して照明後・fog前に加算します。KHR_materials_unlitでは発光を適用しません。外部画像、追加UV、KHR_texture_transformはこの材質経路では未対応で診断します。

@@ -13,7 +13,8 @@ struct ModelTransmission3D
 
 struct ModelMaterialDetail3D
 {
-  // Optional lightweight use of glTF roughness and occlusion, not a full PBR model.
+  // Optional glTF metallic/roughness and occlusion. Direct GGX for metals; no IBL.
+  // Disabled preserves the legacy diffuse/highlight response. Emission is always read.
   bool enabled = false;
 };
 

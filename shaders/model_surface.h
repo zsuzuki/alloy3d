@@ -23,6 +23,8 @@ struct ModelSurface
   float  roughness;         // sampled material roughness when detail is enabled, otherwise 1
   float  occlusion;         // sampled ambient occlusion when detail is enabled, otherwise 1
   float3 transmissionColor; // thin-surface backlighting, already included in litColor
+  float  metallic;          // sampled B channel * factor when detail enabled
+  float3 emissive;          // linear emission, already included in litColor
 };
 
 // Optional inputs edited before lighting. Alpha mode, shadow casting and depth are unchanged.
@@ -33,6 +35,7 @@ struct ModelMaterial
   float  roughness;
   float  occlusion;
   float3 emissive;
+  float  metallic; // appended for source compatibility with existing aggregate initializers
 };
 struct ModelMaterialContext
 {

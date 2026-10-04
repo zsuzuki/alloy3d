@@ -133,6 +133,7 @@ vertex v2f modelVert3d(device const VertexDataModel3D *vertexData [[buffer(0)]],
   // Custom surfaces need view position even with highlights disabled or unlit materials.
 #ifndef ALLOY3D_CUSTOM_SURFACE
   if ((material.highlight.x > 0 && material.highlight.z != 0 && material.parameters.w == 0) ||
+      (material.surfaceDetail.x != 0 && material.pbr.x > 0) ||
       material.normalMapping.x != 0 || material.transmission.w > 0 || material.softDistance > 0 ||
       material.screenSurface.x > 0 || material.screenSurface.z > 0 ||
       cameraData.heightFogColorDensity.w > 0 || material.sunlightReceiver.x > 0)
@@ -175,6 +176,7 @@ vertex v2f modelInstanceVert3d(device const VertexDataModel3D     *vertexData [[
   // Custom surfaces need view position even with highlights disabled or unlit materials.
 #ifndef ALLOY3D_CUSTOM_SURFACE
   if ((material.highlight.x > 0 && material.highlight.z != 0 && material.parameters.w == 0) ||
+      (material.surfaceDetail.x != 0 && material.pbr.x > 0) ||
       material.normalMapping.x != 0 || material.transmission.w > 0 || material.softDistance > 0 ||
       material.screenSurface.x > 0 || material.screenSurface.z > 0 ||
       cameraData.heightFogColorDensity.w > 0 || material.sunlightReceiver.x > 0)
@@ -289,7 +291,7 @@ fragment half4 modelFrag3d(
     sampler colorSampler [[sampler(0)]], texture2d<half> normalMap [[texture(2)]],
     texture2d<half> roughnessMap [[texture(3)]], texture2d<half> occlusionMap [[texture(4)]],
     texture2d<half> sceneColor [[texture(5)]], texture2d<float> sceneDepth [[texture(6)]],
-    texture2d<half> sunlightMap [[texture(7)]],
+    texture2d<half> sunlightMap [[texture(7)]], texture2d<half> emissiveMap [[texture(8)]],
     constant SunlightMaskUniforms &sunlight [[buffer(7)]]
 #ifdef ALLOY3D_CUSTOM_SURFACE
                                                ,
@@ -365,21 +367,25 @@ fragment half4 modelFrag3d(
   if (!front)
     n = -n;
   float3 l                 = normalize(-cameraData.lightDirectionAndAmbient.xyz);
-  half3  emissive          = half3(0);
+  // Missing normals use unlit lighting, but only KHR_materials_unlit disables emission.
+  half3  emissive = material.parameters.w != 0 ? half3(0) : half3(material.emissive.rgb) *
+      (material.pbr.y != 0 ? emissiveMap.sample(colorSampler, in.texcoord).rgb : half3(1));
   bool   modifiedRoughness = false;
-  float  roughness = 1, occlusion = 1;
+  float  roughness = 1, occlusion = 1, metallic = 0;
   if (material.surfaceDetail.x != 0 && !unlit)
   {
     uint flags = uint(material.surfaceDetail.w);
     roughness =
         saturate(material.surfaceDetail.y *
                  ((flags & 1) ? float(roughnessMap.sample(colorSampler, in.texcoord).g) : 1.f));
+    metallic = saturate(material.pbr.x *
+        ((flags & 1) ? float(roughnessMap.sample(colorSampler, in.texcoord).b) : 1.f));
     if (flags & 2)
       occlusion = mix(
           1.f, float(occlusionMap.sample(colorSampler, in.texcoord).r), material.surfaceDetail.z);
   }
 #ifdef ALLOY3D_CUSTOM_MATERIAL
-  ModelMaterial        input{float3(baseColor.rgb), n, roughness, occlusion, float3(0)};
+  ModelMaterial        input{float3(baseColor.rgb), n, roughness, occlusion, float3(emissive), metallic};
   ModelMaterialContext context{in.texcoord,
                                in.viewPosition,
                                material.highlight.z != 0 ? UnitModelNormal(-in.viewPosition)
@@ -397,9 +403,11 @@ fragment half4 modelFrag3d(
     modifiedRoughness = result.roughness != roughness;
     roughness         = saturate(result.roughness);
   }
+  if (isfinite(result.metallic))
+    metallic = saturate(result.metallic);
   if (isfinite(result.occlusion))
     occlusion = saturate(result.occlusion);
-  if (all(isfinite(result.emissive)))
+  if (all(isfinite(result.emissive)) && any(result.emissive != input.emissive))
     emissive = half3(clamp(result.emissive, 0.f, 64.f));
 #endif
   half3 ambientColor = EnvironmentAmbient(n, cameraData) * half(occlusion);
@@ -423,7 +431,8 @@ fragment half4 modelFrag3d(
   }
   half3 lightColor = half3(cameraData.lightColorAndDiffuse.xyz);
   half3 litColor =
-      unlit ? baseColor.rgb : baseColor.rgb * (ambientColor + diffuse * shadow * lightColor);
+      unlit ? baseColor.rgb : baseColor.rgb * half(1 - metallic) *
+          (ambientColor + diffuse * shadow * lightColor);
   half3 specularColor     = half3(0);
   half3 transmissionColor = half3(0);
   if (!unlit && material.transmission.w > 0)
@@ -436,7 +445,7 @@ fragment half4 modelFrag3d(
                              saturate(cameraData.lightColorAndDiffuse.w) * float(shadow));
     litColor += transmissionColor;
   }
-  if (!unlit && material.highlight.x > 0 && diffuse > 0 && shadow > 0)
+  if (!unlit && (material.highlight.x > 0 || metallic > 0) && diffuse > 0 && shadow > 0)
   {
     // Orthographic rays are parallel. Perspective rays point toward the camera origin.
     float3 v   = material.highlight.z != 0 ? UnitModelNormal(-in.viewPosition) : float3(0, 0, 1);
@@ -450,7 +459,19 @@ fragment half4 modelFrag3d(
                            : material.highlight.y;
       float specular = material.highlight.x * pow(nh, exponent) *
                        saturate(cameraData.lightColorAndDiffuse.w) * float(shadow);
-      specularColor  = half3(specular) * lightColor;
+      // Preserve legacy dielectric highlights at metallic=0. Metals use GGX/Smith
+      // direct-light reflection, with baseColor as conductor F0; no environment IBL.
+      float nv = max(saturate(dot(n, v)), 1e-4f), nl = saturate(dot(n, l));
+      float vh = saturate(dot(v, sum * rsqrt(h2)));
+      float alpha = max(roughness * roughness, .04f), a2 = alpha * alpha;
+      float denominator = nh * nh * (a2 - 1) + 1;
+      float distribution = a2 / (M_PI_F * denominator * denominator);
+      float geometry = 2 * nv / (nv + sqrt(a2 + (1-a2)*nv*nv)) *
+                       2 * nl / (nl + sqrt(a2 + (1-a2)*nl*nl));
+      float3 fresnel = float3(baseColor.rgb) + (1-float3(baseColor.rgb)) * pow(1-vh, 5.f);
+      float3 conductor = fresnel * (distribution * geometry / (4 * nv)) *
+          saturate(cameraData.lightColorAndDiffuse.w) * float(shadow);
+      specularColor = half3(mix(float3(specular), conductor, metallic)) * lightColor;
       litColor += specularColor;
     }
   }
@@ -475,7 +496,9 @@ fragment half4 modelFrag3d(
                        saturate(cameraData.lightColorAndDiffuse.w),
                        roughness,
                        occlusion,
-                       float3(transmissionColor)};
+                       float3(transmissionColor),
+                       metallic,
+                       float3(emissive)};
   litColor = half3(alloy3dShade(surface, parameters));
 #endif
   half4 output = ApplyFog(half4(litColor, baseColor.a), in.viewDepth, in.viewPosition, cameraData);

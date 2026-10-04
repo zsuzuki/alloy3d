@@ -583,7 +583,9 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
   id<MTLTexture>                                        normalTexture_;
   float                                                 normalScale_;
   id<MTLTexture>                                        roughnessTexture_, occlusionTexture_;
-  float                                                 roughness_, occlusionStrength_;
+  float                                                 roughness_, occlusionStrength_, metallic_;
+  simd_float3                                           emissive_;
+  id<MTLTexture>                                        emissiveTexture_;
   NSUInteger                                            indexCount_;
   simd_float4                                           baseColor_;
   std::vector<simd_float4x4>                            jointMatrices_;
@@ -605,6 +607,9 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
 @synthesize roughnessTexture  = roughnessTexture_;
 @synthesize occlusionTexture  = occlusionTexture_;
 @synthesize roughness         = roughness_;
+@synthesize metallic          = metallic_;
+@synthesize emissive          = emissive_;
+@synthesize emissiveTexture   = emissiveTexture_;
 @synthesize occlusionStrength = occlusionStrength_;
 @synthesize indexCount        = indexCount_;
 @synthesize baseColor         = baseColor_;
@@ -707,6 +712,24 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
                       ? material->pbr_metallic_roughness.roughness_factor
                       : 1.f;
   roughness_    = std::isfinite(roughness_) ? std::clamp(roughness_, 0.f, 1.f) : 1.f;
+  metallic_ = material && material->has_pbr_metallic_roughness
+                  ? material->pbr_metallic_roughness.metallic_factor : 1.f;
+  metallic_ = std::isfinite(metallic_) ? std::clamp(metallic_, 0.f, 1.f) : 1.f;
+  if (material)
+  {
+    const float strength = material->has_emissive_strength
+        ? material->emissive_strength.emissive_strength : 1.f;
+    for (int i = 0; i < 3; ++i)
+    {
+      const float value = material->emissive_factor[i] * strength;
+      emissive_[i] = std::isfinite(value) ? std::max(0.f, value) : 0.f;
+    }
+    const auto &e = material->emissive_texture;
+    if (e.texture && (e.texcoord != 0 || e.has_transform))
+      NSLog(@"Alloy3D emissive textures currently require untransformed TEXCOORD_0");
+    else
+      emissiveTexture_ = LoadEmbeddedTexture(e.texture, device_, true);
+  }
   auto loadData = [&](const cgltf_texture_view &view) -> id<MTLTexture>
   {
     if (!view.texture)
@@ -766,13 +789,24 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
                                    (id<MTLResource>)texture_,
                                    (id<MTLResource>)normalTexture_,
                                    (id<MTLResource>)roughnessTexture_,
-                                   (id<MTLResource>)occlusionTexture_})
+                                   (id<MTLResource>)occlusionTexture_,
+                                   (id<MTLResource>)emissiveTexture_})
     if (resource)
       [resources addObject:resource];
   for (auto buffer : jointMatrixBuffers_)
     if (buffer)
       [resources addObject:buffer];
   return resources;
+}
+
+- (NSInteger)hardwareCullParity
+{
+  // A blended skin can change local orientation, even with positive joint determinants.
+  if (skinIndex_ != NoIndex || jointMatrices_.size() != 1)
+    return 0;
+  const auto &m = jointMatrices_[0];
+  const float det = simd_determinant(simd_matrix(m.columns[0].xyz, m.columns[1].xyz, m.columns[2].xyz));
+  return !std::isfinite(det) || det == 0 ? 0 : (det < 0 ? -1 : 1);
 }
 
 - (simd_float3)sortCenter
@@ -867,6 +901,9 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
     part->roughnessTexture_  = [roughnessTexture_ retain];
     part->occlusionTexture_  = [occlusionTexture_ retain];
     part->roughness_         = roughness_;
+    part->metallic_          = metallic_;
+    part->emissive_          = emissive_;
+    part->emissiveTexture_   = [emissiveTexture_ retain];
     part->occlusionStrength_ = occlusionStrength_;
     part->influenceBounds_   = influenceBounds_;
     part->sortCenter_        = sortCenter_;
@@ -895,6 +932,7 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
   [normalTexture_ release];
   [roughnessTexture_ release];
   [occlusionTexture_ release];
+  [emissiveTexture_ release];
   [super dealloc];
 }
 
