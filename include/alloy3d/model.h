@@ -9,9 +9,17 @@
 #include <simd/vector_make.h>
 #include <string>
 #include <string_view>
+#include <span>
 
 namespace alloy3d
 {
+
+// Absolute model-space node pose, before DrawModel3D placement (not a skin matrix).
+struct RigPoseOverride
+{
+  std::size_t index;
+  simd_float4x4 transform;
+};
 
 class Model
 {
@@ -42,6 +50,13 @@ public:
   virtual std::string RigName(std::size_t index) const = 0;
   virtual int RigIndex(std::string_view name) const = 0;
   virtual bool RigTransform(std::size_t index, simd_float4x4 &transform) const = 0;
+  // Replace the previous correction of the sampled/blended pose. Unspecified
+  // children retain their animation-local transform and follow corrected parents.
+  // Empty input restores the sampled pose; the next animation update also clears
+  // corrections. Changes are per instance and affect skinning, bounds and shadows.
+  // Invalid indices, duplicate nodes or non-finite/non-affine matrices reject the
+  // entire batch without changing the pose. Unsupported implementations return false.
+  virtual bool ApplyRigPoseOverrides(std::span<const RigPoseOverride>) { return false; }
   bool RigPosition(std::size_t index, simd_float3 &position) const
   {
     simd_float4x4 transform{};

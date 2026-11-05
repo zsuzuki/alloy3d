@@ -3,6 +3,7 @@
 //
 #import <MetalKit/MetalKit.h>
 #include <alloy3d/bounds.h>
+#include <alloy3d/model.h>
 #include <simd/vector_types.h>
 
 @interface ModelPart : NSObject
@@ -65,5 +66,6 @@
 - (nonnull NSString *)rigNameAtIndex:(NSUInteger)index;
 - (NSInteger)rigIndexForName:(nonnull NSString *)name;
 - (BOOL)rigTransformAtIndex:(NSUInteger)index transform:(nonnull simd_float4x4 *)transform;
+- (BOOL)applyRigPoseOverrides:(std::span<const alloy3d::RigPoseOverride>)overrides;
 
 @end

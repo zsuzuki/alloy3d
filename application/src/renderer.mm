@@ -176,6 +176,10 @@ public:
   {
     return model_ != nil && [model_ rigTransformAtIndex:index transform:&transform];
   }
+  bool ApplyRigPoseOverrides(std::span<const alloy3d::RigPoseOverride> overrides) override
+  {
+    return model_ != nil && [model_ applyRigPoseOverrides:overrides];
+  }
 
   MetalModel *GetModel() { return model_; }
 };

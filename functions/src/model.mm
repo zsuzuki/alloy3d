@@ -962,6 +962,7 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
                           time:(float)seconds
                           into:(std::vector<PoseData> &)pose;
 - (void)applyPose:(const std::vector<PoseData> &)pose;
+- (void)rebuildWorldPose:(std::span<const alloy3d::RigPoseOverride>)overrides;
 - (void)updatePoseAtTime:(float)seconds;
 
 @end
@@ -1466,10 +1467,21 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
                                 index:(int)index
                                 world:(std::vector<simd_float4x4> &)worldMatrices
                               visited:(std::vector<bool> &)visited
+                            overrides:(std::span<const alloy3d::RigPoseOverride>)overrides
 {
   if (index < 0 || index >= asset_->nodes.size() || visited[index])
   {
     return;
+  }
+
+  for (const auto &override : overrides)
+  {
+    if (override.index == static_cast<size_t>(index))
+    {
+      worldMatrices[index] = override.transform;
+      visited[index] = true;
+      return;
+    }
   }
 
   auto parent = asset_->nodes[index].parent;
@@ -1478,7 +1490,8 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
     [self computeWorldMatricesFromLocal:localMatrices
                                   index:parent
                                   world:worldMatrices
-                                visited:visited];
+                                visited:visited
+                              overrides:overrides];
     worldMatrices[index] = simd_mul(worldMatrices[parent], localMatrices[index]);
   }
   else
@@ -1549,17 +1562,48 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
                            ? pose[i].matrix
                            : MatrixFromTRS(pose[i].translation, pose[i].rotation, pose[i].scale);
   }
+  [self rebuildWorldPose:{}];
+}
+
+- (BOOL)applyRigPoseOverrides:(std::span<const alloy3d::RigPoseOverride>)overrides
+{
+  if (!loaded_ || overrides.size() > asset_->nodes.size())
+    return NO;
+  for (size_t i = 0; i < overrides.size(); ++i)
+  {
+    const auto &entry = overrides[i];
+    if (entry.index >= asset_->nodes.size())
+      return NO;
+    for (size_t j = 0; j < i; ++j)
+      if (overrides[j].index == entry.index)
+        return NO;
+    for (const auto &column : entry.transform.columns)
+      for (int k = 0; k < 4; ++k)
+        if (!std::isfinite(column[k]))
+          return NO;
+    if (entry.transform.columns[0].w != 0 || entry.transform.columns[1].w != 0 ||
+        entry.transform.columns[2].w != 0 || entry.transform.columns[3].w != 1)
+      return NO;
+  }
+  [self rebuildWorldPose:overrides];
+  return YES;
+}
+
+- (void)rebuildWorldPose:(std::span<const alloy3d::RigPoseOverride>)overrides
+{
+  const auto &localMatrices = localMatrices_;
 
   auto &worldMatrices = currentWorldMatrices_;
   auto &visited       = visited_;
   std::fill(worldMatrices.begin(), worldMatrices.end(), matrix_identity_float4x4);
   std::fill(visited.begin(), visited.end(), false);
-  for (size_t i = 0; i < pose.size(); i++)
+  for (size_t i = 0; i < localMatrices.size(); i++)
   {
     [self computeWorldMatricesFromLocal:localMatrices
                                   index:static_cast<int>(i)
                                   world:worldMatrices
-                                visited:visited];
+                                visited:visited
+                              overrides:overrides];
   }
 
   for (ModelPart *part in parts_)
