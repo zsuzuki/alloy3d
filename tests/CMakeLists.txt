@@ -310,3 +310,53 @@ target_link_libraries(alloy3d_open_world_navigation PRIVATE Alloy3D::application
 add_dependencies(alloy3d_open_world_navigation alloy3d_open_world_assets)
 add_test(NAME open_world_navigation COMMAND alloy3d_open_world_navigation ${OPEN_WORLD_ASSETS})
 set_tests_properties(open_world_navigation PROPERTIES TIMEOUT 20)
+
+add_executable(alloy3d_bake_ibl ../tools/bake_ibl.cpp)
+set(IBL_FIXTURES "${CMAKE_BINARY_DIR}/ibl-fixtures")
+add_custom_command(OUTPUT "${IBL_FIXTURES}/white.ibl" "${IBL_FIXTURES}/red.ibl" "${IBL_FIXTURES}/directional.ibl"
+ COMMAND ${CMAKE_COMMAND} -E make_directory "${IBL_FIXTURES}"
+ COMMAND alloy3d_bake_ibl "${IBL_FIXTURES}/white.ibl" white 16
+ COMMAND alloy3d_bake_ibl "${IBL_FIXTURES}/red.ibl" red 16
+ COMMAND alloy3d_bake_ibl "${IBL_FIXTURES}/directional.ibl" directional 64
+ DEPENDS alloy3d_bake_ibl)
+add_custom_target(alloy3d_ibl_fixtures DEPENDS "${IBL_FIXTURES}/white.ibl" "${IBL_FIXTURES}/red.ibl" "${IBL_FIXTURES}/directional.ibl")
+add_executable(alloy3d_ibl_regression ibl_regression.mm)
+target_include_directories(alloy3d_ibl_regression PRIVATE ../functions/internal)
+target_link_libraries(alloy3d_ibl_regression PRIVATE Alloy3D::application)
+add_dependencies(alloy3d_ibl_regression shaders alloy3d_ibl_fixtures)
+add_test(NAME ibl_regression COMMAND alloy3d_ibl_regression ${CMAKE_BINARY_DIR}/shaders/shaders.metallib ${CMAKE_SOURCE_DIR}/assets/tests/pbr ${IBL_FIXTURES})
+set_tests_properties(ibl_regression PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77)
+
+add_executable(alloy3d_background_regression background_regression.mm)
+target_include_directories(alloy3d_background_regression PRIVATE ../functions/internal)
+target_link_libraries(alloy3d_background_regression PRIVATE Alloy3D::application)
+add_dependencies(alloy3d_background_regression shaders)
+add_test(NAME background_regression COMMAND alloy3d_background_regression ${CMAKE_BINARY_DIR}/shaders/shaders.metallib ${CMAKE_SOURCE_DIR}/assets/tests/materials)
+set_tests_properties(background_regression PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77)
+
+add_executable(alloy3d_ui_order_regression ui_order_regression.mm)
+target_include_directories(alloy3d_ui_order_regression PRIVATE ../functions/internal)
+target_link_libraries(alloy3d_ui_order_regression PRIVATE Alloy3D::application)
+add_dependencies(alloy3d_ui_order_regression shaders)
+add_test(NAME ui_order_regression COMMAND alloy3d_ui_order_regression
+  ${CMAKE_BINARY_DIR}/shaders/shaders.metallib)
+set_tests_properties(ui_order_regression PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77)
+
+add_executable(alloy3d_external_texture_regression external_texture_regression.mm)
+target_include_directories(alloy3d_external_texture_regression PRIVATE ../functions/internal)
+target_link_libraries(alloy3d_external_texture_regression PRIVATE Alloy3D::application)
+add_dependencies(alloy3d_external_texture_regression shaders)
+set(EXTERNAL_TEXTURE_FIXTURES "${CMAKE_BINARY_DIR}/external-texture-fixtures")
+add_custom_command(OUTPUT "${EXTERNAL_TEXTURE_FIXTURES}/assets/models/chunks/detail/shared_external.glb"
+  COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/tools/generate_external_texture_fixtures.py"
+    "${CMAKE_SOURCE_DIR}/assets/tests" "${EXTERNAL_TEXTURE_FIXTURES}"
+  DEPENDS "${CMAKE_SOURCE_DIR}/tools/generate_external_texture_fixtures.py"
+    "${CMAKE_SOURCE_DIR}/assets/tests/pbr/shared_texture.glb"
+    "${CMAKE_SOURCE_DIR}/assets/tests/pbr/packed.glb"
+    "${CMAKE_SOURCE_DIR}/assets/tests/normals/tilted.glb"
+    "${CMAKE_SOURCE_DIR}/assets/tests/normals/mirrored_uv.glb" VERBATIM)
+add_custom_target(alloy3d_external_texture_fixtures DEPENDS "${EXTERNAL_TEXTURE_FIXTURES}/assets/models/chunks/detail/shared_external.glb")
+add_dependencies(alloy3d_external_texture_regression alloy3d_external_texture_fixtures)
+add_test(NAME external_texture_regression COMMAND alloy3d_external_texture_regression
+  ${CMAKE_BINARY_DIR}/shaders/shaders.metallib ${EXTERNAL_TEXTURE_FIXTURES})
+set_tests_properties(external_texture_regression PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77 TIMEOUT 90)

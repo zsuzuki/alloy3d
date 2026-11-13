@@ -1,6 +1,7 @@
 #pragma once
 #include <alloy3d/bounds.h>
 #include <cstdint>
+#include <string>
 
 namespace alloy3d
 {
@@ -13,9 +14,18 @@ struct ModelTransmission3D
 
 struct ModelMaterialDetail3D
 {
-  // Optional glTF metallic/roughness and occlusion. Direct GGX for metals; no IBL.
+  // Optional glTF metallic/roughness and occlusion. Direct GGX for metals; optional global IBL.
   // Disabled preserves the legacy diffuse/highlight response. Emission is always read.
   bool enabled = false;
+};
+
+struct ImageBasedLight3D
+{
+  bool enabled = false;
+  // Absolute or bundle-relative baked .ibl path. See docs/image_based_light.md.
+  std::string environment;
+  float intensity = 1; // Finite [0,16], linear radiance multiplier.
+  float rotation = 0; // Finite yaw in radians, about world +Y.
 };
 
 struct ModelHighlight3D

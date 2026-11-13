@@ -34,6 +34,14 @@ struct DrawString
 };
 using DrawStringPtr = std::shared_ptr<DrawString>;
 
+enum class DrawKind { Fill, Line, Sprite, Text };
+struct DrawCommand
+{
+  DrawKind kind;
+  int priority;
+  NSUInteger start, count;
+};
+
 simd_float2 minPoint(simd_float2 a, simd_float2 b)
 {
   return simd_make_float2(std::min(a.x, b.x), std::min(a.y, b.y));
@@ -131,9 +139,35 @@ std::vector<simd_float2> roundRectPoints(simd_float2 from, simd_float2 to, float
 
   // sprite
   NSMutableArray<MetalSprite *> *spriteList;
+  std::vector<DrawCommand> commands_;
+  std::vector<id<MTLTexture>> quadTextures_;
+  int drawPriority_;
+  bool orderedDraws_;
 }
 
 @synthesize screenSize;
+
+- (void)setDrawPriority:(int)priority
+{
+  drawPriority_ = priority;
+  orderedDraws_ = true;
+}
+
+- (void)recordDraw:(DrawKind)kind start:(NSUInteger)start count:(NSUInteger)count
+{
+  // Only combine adjacent submissions, so alternating UI elements stay stable.
+  if (!commands_.empty())
+  {
+    auto &last = commands_.back();
+    if ((kind == DrawKind::Fill || kind == DrawKind::Line) && last.kind == kind &&
+        last.priority == drawPriority_ && last.start + last.count == start)
+    {
+      last.count += count;
+      return;
+    }
+  }
+  commands_.push_back({kind, drawPriority_, start, count});
+}
 
 - (CGFloat)P:(CGFloat)num
 {
@@ -145,6 +179,7 @@ std::vector<simd_float2> roundRectPoints(simd_float2 from, simd_float2 to, float
   SimpleGuard guard(primLock_);
   auto *vtx2d = vertices_[pageIndex_].append(device_, nbPrimitives_, 2);
   nbPrimitives_ += 2;
+  [self recordDraw:DrawKind::Line start:nbPrimitives_ - (2) count:(2)];
 
   auto col16        = vcvt_f16_f32(color);
   vtx2d[0].position = from * contentScale_;
@@ -158,6 +193,7 @@ std::vector<simd_float2> roundRectPoints(simd_float2 from, simd_float2 to, float
   SimpleGuard guard(primLock_);
   auto *vtx2d = vertices_[pageIndex_].append(device_, nbPrimitives_, 8);
   nbPrimitives_ += 8;
+  [self recordDraw:DrawKind::Line start:nbPrimitives_ - (8) count:(8)];
 
   from *= contentScale_;
   to *= contentScale_;
@@ -196,6 +232,7 @@ std::vector<simd_float2> roundRectPoints(simd_float2 from, simd_float2 to, float
   SimpleGuard guard(primLock_);
   auto *vtx2d = vertices_[pageIndex_].append(device_, nbPrimitives_, points.size() * 2);
   nbPrimitives_ += points.size() * 2;
+  [self recordDraw:DrawKind::Line start:nbPrimitives_ - (points.size() * 2) count:(points.size() * 2)];
 
   auto col16 = vcvt_f16_f32(color);
   for (size_t idx = 0; idx < points.size(); idx++)
@@ -224,6 +261,7 @@ std::vector<simd_float2> roundRectPoints(simd_float2 from, simd_float2 to, float
   SimpleGuard guard(primLock_);
   auto *vtx2d = vertices_[pageIndex_].append(device_, nbPrimitives_, static_cast<NSUInteger>(sides) * 2);
   nbPrimitives_ += static_cast<NSUInteger>(sides) * 2;
+  [self recordDraw:DrawKind::Line start:nbPrimitives_ - (static_cast<NSUInteger>(sides) * 2) count:(static_cast<NSUInteger>(sides) * 2)];
 
   auto col16 = vcvt_f16_f32(color);
 
@@ -249,6 +287,7 @@ std::vector<simd_float2> roundRectPoints(simd_float2 from, simd_float2 to, float
   SimpleGuard guard(fillLock_);
   auto *vtx2d = fillVertices_[pageIndex_].append(device_, nbFillPrimitives_, 6);
   nbFillPrimitives_ += 6;
+  [self recordDraw:DrawKind::Fill start:nbFillPrimitives_ - (6) count:(6)];
 
   from *= contentScale_;
   to *= contentScale_;
@@ -283,6 +322,7 @@ std::vector<simd_float2> roundRectPoints(simd_float2 from, simd_float2 to, float
   SimpleGuard guard(fillLock_);
   auto *vtx2d = fillVertices_[pageIndex_].append(device_, nbFillPrimitives_, points.size() * 3);
   nbFillPrimitives_ += points.size() * 3;
+  [self recordDraw:DrawKind::Fill start:nbFillPrimitives_ - (points.size() * 3) count:(points.size() * 3)];
 
   auto minPos = minPoint(from, to);
   auto maxPos = maxPoint(from, to);
@@ -316,6 +356,7 @@ std::vector<simd_float2> roundRectPoints(simd_float2 from, simd_float2 to, float
   SimpleGuard guard(fillLock_);
   auto *vtx2d = fillVertices_[pageIndex_].append(device_, nbFillPrimitives_, static_cast<NSUInteger>(sides) * 3);
   nbFillPrimitives_ += static_cast<NSUInteger>(sides) * 3;
+  [self recordDraw:DrawKind::Fill start:nbFillPrimitives_ - (static_cast<NSUInteger>(sides) * 3) count:(static_cast<NSUInteger>(sides) * 3)];
 
   auto col16 = vcvt_f16_f32(color);
 
@@ -390,6 +431,7 @@ std::vector<simd_float2> roundRectPoints(simd_float2 from, simd_float2 to, float
                dstr->pos_[1]    = simd_make_float2(x1, y1);
                dstr->pos_[2]    = simd_make_float2(x2, y2);
                dstr->pos_[3]    = simd_make_float2(x1, y2);
+               [self recordDraw:DrawKind::Text start:drawStringList.size() count:4];
                drawStringList.push_back(dstr);
              }];
 }
@@ -474,6 +516,8 @@ std::vector<simd_float2> roundRectPoints(simd_float2 from, simd_float2 to, float
     sampleCount_   = view.sampleCount;
     contentScale_  = [[NSScreen mainScreen] backingScaleFactor];
     pageIndex_     = 0;
+    drawPriority_  = 0;
+    orderedDraws_  = false;
     nbPrimitives_  = 0;
     spriteList     = [[NSMutableArray alloc] init];
     if ([self initializePipeline:library] == NO)
@@ -522,9 +566,12 @@ std::vector<simd_float2> roundRectPoints(simd_float2 from, simd_float2 to, float
     throw std::length_error("Alloy3D 2D text exceeds device capacity");
   textVtx_[pageIndex_].append(device_, 0, quads * 4);
   auto textVtx = textVtx_[pageIndex_].buffer();
+  quadTextures_.clear();
+  quadTextures_.reserve(quads);
   __block NSUInteger vtxCount = 0;
   [spriteList
       enumerateObjectsUsingBlock:^(MetalSprite *_Nonnull obj, NSUInteger idx, BOOL *_Nonnull stop) {
+        quadTextures_.push_back(obj.texObj);
         auto  poslist = [obj update];
         auto *sprvtx  = (VertexDataPrim2D *)textVtx.contents + vtxCount;
         for (int i = 0; i < 4; i++)
@@ -536,6 +583,7 @@ std::vector<simd_float2> roundRectPoints(simd_float2 from, simd_float2 to, float
       }];
   for (auto dstr : drawStringList)
   {
+    quadTextures_.push_back(dstr->stringTex_.object);
     auto *vtx2d = (VertexDataPrim2D *)textVtx.contents + vtxCount;
     for (int i = 0; i < 4; i++)
     {
@@ -564,8 +612,48 @@ std::vector<simd_float2> roundRectPoints(simd_float2 from, simd_float2 to, float
     [renderEncoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:vtxCount vertexCount:4];
     vtxCount += 4;
   }
-  drawStringList.swap(drawStringListBack);
-  drawStringList.clear();
+}
+
+- (void)drawOrdered:(id<MTLRenderCommandEncoder>)renderEncoder
+{
+  [self setupDrawText];
+  std::stable_sort(commands_.begin(), commands_.end(), [](const auto &a, const auto &b) {
+    return a.priority < b.priority;
+  });
+  [renderEncoder setVertexBuffer:uniformBuffer_[pageIndex_] offset:0 atIndex:1];
+  [renderEncoder setFragmentBuffer:uniformBuffer_[pageIndex_] offset:0 atIndex:1];
+  for (size_t i = 0; i < commands_.size(); ++i)
+  {
+    const auto &command = commands_[i];
+    if (command.kind == DrawKind::Fill || command.kind == DrawKind::Line)
+    {
+      auto count = command.count;
+      while (i + 1 < commands_.size())
+      {
+        const auto &next = commands_[i + 1];
+        if (next.kind != command.kind || next.priority != command.priority ||
+            next.start != command.start + count) break;
+        count += next.count;
+        ++i;
+      }
+      [renderEncoder setRenderPipelineState:pipelineStatePrim_];
+      auto buffer = command.kind == DrawKind::Fill ? fillVertices_[pageIndex_].buffer()
+                                                   : vertices_[pageIndex_].buffer();
+      [renderEncoder setVertexBuffer:buffer offset:0 atIndex:0];
+      [renderEncoder drawPrimitives:command.kind == DrawKind::Fill ? MTLPrimitiveTypeTriangle
+                                                                  : MTLPrimitiveTypeLine
+                        vertexStart:command.start vertexCount:count];
+    }
+    else
+    {
+      const auto quad = command.kind == DrawKind::Sprite ? command.start
+                                                         : [spriteList count] + command.start;
+      [renderEncoder setRenderPipelineState:pipelineStateText_];
+      [renderEncoder setVertexBuffer:textVtx_[pageIndex_].buffer() offset:0 atIndex:0];
+      [renderEncoder setFragmentTexture:quadTextures_[quad] atIndex:TextureIndexColor];
+      [renderEncoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:quad * 4 vertexCount:4];
+    }
+  }
 }
 
 // 描画
@@ -579,6 +667,12 @@ std::vector<simd_float2> roundRectPoints(simd_float2 from, simd_float2 to, float
 
   [renderEncoder setDepthStencilState:depthState_];
 
+  if (orderedDraws_)
+  {
+    [self drawOrdered:renderEncoder];
+  }
+  else
+  {
   if (nbPrimitives_ > 0 || nbFillPrimitives_ > 0)
   {
     [renderEncoder setRenderPipelineState:pipelineStatePrim_];
@@ -619,6 +713,14 @@ std::vector<simd_float2> roundRectPoints(simd_float2 from, simd_float2 to, float
   [self setupDrawText];
   [renderEncoder setVertexBuffer:textVtx_[pageIndex_].buffer() offset:0 atIndex:0];
   [self drawText:renderEncoder];
+  }
+  nbPrimitives_ = nbFillPrimitives_ = 0;
+  commands_.clear();
+  quadTextures_.clear();
+  drawPriority_ = 0;
+  orderedDraws_ = false;
+  drawStringList.swap(drawStringListBack);
+  drawStringList.clear();
 
   [renderEncoder popDebugGroup];
 
@@ -681,6 +783,7 @@ std::vector<simd_float2> roundRectPoints(simd_float2 from, simd_float2 to, float
 //
 - (void)drawSprite:(MetalSprite *)sprite
 {
+  [self recordDraw:DrawKind::Sprite start:[spriteList count] count:4];
   [spriteList addObject:sprite];
 }
 
@@ -689,6 +792,10 @@ std::vector<simd_float2> roundRectPoints(simd_float2 from, simd_float2 to, float
 {
   nbPrimitives_ = 0;
   nbFillPrimitives_ = 0;
+  commands_.clear();
+  quadTextures_.clear();
+  drawPriority_ = 0;
+  orderedDraws_ = false;
   drawStringList.clear();
   drawStringListBack.clear();
   [spriteList removeAllObjects];

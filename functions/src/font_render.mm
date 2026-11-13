@@ -134,8 +134,9 @@
 {
   [font_ release];
   font_ = [[NSFont fontWithName:fontName_ size:size_] retain];
+  // Cache keys already include font, size and color. Keep other styles in
+  // the bounded LRU so a multi-style HUD can reuse them on the next frame.
   [self clearAttribute];
-  [self clearRenderCache];
 }
 
 //
@@ -186,8 +187,9 @@
 
   [color_ release];
   color_ = [[NSColor colorWithRed:red green:green blue:blue alpha:alpha] retain];
+  // Cache keys already include font, size and color. Keep other styles in
+  // the bounded LRU so a multi-style HUD can reuse them on the next frame.
   [self clearAttribute];
-  [self clearRenderCache];
 }
 
 - (nonnull NSString *)CacheKey:(nonnull NSString *)message

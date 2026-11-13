@@ -257,6 +257,12 @@ public:
     [draw2d_ setTextFontColorRed:red green:green blue:blue alpha:alpha];
   }
 
+  bool SetDrawPriority2D(int priority) override
+  {
+    [draw2d_ setDrawPriority:priority];
+    return true;
+  }
+
   void DrawLine(simd_float2 from, simd_float2 to, simd_float4 color) override
   {
     [draw2d_ drawLine:from to:to color:color];
@@ -371,6 +377,11 @@ public:
     [draw3d_ setModelVisibility:visibility];
     return true;
   }
+  bool SetBackgroundProjection3D(const alloy3d::BackgroundProjection3D &projection) override
+  {
+    [draw3d_ setBackgroundProjection:projection];
+    return true;
+  }
   bool SetModelWind3D(const alloy3d::ModelWind3D &wind) override
   {
     [draw3d_ setModelWind:wind];
@@ -420,6 +431,11 @@ public:
   bool SetFog3D(const alloy3d::Fog3D &fog) override
   {
     [draw3d_ setFog:fog];
+    return true;
+  }
+  bool SetImageBasedLight3D(const alloy3d::ImageBasedLight3D &light) override
+  {
+    [draw3d_ setImageBasedLight:light];
     return true;
   }
   bool SetHemisphereLight3D(const alloy3d::HemisphereLight3D &light) override
@@ -813,6 +829,33 @@ public:
   {
     [draw3d_ encodeShadowMap:commandBuffer camera:&camera_];
     auto scenePass = post_ ? post_->begin(renderPassDescriptor, postPage_) : renderPassDescriptor;
+    if ([draw3d_ hasBackground])
+    {
+      // Preserve multisample color across passes; foreground starts with fresh depth.
+      // This reuses the normal attachments and adds no full-resolution textures.
+      MTLRenderPassDescriptor *backgroundPass = [[scenePass copy] autorelease];
+      backgroundPass.colorAttachments[0].storeAction = MTLStoreActionStore;
+      backgroundPass.colorAttachments[0].resolveTexture = nil;
+      backgroundPass.depthAttachment.storeAction = MTLStoreActionDontCare;
+      backgroundPass.stencilAttachment.storeAction = MTLStoreActionDontCare;
+      auto encoder = [commandBuffer renderCommandEncoderWithDescriptor:backgroundPass];
+      if (!encoder)
+      {
+        [draw2d_ discardFrame];
+        [draw3d_ discardFrame];
+        [commandBuffer commit];
+        return;
+      }
+      encoder.label = @"Background";
+      auto backgroundCamera = [draw3d_ backgroundCamera:camera_];
+      [draw3d_ render:encoder camera:&backgroundCamera phase:ScenePhase::Background];
+      [encoder endEncoding];
+      scenePass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+      scenePass.depthAttachment.loadAction = MTLLoadActionClear;
+      scenePass.stencilAttachment.loadAction = MTLLoadActionClear;
+      scenePass.depthAttachment.clearDepth = 1;
+      scenePass.stencilAttachment.clearStencil = 0;
+    }
     auto renderEncoder = [commandBuffer renderCommandEncoderWithDescriptor:scenePass];
     if (renderEncoder == nil)
     {

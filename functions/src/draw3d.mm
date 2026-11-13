@@ -2,6 +2,7 @@
 // Copyright 2024 Y.Suzuki(wave.suzuki.z@gmail.com)
 //
 #include "dsemaphore.h"
+#include "ibl.h"
 #include "model_shader_source.h"
 #include "shader_def.h"
 #import <Metal/Metal.h>
@@ -256,13 +257,15 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
   simd_float2                                         modelCoverage_;
   alloy3d::ModelWind3D                                modelWind_;
   alloy3d::ModelVisibility3D                          modelVisibility_;
+  alloy3d::BackgroundProjection3D                    backgroundProjection_;
+  bool                                               backgroundRendered_;
   float                                               softDistance_;
   alloy3d::ModelScreenSpace3D                         screenSpace_;
   id<MTLTexture>                                      sceneColor_, sceneDepth_;
   size_t                                              instanceUsed_;
   id<MTLDepthStencilState>                            modelDepth_[2];
   std::vector<TransparentPart>                        transparentParts_;
-  id<MTLBuffer>                                       uniformBuffer_[3][2];
+  id<MTLBuffer>                                       uniformBuffer_[3][3];
   alloy3d::metal::VertexBuffer<VertexDataPrim3D>      vertices_[3];
   alloy3d::metal::VertexBuffer<VertexDataPrim3D>      verticesPlane_[3];
   alloy3d::metal::VertexBuffer<VertexData3D>          textVertices_[3];
@@ -303,6 +306,10 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
   bool modelSunlightReceiver_;
   alloy3d::Fog3D               fogSettings_;
   alloy3d::HemisphereLight3D   hemisphereSettings_;
+  alloy3d::ImageBasedLight3D   iblSettings_;
+  std::shared_ptr<IBLTextures> iblTextures_;
+  std::string iblLoadedPath_;
+  id<MTLTexture>              iblFallback_;
   alloy3d::HeightFog3D         heightFogSettings_;
   float                        fogInverseRange_;
   id<MTLTexture>               shadowMaps_[3];
@@ -652,10 +659,16 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
   diffuseIntensity_ = 0.85f;
   [self initializePipeline:library];
   [self initializeWhiteTexture];
+  auto iblDesc = [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float size:1 mipmapped:NO];
+  iblDesc.storageMode = MTLStorageModeShared;
+  iblFallback_ = [device_ newTextureWithDescriptor:iblDesc];
+  __fp16 black[4] = {};
+  for (int face = 0; face < 6; ++face)
+    [iblFallback_ replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 slice:face withBytes:black bytesPerRow:8 bytesPerImage:8];
 
   for (int i = 0; i < 3; i++)
   {
-    for (int phase = 0; phase < 2; ++phase)
+    for (int phase = 0; phase < 3; ++phase)
       uniformBuffer_[i][phase] = [device_ newBufferWithLength:sizeof(Uniforms)
                                                       options:MTLResourceStorageModeShared];
   }
@@ -693,6 +706,8 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
   for (auto pipeline : pipelineStateModelInstances_)
     [pipeline release];
   [whiteTexture_ release];
+  iblTextures_.reset();
+  [iblFallback_ release];
   [sunlightTexture_ release];
   [shadowFallback_ release];
   [super dealloc];
@@ -1263,6 +1278,31 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
   modelVisibility_ = visibility;
 }
 
+- (void)setBackgroundProjection:(const alloy3d::BackgroundProjection3D &)projection
+{
+  if (!std::isfinite(projection.nearPlane) || !std::isfinite(projection.farPlane) ||
+      projection.nearPlane <= 0 || projection.farPlane <= projection.nearPlane)
+    throw std::invalid_argument("Invalid background projection planes");
+  backgroundProjection_ = projection;
+}
+- (bool)hasBackground
+{
+  return std::any_of(drawModelList_.begin(), drawModelList_.end(), [](const auto &draw) {
+    return draw.visibility.visible && draw.visibility.background;
+  });
+}
+- (alloy3d::CameraData)backgroundCamera:(const alloy3d::CameraData &)camera
+{
+  auto result = camera;
+  if (camera.getProjectionMode() == alloy3d::ProjectionMode::Perspective)
+    result.buildPerspective(camera.getFieldOfView(), camera.getAspect(),
+                            backgroundProjection_.nearPlane, backgroundProjection_.farPlane);
+  else if (camera.getProjectionMode() == alloy3d::ProjectionMode::Orthographic)
+    result.buildOrthographic(camera.getOrthographicHeight(), camera.getAspect(),
+                             backgroundProjection_.nearPlane, backgroundProjection_.farPlane);
+  return result;
+}
+
 - (void)setModelWind:(const alloy3d::ModelWind3D &)wind
 {
   if (!std::isfinite(wind.strength) || wind.strength < 0 || wind.strength > 10 ||
@@ -1312,6 +1352,24 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
     throw std::invalid_argument("Alloy3D height fog requires finite height, RGB/density/opacity in "
                                 "[0,1], falloff in [0,100]");
   heightFogSettings_ = fog;
+}
+
+- (void)setImageBasedLight:(const alloy3d::ImageBasedLight3D &)light
+{
+  if (!std::isfinite(light.intensity) || light.intensity < 0 || light.intensity > 16 ||
+      !std::isfinite(light.rotation))
+    throw std::invalid_argument("Alloy3D IBL requires intensity in [0,16] and finite rotation");
+  // Disabled does not load. Failed enabled updates leave the previous state intact.
+  if (light.enabled && (!iblTextures_ || light.environment != iblLoadedPath_))
+  {
+    NSString *path = [NSString stringWithUTF8String:light.environment.c_str()];
+    if (!path.length) throw std::invalid_argument("Alloy3D IBL environment path is empty");
+    if (![path isAbsolutePath]) path = [[[NSBundle mainBundle] resourcePath] stringByAppendingPathComponent:path];
+    auto textures = IBLTextures::Load(device_, path);
+    iblTextures_ = std::move(textures);
+    iblLoadedPath_ = light.environment;
+  }
+  iblSettings_ = light;
 }
 
 - (void)setHemisphereLight:(const alloy3d::HemisphereLight3D &)light
@@ -1414,7 +1472,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
   uniform.perspectiveTransform = simd_mul(lightViewProjection_, simd_inverse(view));
   for (const auto &draw : drawModelList_)
   {
-    if (!draw.visibility.castShadow)
+    if (!draw.visibility.castShadow || draw.visibility.background)
       continue;
     bool instanced = draw.instanceCount != 0;
     if (!instanced && draw.color.w < 1)
@@ -1612,17 +1670,28 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
          phase:(ScenePhase)phase
 {
   [renderEncoder pushDebugGroup:@"Draw3D"];
-  if (phase != ScenePhase::Transparent)
+  const bool background = phase == ScenePhase::Background;
+  if (background || (phase != ScenePhase::Transparent && !backgroundRendered_))
     modelDrawCalls_ = 0;
+  if (background)
+    backgroundRendered_ = true;
 
   if (nbPrimitives_ > 0 || nbPlanes_ > 0 || !drawModelList_.empty() || !drawTextList_.empty())
   {
-    auto uniformBuff = uniformBuffer_[pageIndex_][phase == ScenePhase::Transparent];
+    auto uniformBuff = uniformBuffer_[pageIndex_][background ? 2 : (phase == ScenePhase::Transparent ? 1 : 0)];
     auto uniform     = (Uniforms *)uniformBuff.contents;
 
     auto mdlview                  = camera->getModelViewMatrix();
     uniform->perspectiveTransform = camera->getProjectionMatrix();
     uniform->worldTransform       = mdlview;
+    const bool ibl = iblSettings_.enabled && bool(iblTextures_);
+    uniform->iblParameters = {float(ibl), iblSettings_.intensity, iblSettings_.rotation,
+                              ibl ? float(iblTextures_->mipCount - 1) : 0.f};
+    auto inverseView = simd_inverse(mdlview);
+    uniform->iblViewToWorld = simd_matrix(inverseView.columns[0].xyz, inverseView.columns[1].xyz, inverseView.columns[2].xyz);
+    [renderEncoder setFragmentTexture:ibl ? iblTextures_->specular : iblFallback_ atIndex:9];
+    [renderEncoder setFragmentTexture:ibl ? iblTextures_->diffuse : iblFallback_ atIndex:10];
+    [renderEncoder setFragmentTexture:ibl ? iblTextures_->brdf : whiteTexture_ atIndex:11];
     uniform->worldNormalTransform = alloy3d::metal::NormalMatrix(mdlview);
     // Public light direction is in world coordinates; normals are in view coordinates.
     auto viewLight = simd_mul(mdlview, simd_make_float4(lightDirection_, 0.0f)).xyz;
@@ -1639,14 +1708,14 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
     [renderEncoder setFragmentTexture:sceneDepth_ ? sceneDepth_ : whiteTexture_ atIndex:6];
     uniform->shadowTransform  = shadowReady_ ? simd_mul(lightViewProjection_, simd_inverse(mdlview))
                                              : matrix_identity_float4x4;
-    uniform->shadowParameters = simd_make_float4(shadowReady_ ? 1 : 0,
+    uniform->shadowParameters = simd_make_float4(shadowReady_ && !background ? 1 : 0,
                                                  shadowSettings_.depthBias,
                                                  shadowSettings_.filterRadius,
                                                  1.f / shadowSettings_.resolution);
-    uniform->fogColorAndEnabled = simd_make_float4(fogSettings_.color, float(fogSettings_.enabled));
+    uniform->fogColorAndEnabled = simd_make_float4(fogSettings_.color, float(fogSettings_.enabled && !background));
     uniform->fogParameters      = simd_make_float4(fogSettings_.start, fogInverseRange_, 0, 0);
     uniform->heightFogColorDensity = simd_make_float4(
-        heightFogSettings_.color, heightFogSettings_.enabled ? heightFogSettings_.density : 0.f);
+        heightFogSettings_.color, heightFogSettings_.enabled && !background ? heightFogSettings_.density : 0.f);
     uniform->heightFogParameters = {
         heightFogSettings_.baseHeight,
         heightFogSettings_.falloff,
@@ -1673,7 +1742,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
     [renderEncoder setCullMode:MTLCullModeNone];
     [renderEncoder setFrontFacingWinding:MTLWindingCounterClockwise];
     // primitive draw
-    if (nbPrimitives_ > 0 || nbPlanes_ > 0)
+    if (!background && (nbPrimitives_ > 0 || nbPlanes_ > 0))
     {
       [renderEncoder setRenderPipelineState:pipelineState_];
       [renderEncoder setVertexBuffer:uniformBuff offset:0 atIndex:1];
@@ -1815,7 +1884,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
       transparentParts_.clear();
       for (const auto &dmodel : drawModelList_)
       {
-        if (!dmodel.visibility.visible)
+        if (!dmodel.visibility.visible || dmodel.visibility.background != background)
           continue;
         for (ModelPart *part in dmodel.model.parts)
         {
@@ -1911,7 +1980,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
         first = end;
       }
       transparentParts_.clear();
-      if (phase != ScenePhase::Opaque)
+      if (phase != ScenePhase::Opaque && !background)
       {
         drawModelList_.clear();
         modelInstances_.clear();
@@ -1919,7 +1988,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
     }
 
     [renderEncoder setDepthStencilState:modelDepth_[0]];
-    if (phase != ScenePhase::Opaque && !drawTextList_.empty())
+    if (phase != ScenePhase::Opaque && !background && !drawTextList_.empty())
     {
       if (drawTextList_.size() > device_.maxBufferLength / sizeof(VertexData3D) / 4)
         throw std::length_error("Alloy3D 3D text exceeds device capacity");
@@ -1970,7 +2039,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
   }
 
   [renderEncoder popDebugGroup];
-  if (phase == ScenePhase::Opaque)
+  if (phase == ScenePhase::Opaque || background)
     return;
   sceneColor_ = sceneDepth_ = nil;
 
@@ -1983,7 +2052,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
 - (void)discardFrame
 {
   // A depth prepass is GPU work even if the color encoder could not be created.
-  if (shadowReady_)
+  if (shadowReady_ || backgroundRendered_)
     pageIndex_ = (pageIndex_ + 1) % 3;
   shadowReady_       = false;
   instancesPrepared_ = false;
@@ -1997,6 +2066,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
 // Called after the host acquires a free frame slot, before adding any draws.
 - (void)beginFrame
 {
+  backgroundRendered_ = false;
   sceneColor_ = sceneDepth_ = nil;
   shadowDrawCalls_          = 0;
   if (!shadowSettings_.enabled)

@@ -31,7 +31,8 @@ enum class ScenePhase
 {
   All,
   Opaque,
-  Transparent
+  Transparent,
+  Background
 };
 
 @interface Draw3D : NSObject
@@ -46,6 +47,9 @@ enum class ScenePhase
         camera:(nonnull alloy3d::CameraData *)camera
          phase:(ScenePhase)phase;
 - (void)setModelVisibility:(const alloy3d::ModelVisibility3D &)visibility;
+- (void)setBackgroundProjection:(const alloy3d::BackgroundProjection3D &)projection;
+- (bool)hasBackground;
+- (alloy3d::CameraData)backgroundCamera:(const alloy3d::CameraData &)camera;
 - (void)setModelWind:(const alloy3d::ModelWind3D &)wind;
 - (void)setModelCoverage:(simd_float2)interval;
 - (void)setFrustumCulling:(bool)enabled;
@@ -142,6 +146,7 @@ enum class ScenePhase
 - (void)setSunlightMask:(const alloy3d::SunlightMask3D &)settings texels:(std::span<const uint8_t>)texels;
 - (void)setModelSunlightReceiver:(bool)receiver;
 - (void)setFog:(const alloy3d::Fog3D &)fog;
+- (void)setImageBasedLight:(const alloy3d::ImageBasedLight3D &)light;
 - (void)setHemisphereLight:(const alloy3d::HemisphereLight3D &)light;
 // Encode before the color pass, using the same queue, camera and current frame page.
 - (void)encodeShadowMap:(nonnull id<MTLCommandBuffer>)commands

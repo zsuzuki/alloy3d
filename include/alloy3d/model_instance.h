@@ -8,6 +8,17 @@ struct ModelVisibility3D
 {
   bool visible    = true;
   bool castShadow = true;
+  // Background models use a separate projection, drawn before foreground depth.
+  // They do not cast or receive shadows or scene fog. Default preserves old draws.
+  bool background = false;
+};
+
+// Background uses the current camera view, field of view and aspect ratio.
+// Foreground near/far planes and depth precision remain unchanged.
+struct BackgroundProjection3D
+{
+  float nearPlane = 1;
+  float farPlane = 6000;
 };
 
 // One placement of a model. Rotations use radians, as in DrawModel3D.

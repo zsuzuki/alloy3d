@@ -80,6 +80,7 @@ find_library(METALKIT_FRAMEWORK MetalKit REQUIRED)
 find_library(GAMECONTROLLER_FRAMEWORK GameController REQUIRED)
 find_library(CORETEXT_FRAMEWORK CoreText REQUIRED)
 find_library(COREIMAGE_FRAMEWORK CoreImage REQUIRED)
+find_library(IMAGEIO_FRAMEWORK ImageIO REQUIRED)
 find_library(FOUNDATION_FRAMEWORK Foundation REQUIRED)
 
 add_subdirectory(shaders)
@@ -96,6 +97,7 @@ target_link_libraries(functions
     ${GAMECONTROLLER_FRAMEWORK}
     ${CORETEXT_FRAMEWORK}
     ${COREIMAGE_FRAMEWORK}
+    ${IMAGEIO_FRAMEWORK}
     ${COREGRAPHICS_FRAMEWORK}
     ${FOUNDATION_FRAMEWORK}
 )

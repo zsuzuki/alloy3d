@@ -64,6 +64,13 @@ public:
   virtual void SetTextFontColor(float red, float green, float blue, float alpha) = 0;
 
   // 2D
+  // Opt in to unified painter order for this frame: lower priorities first;
+  // equal priorities preserve submission order across shapes, sprites and text.
+  // Applies to subsequent submissions. Calling this even with 0 enables ordering
+  // for all queued draws (earlier draws have priority 0). Resets after rendering
+  // or discarding a frame. Without a call, legacy fill/line/sprite/text order is
+  // preserved. Custom contexts may return false when unsupported.
+  virtual bool SetDrawPriority2D(int priority) { return false; }
   virtual void DrawLine(simd_float2 from, simd_float2 to, simd_float4 color)                    = 0;
   virtual void DrawRect(simd_float2 from, simd_float2 to, simd_float4 color)                    = 0;
   virtual void DrawRoundRect(simd_float2 from, simd_float2 to, float radius, simd_float4 color) = 0;
@@ -113,6 +120,8 @@ public:
   virtual bool SetModelScreenSpace3D(const ModelScreenSpace3D &settings) { return false; }
   virtual bool SetModelSoftParticles3D(float distance) { return false; }
   virtual bool SetModelVisibility3D(const ModelVisibility3D &visibility) { return false; }
+  // Frame-level background projection. Finite positive near < far; invalid settings throw.
+  virtual bool SetBackgroundProjection3D(const BackgroundProjection3D &projection) { return false; }
   virtual bool SetModelWind3D(const ModelWind3D &wind) { return false; }
   virtual bool SetModelCoverage3D(simd_float2 interval) { return false; }
   // Frame-level conservative color-pass culling. Shadow casters remain submitted.
@@ -150,6 +159,8 @@ public:
   // Returns false on unsupported contexts. Invalid settings throw without changing state.
   virtual bool SetFog3D(const Fog3D &fog) { return false; }
   virtual bool SetHeightFog3D(const HeightFog3D &fog) { return false; }
+  // Optional, default-disabled model environment light. Throws on invalid asset/settings.
+  virtual bool SetImageBasedLight3D(const ImageBasedLight3D &) { return false; }
   virtual bool SetHemisphereLight3D(const HemisphereLight3D &light) { return false; }
   virtual void DrawLine3D(simd_float3 from, simd_float3 to, simd_float4 color)            = 0;
   virtual void DrawTriangle3D(simd_float3 p0, simd_float3 p1, simd_float3 p2,

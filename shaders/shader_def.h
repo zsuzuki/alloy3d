@@ -58,6 +58,8 @@ typedef struct
   simd_float4     hemisphereGround;
   simd_float4     hemisphereUpAndEnabled; // view-space up, enabled
   simd_float4     sceneParameters;        // snapshot ready, inverse size, view-depth sign
+  simd_float4 iblParameters; // enabled, intensity, yaw, maximum specular mip
+  simd_float3x3 iblViewToWorld;
 } Uniforms;
 
 struct MaterialUniforms

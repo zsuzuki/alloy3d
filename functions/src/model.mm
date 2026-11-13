@@ -9,6 +9,7 @@
 
 #import <Foundation/Foundation.h>
 #import <MetalKit/MetalKit.h>
+#import <ImageIO/ImageIO.h>
 #include <algorithm>
 #include <array>
 #include <arm_neon.h>
@@ -42,6 +43,10 @@ struct TextureLoad {
 struct TextureCache {
   std::mutex mutex;
   NSCache<NSData *, id<MTLTexture>> *textures = [[NSCache alloc] init];
+  // Weak references find textures still owned by live models after NSCache eviction.
+  NSMapTable<NSData *, id<MTLTexture>> *liveTextures = [[NSMapTable alloc]
+      initWithKeyOptions:NSPointerFunctionsStrongMemory
+            valueOptions:NSPointerFunctionsWeakMemory capacity:0];
   std::unordered_map<std::string, std::shared_ptr<TextureLoad>> loading;
   TextureCache() { textures.totalCostLimit = 512ull * 1024 * 1024; }
 };
@@ -254,32 +259,135 @@ simd_float4 MaterialBaseColor(const cgltf_material *material)
   return simd_make_float4(1.0f, 1.0f, 1.0f, 1.0f);
 }
 
-id<MTLTexture> LoadEmbeddedTexture(cgltf_texture *texture, id<MTLDevice> device, bool srgb = true)
+// Image URIs are local assets, resolved relative to the actual GLB file.
+// A models/assets ancestor is the sharing boundary; otherwise use the GLB folder.
+struct TextureSources {
+  std::filesystem::path directory, root;
+  std::unordered_map<const cgltf_image *, NSData *> images;
+  explicit TextureSources(const std::filesystem::path &modelPath) {
+    std::error_code error;
+    auto actual = std::filesystem::canonical(modelPath, error);
+    if (error) return;
+    directory = root = actual.parent_path();
+    for (auto p = directory; !p.empty(); p = p.parent_path()) {
+      if (p.filename() == "models" || p.filename() == "assets") { root = p; break; }
+      if (p == p.parent_path()) break;
+    }
+  }
+  ~TextureSources() { for (auto &[image, bytes] : images) [bytes release]; }
+  NSData *external(const cgltf_image *image) {
+    if (auto found = images.find(image); found != images.end()) return found->second;
+    NSData *bytes = nil;
+    do {
+      if (!image->uri || directory.empty() || root == root.root_path()) break;
+      NSString *encoded = [NSString stringWithUTF8String:image->uri];
+      NSString *decoded = [encoded stringByRemovingPercentEncoding];
+      NSData *utf8 = [decoded dataUsingEncoding:NSUTF8StringEncoding];
+      if (!utf8.length) break;
+      std::string uri(static_cast<const char *>(utf8.bytes), utf8.length);
+      if (uri.find('\0') != std::string::npos || uri.find_first_of(":\\?#") != std::string::npos) break;
+      std::filesystem::path relative(uri);
+      if (relative.is_absolute() || relative.has_root_name()) break;
+      std::error_code error;
+      auto resolved = std::filesystem::canonical(directory / relative, error);
+      if (error) break;
+      auto target = resolved.begin();
+      bool contained = true;
+      for (const auto &component : root) {
+        if (target == resolved.end() || *target++ != component) { contained = false; break; }
+      }
+      if (!contained || !std::filesystem::is_regular_file(resolved, error) || error) break;
+      auto extension = [[NSString stringWithUTF8String:resolved.extension().c_str()] lowercaseString];
+      if (![extension isEqualToString:@".png"] && ![extension isEqualToString:@".jpg"] &&
+          ![extension isEqualToString:@".jpeg"]) break;
+      auto size = std::filesystem::file_size(resolved, error);
+      if (error || !size || size > 128ull * 1024 * 1024) break;
+      bytes = [[NSData alloc] initWithContentsOfFile:[NSString stringWithUTF8String:resolved.c_str()]
+                                            options:NSDataReadingMappedIfSafe error:nil];
+    } while (false);
+    if (!bytes) NSLog(@"Rejected or missing local glTF image URI: %s", image->uri ? image->uri : "");
+    images.emplace(image, bytes);
+    return bytes;
+  }
+};
+
+// MetalKit rejects some valid 1/2/4-bit indexed PNGs. Expand only this
+// unsupported opaque format, retaining its RGB base color space so data-map
+// components are not converted. The normal fast path and encoded-byte cache
+// identity remain unchanged.
+CGImageRef ExpandOpaqueIndexedImage(NSData *data)
 {
-  if (texture == nullptr || texture->image == nullptr)
-  {
-    return nil;
+  auto source = CGImageSourceCreateWithData((__bridge CFDataRef)data, nullptr);
+  if (!source) return nullptr;
+  auto image = CGImageSourceCreateImageAtIndex(source, 0, nullptr);
+  CFRelease(source);
+  if (!image) return nullptr;
+  auto space = CGImageGetColorSpace(image);
+  auto base = space ? CGColorSpaceGetBaseColorSpace(space) : nullptr;
+  const size_t width = CGImageGetWidth(image), height = CGImageGetHeight(image);
+  CGImageRef result = nullptr;
+  const size_t depth = CGImageGetBitsPerComponent(image);
+  if (space && CGColorSpaceGetModel(space) == kCGColorSpaceModelIndexed &&
+      base && CGColorSpaceGetModel(base) == kCGColorSpaceModelRGB &&
+      CGImageGetAlphaInfo(image) == kCGImageAlphaNone && width && height &&
+      (depth == 1 || depth == 2 || depth == 4 || depth == 8) &&
+      width <= std::numeric_limits<size_t>::max() / 4 &&
+      height <= (128ull * 1024 * 1024) / (width * 4)) {
+    // Expand palette indices directly. Drawing through a bitmap context can
+    // transform data-map RGB values; these bytes must remain exact.
+    const size_t colors = CGColorSpaceGetColorTableCount(space);
+    std::vector<uint8_t> palette(colors * 3), rgba(width * height * 4);
+    CGColorSpaceGetColorTable(space, palette.data());
+    auto pixels = CGDataProviderCopyData(CGImageGetDataProvider(image));
+    const size_t stride = CGImageGetBytesPerRow(image);
+    bool valid = pixels && stride >= (width * depth + 7) / 8 &&
+                 stride && height <= size_t(CFDataGetLength(pixels)) / stride;
+    if (valid) {
+      const auto *input = CFDataGetBytePtr(pixels);
+      for (size_t y = 0; y < height && valid; ++y)
+        for (size_t x = 0; x < width; ++x) {
+          const size_t index = (input[y * stride + x * depth / 8] >>
+                               (8 - depth - (x * depth % 8))) & ((1u << depth) - 1);
+          if (index >= colors) { valid = false; break; }
+          auto *out = rgba.data() + (y * width + x) * 4;
+          std::memcpy(out, palette.data() + index * 3, 3); out[3] = 255;
+        }
+      if (valid) {
+        auto bytes = CFDataCreate(nullptr, rgba.data(), rgba.size());
+        auto provider = CGDataProviderCreateWithCFData(bytes);
+        result = CGImageCreate(width, height, 8, 32, width * 4, base,
+                              CGBitmapInfo(kCGImageAlphaLast) | kCGBitmapByteOrder32Big,
+                              provider, nullptr, false, kCGRenderingIntentDefault);
+        CGDataProviderRelease(provider); CFRelease(bytes);
+      }
+    }
+    if (pixels) CFRelease(pixels);
   }
+  CGImageRelease(image);
+  return result;
+}
 
+id<MTLTexture> LoadModelTexture(cgltf_texture *texture, id<MTLDevice> device, bool srgb,
+                               TextureSources &sources)
+{
+  if (texture == nullptr || texture->image == nullptr) return nil;
   auto *image = texture->image;
-  if (image->buffer_view == nullptr)
-  {
-    NSLog(@"glTF external image URI is not supported yet: %s", image->uri ? image->uri : "");
-    return nil;
+  const uint8_t *bufferData = nullptr;
+  NSUInteger byteCount = 0;
+  if (auto *view = image->buffer_view) {
+    auto *bufferBase = view->buffer ? static_cast<const uint8_t *>(view->buffer->data) : nullptr;
+    bufferData = view->data ? static_cast<const uint8_t *>(view->data)
+                           : bufferBase ? bufferBase + view->offset : nullptr;
+    byteCount = view->size;
+  } else {
+    NSData *bytes = sources.external(image);
+    bufferData = static_cast<const uint8_t *>(bytes.bytes);
+    byteCount = bytes.length;
   }
-
-  auto *view       = image->buffer_view;
-  auto *bufferBase = view->buffer != nullptr ? static_cast<uint8_t *>(view->buffer->data) : nullptr;
-  auto *bufferData = view->data != nullptr   ? static_cast<uint8_t *>(view->data)
-                     : bufferBase != nullptr ? bufferBase + view->offset
-                                             : nullptr;
-  if (bufferData == nullptr || view->size == 0)
-  {
-    return nil;
-  }
+  if (!bufferData || !byteCount || byteCount > std::numeric_limits<CC_LONG>::max()) return nil;
 
   std::array<uint8_t, CC_SHA256_DIGEST_LENGTH + sizeof(uintptr_t) + 1> keyBytes{};
-  CC_SHA256(bufferData, static_cast<CC_LONG>(view->size), keyBytes.data());
+  CC_SHA256(bufferData, static_cast<CC_LONG>(byteCount), keyBytes.data());
   uintptr_t deviceAddress = reinterpret_cast<uintptr_t>(device);
   std::memcpy(keyBytes.data() + CC_SHA256_DIGEST_LENGTH, &deviceAddress, sizeof(deviceAddress));
   keyBytes.back() = srgb ? 1 : 0;
@@ -289,8 +397,12 @@ id<MTLTexture> LoadEmbeddedTexture(cgltf_texture *texture, id<MTLDevice> device,
   std::shared_ptr<TextureLoad> pending;
   {
     std::unique_lock lock(cache.mutex);
-    if (id<MTLTexture> existing = [cache.textures objectForKey:key])
-      return [existing retain];
+    id<MTLTexture> existing = [cache.textures objectForKey:key];
+    if (!existing) {
+      existing = [cache.liveTextures objectForKey:key];
+      if (existing) [cache.textures setObject:existing forKey:key cost:existing.allocatedSize];
+    }
+    if (existing) return [existing retain];
     if (auto it = cache.loading.find(loadingKey); it != cache.loading.end())
     {
       pending = it->second;
@@ -301,7 +413,7 @@ id<MTLTexture> LoadEmbeddedTexture(cgltf_texture *texture, id<MTLDevice> device,
     cache.loading.emplace(loadingKey, pending);
   }
 
-  NSData       *data    = [NSData dataWithBytes:bufferData length:view->size];
+  NSData       *data    = [NSData dataWithBytesNoCopy:const_cast<uint8_t *>(bufferData) length:byteCount freeWhenDone:NO];
   auto          loader  = [[MTKTextureLoader alloc] initWithDevice:device];
   NSError      *error   = nil;
   NSDictionary *options = @{
@@ -309,9 +421,30 @@ id<MTLTexture> LoadEmbeddedTexture(cgltf_texture *texture, id<MTLDevice> device,
     MTKTextureLoaderOptionAllocateMipmaps : @YES,
   };
   id<MTLTexture> tex = [loader newTextureWithData:data options:options error:&error];
+  if (!tex) {
+    auto expanded = ExpandOpaqueIndexedImage(data);
+    if (expanded) {
+      // MetalKit's CGImage path can ignore OptionSRGB for a device RGB
+      // image. Upload the exact expanded bytes in the requested GPU format.
+      auto rgba = CGDataProviderCopyData(CGImageGetDataProvider(expanded));
+      auto descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:
+          srgb ? MTLPixelFormatRGBA8Unorm_sRGB : MTLPixelFormatRGBA8Unorm
+          width:CGImageGetWidth(expanded) height:CGImageGetHeight(expanded) mipmapped:YES];
+      descriptor.storageMode = MTLStorageModeShared;
+      descriptor.usage = MTLTextureUsageShaderRead;
+      if (rgba) {
+        tex = [device newTextureWithDescriptor:descriptor];
+        [tex replaceRegion:MTLRegionMake2D(0, 0, descriptor.width, descriptor.height)
+               mipmapLevel:0 withBytes:CFDataGetBytePtr(rgba)
+               bytesPerRow:CGImageGetBytesPerRow(expanded)];
+        CFRelease(rgba);
+      }
+      CGImageRelease(expanded);
+    }
+  }
   if (tex == nil && error != nil)
   {
-    NSLog(@"Failed to load embedded glTF texture: %@", error);
+    NSLog(@"Failed to load glTF texture: %@", error);
   }
   // Generate only when lower levels exist: the loader's GenerateMipmaps option
   // submits an invalid blit for 1x1 images with Metal API Validation enabled.
@@ -338,8 +471,15 @@ id<MTLTexture> LoadEmbeddedTexture(cgltf_texture *texture, id<MTLDevice> device,
     std::lock_guard lock(cache.mutex);
     pending->texture = [tex retain];
     pending->complete = true;
-    if (tex != nil)
+    if (tex != nil) {
+      // Bound dead-key metadata as well; this index never retains GPU textures.
+      if (cache.liveTextures.count > 1024) {
+        for (NSData *oldKey in cache.liveTextures.keyEnumerator.allObjects)
+          if (![cache.liveTextures objectForKey:oldKey]) [cache.liveTextures removeObjectForKey:oldKey];
+      }
+      [cache.liveTextures setObject:tex forKey:key];
       [cache.textures setObject:tex forKey:key cost:tex.allocatedSize];
+    }
     cache.loading.erase(loadingKey);
   }
   pending->ready.notify_all();
@@ -558,7 +698,8 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
 - (BOOL)getBounds:(alloy3d::Bounds3D *)bounds;
 - (void)configureMaterial:(const cgltf_material *)material
                  vertices:(const std::vector<SourceVertex> &)vertices
-               jointCount:(NSUInteger)jointCount;
+               jointCount:(NSUInteger)jointCount
+                   sources:(TextureSources &)sources;
 
 - (nonnull instancetype)initWithSourceVertices:(const std::vector<SourceVertex> &)vertices
                                        indices:(const std::vector<uint32_t> &)indices
@@ -703,6 +844,7 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
 - (void)configureMaterial:(const cgltf_material *)material
                  vertices:(const std::vector<SourceVertex> &)vertices
                jointCount:(NSUInteger)jointCount
+                   sources:(TextureSources &)sources
 {
   alphaMode_    = material ? material->alpha_mode : cgltf_alpha_mode_opaque;
   alphaCutoff_  = material ? material->alpha_cutoff : .5f;
@@ -728,7 +870,7 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
     if (e.texture && (e.texcoord != 0 || e.has_transform))
       NSLog(@"Alloy3D emissive textures currently require untransformed TEXCOORD_0");
     else
-      emissiveTexture_ = LoadEmbeddedTexture(e.texture, device_, true);
+      emissiveTexture_ = LoadModelTexture(e.texture, device_, true, sources);
   }
   auto loadData = [&](const cgltf_texture_view &view) -> id<MTLTexture>
   {
@@ -739,7 +881,7 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
       NSLog(@"Alloy3D material data textures currently require untransformed TEXCOORD_0");
       return nil;
     }
-    return LoadEmbeddedTexture(view.texture, device_, false);
+    return LoadModelTexture(view.texture, device_, false, sources);
   };
   if (material)
   {
@@ -760,7 +902,7 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
       NSLog(@"Alloy3D normal textures currently require untransformed TEXCOORD_0");
     else
     {
-      normalTexture_ = LoadEmbeddedTexture(normal.texture, device_, false);
+      normalTexture_ = LoadModelTexture(normal.texture, device_, false, sources);
       normalScale_   = std::isfinite(normal.scale) ? normal.scale : 1.f;
     }
   }
@@ -1058,6 +1200,7 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
 
     if (result == cgltf_result_success)
     {
+      TextureSources textureSources(path);
       asset->nodes = BuildNodes(data, asset->bindPose);
       // Allocate both blend poses and matrix workspace once at model load.
       for (auto &pose : poseScratch_)
@@ -1219,11 +1362,11 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
             }
 
             auto material = primitive.material;
-            auto texture  = LoadEmbeddedTexture(
+            auto texture  = LoadModelTexture(
                 material && material->has_pbr_metallic_roughness
                     ? material->pbr_metallic_roughness.base_color_texture.texture
                     : nullptr,
-                device);
+                device, true, textureSources);
             auto part = [[ModelPart alloc] initWithSourceVertices:vertices
                                                           indices:indices
                                                           texture:texture
@@ -1233,7 +1376,8 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
                                                            device:device];
             [part configureMaterial:primitive.material
                            vertices:vertices
-                         jointCount:skinIndex == NoIndex ? 1 : data->skins[skinIndex].joints_count];
+                         jointCount:skinIndex == NoIndex ? 1 : data->skins[skinIndex].joints_count
+                             sources:textureSources];
             [parts addObject:part];
             [part release];
             [texture release];

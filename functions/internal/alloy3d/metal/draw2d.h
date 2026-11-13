@@ -10,6 +10,9 @@
 
 @property CGSize screenSize;
 
+// Opt-in, frame-local unified order; same priority is stable submission order.
+- (void)setDrawPriority:(int)priority;
+
 - (nonnull instancetype)initWithMetalKitView:(nonnull MTKView *)view
                                    shaderlib:(nonnull id<MTLLibrary>)library;
 - (void)render:(nullable id<MTLRenderCommandEncoder>)renderEncoder;
