@@ -38,8 +38,13 @@ PostProcess::~PostProcess()
     [page.depth release];
     [page.sceneColor release];
     [page.sceneDepth release];
+    [page.aoDepth release];
+    [page.ao release];
+    page.aoDepth = page.ao = nil;
     [page.volume release];
   }
+  [aoKernel_ release];
+  [aoComposite_ release];
   [volumePipeline_ release];
   [depthPipeline_ release];
   [pipeline_ release];
@@ -50,6 +55,8 @@ PostProcess::~PostProcess()
 }
 void PostProcess::set(const PostProcessing3D &settings)
 {
+  if (settings.ssao && sceneEffects_)
+    throw std::invalid_argument("SSAO cannot be combined with split scene effects");
   if (!std::isfinite(settings.exposure) || settings.exposure < 0 || settings.exposure > 16 ||
       int(settings.toneMapping) < 0 || int(settings.toneMapping) > 2 ||
       !std::isfinite(settings.bloom.strength) || settings.bloom.strength < 0 ||
@@ -71,7 +78,8 @@ void PostProcess::set(const PostProcessing3D &settings)
         "Invalid post-processing settings or volumetric lighting without sceneEffects");
   settings_ = settings;
 }
-MTLRenderPassDescriptor *PostProcess::begin(MTLRenderPassDescriptor *output, NSUInteger index)
+MTLRenderPassDescriptor *PostProcess::begin(MTLRenderPassDescriptor *output, NSUInteger index,
+                                            const CameraData *camera)
 {
   auto &page   = pages_.at(index);
   auto  target = output.colorAttachments[0].texture;
@@ -110,6 +118,9 @@ MTLRenderPassDescriptor *PostProcess::begin(MTLRenderPassDescriptor *output, NSU
     page.color                     = color;
     page.multisample               = multisample;
     page.releasePending            = false;
+    [page.aoDepth release];
+    [page.ao release];
+    page.aoDepth = page.ao = nil;
     [page.volume release];
     page.volume = nil;
     [page.depth release];
@@ -148,7 +159,78 @@ MTLRenderPassDescriptor *PostProcess::begin(MTLRenderPassDescriptor *output, NSU
     pass.depthAttachment.texture = pass.stencilAttachment.texture = page.depth;
     pass.depthAttachment.storeAction = pass.stencilAttachment.storeAction = MTLStoreActionStore;
   }
+  if (settings_.ssao)
+  {
+    if (!camera || camera->getProjectionMode() != ProjectionMode::Perspective ||
+        !output.depthAttachment.texture)
+      throw std::invalid_argument("SSAO requires a perspective camera and a depth target");
+    beginOcclusion(page, pass, target.pixelFormat, *camera);
+  }
   return pass;
+}
+void PostProcess::beginOcclusion(Page &page, MTLRenderPassDescriptor *pass,
+                                 MTLPixelFormat outputFormat, const CameraData &camera)
+{
+  const auto m    = camera.getProjectionMatrix();
+  page.projection = {m.columns[0].x, m.columns[1].y, m.columns[2].z, m.columns[3].z};
+  if (!aoComposite_)
+  {
+    NSError *error         = nil;
+    auto     desc          = [[[MTLRenderPipelineDescriptor alloc] init] autorelease];
+    desc.vertexFunction    = [[library_ newFunctionWithName:@"postProcessVertex"] autorelease];
+    desc.fragmentFunction  = [[library_ newFunctionWithName:@"toneMapAO"] autorelease];
+    desc.rasterSampleCount = samples_;
+    desc.colorAttachments[0].pixelFormat = outputFormat;
+    desc.depthAttachmentPixelFormat      = desc.stencilAttachmentPixelFormat =
+        pass.depthAttachment.texture.pixelFormat;
+    auto composite = [device_ newRenderPipelineStateWithDescriptor:desc error:&error];
+    if (!composite)
+      throw std::runtime_error(error.localizedDescription.UTF8String);
+    aoKernel_ = [device_
+        newComputePipelineStateWithFunction:[[library_ newFunctionWithName:@"screenOcclusion"]
+                                                autorelease]
+                                      error:&error];
+    if (!aoKernel_)
+    {
+      [composite release];
+      throw std::runtime_error(error.localizedDescription.UTF8String);
+    }
+    aoComposite_ = composite;
+  }
+  if (!page.aoDepth)
+  {
+    auto d        = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:pass.depthAttachment.texture.pixelFormat
+                                     width:page.color.width
+                                    height:page.color.height
+                                 mipmapped:NO];
+    d.storageMode = MTLStorageModePrivate;
+    d.usage       = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    page.aoDepth  = [device_ newTextureWithDescriptor:d];
+    d.width       = (d.width + 1) / 2;
+    d.height      = (d.height + 1) / 2;
+    d.pixelFormat = MTLPixelFormatRG16Float;
+    d.usage       = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    page.ao       = [device_ newTextureWithDescriptor:d];
+    if (!page.aoDepth || !page.ao)
+    {
+      [page.aoDepth release];
+      [page.ao release];
+      page.aoDepth = page.ao = nil;
+      throw std::bad_alloc();
+    }
+  }
+  if (samples_ > 1)
+  {
+    pass.depthAttachment.resolveTexture     = page.aoDepth;
+    pass.depthAttachment.depthResolveFilter = MTLMultisampleDepthResolveFilterSample0;
+    pass.depthAttachment.storeAction        = MTLStoreActionMultisampleResolve;
+  }
+  else
+  {
+    pass.depthAttachment.texture = pass.stencilAttachment.texture = page.aoDepth;
+    pass.depthAttachment.storeAction                              = MTLStoreActionStore;
+  }
 }
 MTLRenderPassDescriptor *PostProcess::transparentPass(MTLRenderPassDescriptor *output,
                                                       NSUInteger               index)
@@ -207,6 +289,19 @@ void PostProcess::captureScene(id<MTLCommandBuffer> commands, NSUInteger index,
 }
 void PostProcess::prepare(id<MTLCommandBuffer> commands, NSUInteger index)
 {
+  if (settings_.ssao)
+  {
+    auto &p       = pages_.at(index);
+    auto  encoder = [commands computeCommandEncoder];
+    encoder.label = @"Half-resolution SSAO";
+    [encoder setComputePipelineState:aoKernel_];
+    [encoder setTexture:p.aoDepth atIndex:0];
+    [encoder setTexture:p.ao atIndex:1];
+    [encoder setBytes:&p.projection length:sizeof(p.projection) atIndex:0];
+    [encoder dispatchThreads:MTLSizeMake(p.ao.width, p.ao.height, 1)
+        threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [encoder endEncoding];
+  }
   prepareVolume(commands, index);
   if (settings_.bloom.strength <= 0)
     return;
@@ -277,7 +372,14 @@ void PostProcess::encode(id<MTLRenderCommandEncoder> encoder, NSUInteger page)
                             float(settings_.toneMapping),
                             settings_.bloom.strength,
                             settings_.volumetric.strength > 0 ? 1.f : 0.f};
-  [encoder setRenderPipelineState:pipeline_];
+  [encoder setRenderPipelineState:settings_.ssao ? aoComposite_ : pipeline_];
+  if (settings_.ssao)
+  {
+    auto &p = pages_.at(page);
+    [encoder setFragmentTexture:p.aoDepth atIndex:4];
+    [encoder setFragmentTexture:p.ao atIndex:5];
+    [encoder setFragmentBytes:&p.projection length:sizeof(p.projection) atIndex:1];
+  }
   [encoder setDepthStencilState:depthState_];
   [encoder setCullMode:MTLCullModeNone];
   [encoder setFragmentTexture:pages_.at(page).color atIndex:0];
@@ -364,7 +466,7 @@ size_t PostProcess::bytes() const
     total += page.color.allocatedSize + page.multisample.allocatedSize + page.bloom.allocatedSize +
              page.bloomScratch.allocatedSize + page.depth.allocatedSize +
              page.sceneColor.allocatedSize + page.sceneDepth.allocatedSize +
-             page.volume.allocatedSize;
+             page.volume.allocatedSize + page.aoDepth.allocatedSize + page.ao.allocatedSize;
   return total;
 }
 bool PostProcess::releasePending() const

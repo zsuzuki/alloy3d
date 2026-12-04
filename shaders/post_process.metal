@@ -11,6 +11,19 @@ vertex PostVertex postProcessVertex(uint id [[vertex_id]])
   float2 p = float2(id == 1 ? 3.f : -1.f, id == 2 ? 3.f : -1.f);
   return {float4(p, 0, 1), p * float2(.5, -.5) + .5};
 }
+inline half4 finishToneMap(float3 color, half alpha, float4 parameters)
+{
+  color = select(clamp(color, 0.f, 65504.f), float3(0), isnan(color)) * parameters.x;
+  if (parameters.y == 1)
+    color = color / (1 + color);
+  if (parameters.y == 2)
+    // Krzysztof Narkowicz, "ACES Filmic Tone Mapping Curve" (2016), CC0-1.0.
+    // https://knarkowicz.wordpress.com/2016/01/06/aces-filmic-tone-mapping-curve/
+    // Coefficients inlined into the Metal expression; see THIRD_PARTY_NOTICES.md.
+    color = saturate((color * (2.51f * color + .03f)) / (color * (2.43f * color + .59f) + .14f));
+  return half4(half3(color), alpha);
+}
+
 fragment half4 toneMapFragment(PostVertex in [[stage_in]], texture2d<half> hdr [[texture(0)]],
                                constant float4 &parameters [[buffer(0)]],
                                texture2d<half>  bloom [[texture(1)]],
@@ -43,15 +56,95 @@ fragment half4 toneMapFragment(PostVertex in [[stage_in]], texture2d<half> hdr [
       }
     color += sum / max(total, 1e-6f);
   }
-  color = select(clamp(color, 0.f, 65504.f), float3(0), isnan(color)) * parameters.x;
-  if (parameters.y == 1)
-    color = color / (1 + color);
-  if (parameters.y == 2)
-    // Krzysztof Narkowicz, "ACES Filmic Tone Mapping Curve" (2016), CC0-1.0.
-    // https://knarkowicz.wordpress.com/2016/01/06/aces-filmic-tone-mapping-curve/
-    // Coefficients inlined into the Metal expression; see THIRD_PARTY_NOTICES.md.
-    color = saturate((color * (2.51f * color + .03f)) / (color * (2.43f * color + .59f) + .14f));
-  return half4(half3(color), sample.a);
+  return finishToneMap(color, sample.a, parameters);
+}
+
+// Reconstruct perspective view positions in X-right, Y-down, Z-forward space.
+inline float3 aoPoint(depth2d<float, access::read> depth, int2 p, int2 size, float4 proj)
+{
+  p       = clamp(p, int2(0), size - 1);
+  float z = proj.w / (depth.read(uint2(p)) + proj.z);
+  return float3(((float2(p) + .5f) * 2.f / float2(size) - 1.f) / proj.xy, 1.f) * z;
+}
+
+kernel void screenOcclusion(depth2d<float, access::read>   depth [[texture(0)]],
+                            texture2d<half, access::write> ao [[texture(1)]],
+                            constant float4               &proj [[buffer(0)]],
+                            uint2                          tid [[thread_position_in_grid]])
+{
+  int2   size(depth.get_width(), depth.get_height()), p = int2(tid) * 2;
+  float3 c   = aoPoint(depth, p, size, proj);
+  float  occ = 0;
+  if (c.z < 65.f && all(p > 0) && all(p < size - 1))
+  {
+    // Prefer derivatives on the same side of an edge.
+    float3          l = c - aoPoint(depth, p - int2(1, 0), size, proj);
+    float3          r = aoPoint(depth, p + int2(1, 0), size, proj) - c;
+    float3          t = c - aoPoint(depth, p - int2(0, 1), size, proj);
+    float3          b = aoPoint(depth, p + int2(0, 1), size, proj) - c;
+    float3          n = normalize(cross(abs(t.z) < abs(b.z) ? t : b, abs(l.z) < abs(r.z) ? l : r));
+    constexpr float radius = .9f;
+    float           pixels = min(.5f * size.y * proj.y * radius / c.z, 128.f);
+    // Deterministic interleaved angles and sample radii; no frame-to-frame jitter.
+    float  jitter = fract(52.982f * fract(dot(float2(tid), float2(.06711f, .00584f))));
+    float2 dir    = float2(cos(jitter * .7854f), sin(jitter * .7854f));
+    for (int a = 0; a < 8; ++a)
+    {
+      float horizon = 0;
+      for (int i = 0; i < 3; ++i)
+      {
+        float u = (float(i) + .52f + .45f * fract(jitter + a * .618f)) / 3.f;
+        int2  q = p + int2(round(dir * max(2.f, pixels * u * u)));
+        if (any(q < 0) || any(q >= size))
+          continue;
+        float3 v     = aoPoint(depth, q, size, proj) - c;
+        float  d2    = dot(v, v);
+        float  angle = (dot(v, n) - .003f) * rsqrt(max(d2, .00001f)) - .055f;
+        horizon      = max(horizon, angle * saturate(1.f - d2 / (radius * radius)));
+      }
+      occ += horizon;
+      dir = float2(dir.x - dir.y, dir.x + dir.y) * .70710678f;
+    }
+    occ = min(.50f, occ * (1.65f / 8.f)) * (1.f - smoothstep(42.f, 65.f, c.z));
+  }
+  ao.write(half4(occ, min(c.z, 60000.f), 0, 1), tid);
+}
+
+fragment half4 toneMapAO(PostVertex in [[stage_in]], texture2d<half> hdr [[texture(0)]],
+                         constant float4              &parameters [[buffer(0)]],
+                         texture2d<half>               bloom [[texture(1)]],
+                         depth2d<float, access::read>  depth [[texture(4)]],
+                         texture2d<half, access::read> ao [[texture(5)]],
+                         constant float4              &proj [[buffer(1)]])
+{
+  constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+  half4             sample = hdr.sample(s, in.uv);
+  float3            color  = float3(sample.rgb);
+  int2              p      = int2(in.position.xy);
+  float             z      = proj.w / (depth.read(uint2(p)) + proj.z);
+  if (z < 65.f)
+  {
+    float sum = 0, weight = .0001f;
+    // Bilateral reconstruction. Avoid bleeding foreground darkness onto the sky.
+    for (int y = -1; y <= 2; ++y)
+      for (int x = -1; x <= 2; ++x)
+      {
+        int2   q     = p / 2 + int2(x, y);
+        float2 delta = float2(q * 2 - p) * .5f;
+        q            = clamp(q, int2(0), int2(ao.get_width(), ao.get_height()) - 1);
+        float2 tap   = float2(ao.read(uint2(q)).rg);
+        float  dz    = (tap.y - z) / (.035f + .006f * z);
+        float  w     = exp2(-.92f * dot(delta, delta) - dz * dz);
+        sum += tap.x * w;
+        weight += w;
+      }
+    // Protect bright signage and add the unmodified bloom afterwards.
+    float lit = smoothstep(.35f, 1.15f, max(color.r, max(color.g, color.b)));
+    color *= 1.f - sum / weight * (1.f - lit);
+  }
+  if (parameters.z > 0)
+    color += float3(bloom.sample(s, in.uv).rgb) * parameters.z;
+  return finishToneMap(color, sample.a, parameters);
 }
 
 kernel void bloomExtract(texture2d<half, access::read>  scene [[texture(0)]],

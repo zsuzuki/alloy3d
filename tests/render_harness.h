@@ -40,7 +40,7 @@ struct Harness
   MTLClearColor                                clearColor = MTLClearColorMake(0, 0, 0, 0);
 
   Harness(id<MTLDevice> d, const char *shader, NSUInteger dimension = 256, NSUInteger samples = 1,
-          bool hdr = false, bool sceneEffects = false)
+          bool hdr = false, bool sceneEffects = false, NSUInteger height = 0)
       : device(d), size(dimension)
   {
     NSError *error = nil;
@@ -60,10 +60,10 @@ struct Harness
       post = std::make_unique<alloy3d::metal::PostProcess>(
           d, library, view.colorPixelFormat, view.depthStencilPixelFormat, samples, sceneEffects);
     queue      = [d newCommandQueue];
-    auto desc  = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:view.colorPixelFormat
-                                                                    width:size
-                                                                   height:size
-                                                                mipmapped:NO];
+    auto desc        = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:view.colorPixelFormat
+                                     width:size
+                                    height:(height ? height : size)mipmapped:NO];
     desc.usage = MTLTextureUsageRenderTarget;
     desc.storageMode = MTLStorageModeShared;
     for (auto &color : colors)
@@ -144,7 +144,7 @@ struct Harness
     pass.stencilAttachment.loadAction = MTLLoadActionClear;
     commands[slot]                    = [[queue commandBuffer] retain];
     [draw encodeShadowMap:commands[slot] camera:&camera];
-    auto scenePass = post ? post->begin(pass, slot) : pass;
+    auto scenePass = post ? post->begin(pass, slot, &camera) : pass;
     auto encoder   = [commands[slot] renderCommandEncoderWithDescriptor:scenePass];
     [encoder setDepthStencilState:depthState];
     const bool split = post && post->sceneEffects();
@@ -176,10 +176,10 @@ struct Harness
     [commands[slot] waitUntilCompleted];
     Check(commands[slot].status == MTLCommandBufferStatusCompleted, "GPU command failed");
     gpuMs = (commands[slot].GPUEndTime - commands[slot].GPUStartTime) * 1000;
-    Pixels result(size * size);
+    Pixels result(size * colors[slot].height);
     [colors[slot] getBytes:result.data()
                bytesPerRow:size * 4
-                fromRegion:MTLRegionMake2D(0, 0, size, size)
+                fromRegion:MTLRegionMake2D(0, 0, size, colors[slot].height)
                mipmapLevel:0];
     return result;
   }

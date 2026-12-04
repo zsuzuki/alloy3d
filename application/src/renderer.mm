@@ -4,6 +4,7 @@
 //
 #import "renderer.h"
 #include "frame_profile.h"
+#include <atomic>
 #include <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #include <alloy3d/application.h>
@@ -194,6 +195,8 @@ public:
   id<MTLDevice>                device_;
   alloy3d::metal::PostProcess *post_ = nullptr;
 
+  double gpuMs = 0;
+  double GetGpuMilliseconds() const override { return gpuMs; }
   AppCtx()           = default;
   ~AppCtx() override = default;
 
@@ -678,6 +681,7 @@ public:
   bool                                         applicationStarted_;
   std::unique_ptr<alloy3d::metal::PostProcess> post_;
   NSUInteger                                   postPage_;
+  std::shared_ptr<std::atomic<double>>              gpuTime_;
   std::shared_ptr<alloy3d::internal::FrameProfiler> profiler_;
 }
 
@@ -798,8 +802,14 @@ public:
   commandBuffer.label = @"MyCommand";
 
   __block dispatch_semaphore_t block_sema = renderSemaphore_;
+  if (!gpuTime_)
+    gpuTime_ = std::make_shared<std::atomic<double>>(0);
+  auto gpuTime = gpuTime_;
   [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
-    if(row) {
+    if (buffer.status == MTLCommandBufferStatusCompleted)
+      gpuTime->store((buffer.GPUEndTime - buffer.GPUStartTime) * 1000);
+    if(row)
+    {
       row->gpu=(buffer.GPUEndTime-buffer.GPUStartTime)*1000;
       row->driver=(buffer.kernelEndTime-buffer.kernelStartTime)*1000;
       row->completed=buffer.status==MTLCommandBufferStatusCompleted;
@@ -814,6 +824,7 @@ public:
   appctx.camera_ = &camera_;
   appctx.device_ = device_;
   appctx.post_   = post_.get();
+  appctx.gpuMs   = gpuTime->load();
   [draw2d_ beginFrame];
   [draw3d_ beginFrame];
   if(row)measure(row->setup);
@@ -828,7 +839,8 @@ public:
   if (renderPassDescriptor != nil && drawable != nil)
   {
     [draw3d_ encodeShadowMap:commandBuffer camera:&camera_];
-    auto scenePass = post_ ? post_->begin(renderPassDescriptor, postPage_) : renderPassDescriptor;
+    auto scenePass =
+        post_ ? post_->begin(renderPassDescriptor, postPage_, &camera_) : renderPassDescriptor;
     if ([draw3d_ hasBackground])
     {
       // Preserve multisample color across passes; foreground starts with fresh depth.
@@ -837,6 +849,7 @@ public:
       backgroundPass.colorAttachments[0].storeAction = MTLStoreActionStore;
       backgroundPass.colorAttachments[0].resolveTexture = nil;
       backgroundPass.depthAttachment.storeAction = MTLStoreActionDontCare;
+      backgroundPass.depthAttachment.resolveTexture     = nil;
       backgroundPass.stencilAttachment.storeAction = MTLStoreActionDontCare;
       auto encoder = [commandBuffer renderCommandEncoderWithDescriptor:backgroundPass];
       if (!encoder)

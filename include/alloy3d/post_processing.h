@@ -29,5 +29,7 @@ struct PostProcessing3D
   ToneMapping3D     toneMapping = ToneMapping3D::ACES;
   Bloom3D           bloom;
   VolumetricLight3D volumetric;
+  bool ssao = false; // Half-resolution, 0.9 world-unit radius. Requires perspective HDR without
+                     // sceneEffects.
 };
 } // namespace alloy3d

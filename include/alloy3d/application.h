@@ -51,6 +51,8 @@ public:
 
   // Optional hooks for custom contexts; implemented by the bundled Metal host.
   virtual void              SetTextCacheBudget(TextCacheBudget budget) {}
+  // Most recently completed GPU frame, or zero when unavailable. Does not wait for the GPU.
+  virtual double            GetGpuMilliseconds() const { return 0; }
   virtual RenderMemoryStats GetRenderMemoryStats() const { return {}; }
   // Clear caches now and release vertex pages when next safe to reuse. Queued
   // draws remain valid. Does not unload models or wait synchronously for the GPU.

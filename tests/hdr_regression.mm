@@ -89,6 +89,38 @@ int main(int argc, char **argv)
         [h.commands[0] commit];
         Check(center(h.Read(0)) == 0xffff0000, "HDR processing affected 2D overlay");
         [overlay release];
+        // A raised panel must darken the backing plane close to its edge.
+        camera.buildPerspective(1.f, 1.f, .09f, 100.f);
+        camera.buildModelView({0, 0, 3}, {0, 0, 0}, {0, 1, 0});
+        auto panels = [&]
+        {
+          [h.draw setModelShader:shader parameters:{.28f, .28f, .28f, 1}];
+          for (int panel : {0, 1})
+          {
+            float width = panel ? 1.f : 4.f;
+            [h.draw drawModel:model
+                     position:{0, 0, panel * .16f}
+                     rotation:{}
+                        scale:{width, width, 1}
+                        color:{1, 1, 1, 1}];
+          }
+        };
+        alloy3d::PostProcessing3D settings;
+        h.post->set(settings);
+        auto plain    = h.Run(camera, panels);
+        settings.ssao = true;
+        h.post->set(settings);
+        auto shaded = h.Run(camera, panels);
+        Check(h.post->bytes() > bytes, "SSAO targets missing from memory stats");
+        size_t darker = 0;
+        for (size_t i = 0; i < plain.size(); ++i)
+          if ((plain[i] & 255) > (shaded[i] & 255) + 4)
+            ++darker;
+        Check(darker > 200 && center(plain) == center(shaded),
+              "SSAO did not isolate the panel edge");
+        settings.ssao = false;
+        h.post->set(settings);
+        Check(h.Run(camera, panels) == plain, "Disabling SSAO changed the original frame");
         [model release];
         auto smallerDesc =
             [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
