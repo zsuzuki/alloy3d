@@ -130,7 +130,7 @@ struct AnimationSamplerData
 {
   std::vector<float>       times;
   std::vector<simd_float4> values;
-  bool                     step = false;
+  cgltf_interpolation_type interpolation = cgltf_interpolation_type_linear;
 };
 
 struct AnimationChannelData
@@ -519,62 +519,39 @@ id<MTLTexture> LoadModelTexture(cgltf_texture *texture, id<MTLDevice> device, bo
   return [cached retain];
 }
 
+template <bool Rotation = false>
 simd_float4 SampleChannel(const AnimationSamplerData &sampler, float time)
 {
-  if (sampler.times.empty() || sampler.values.empty())
-  {
-    return simd_make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-  }
-  if (time <= sampler.times.front())
-  {
-    return sampler.values.front();
-  }
-  if (time >= sampler.times.back())
-  {
-    return sampler.values.back();
-  }
+  const auto &times  = sampler.times;
+  const auto &values = sampler.values;
+  const bool  cubic  = sampler.interpolation == cgltf_interpolation_type_cubic_spline;
+  // glTF cubic keys store [incoming tangent, value, outgoing tangent].
+  auto key = [&](size_t i) { return values[cubic ? 3 * i + 1 : i]; };
+  auto finish = [](simd_float4 value) { return Rotation ? NormalizeQuat(value) : value; };
+  if (time <= times.front())
+    return finish(key(0));
+  if (time >= times.back())
+    return finish(key(times.size() - 1));
 
-  auto hi = std::upper_bound(sampler.times.begin(), sampler.times.end(), time);
-  auto i1 = static_cast<size_t>(hi - sampler.times.begin());
-  auto i0 = i1 - 1;
-  if (sampler.step)
-  {
-    return sampler.values[i0];
-  }
+  const auto i1 = static_cast<size_t>(std::upper_bound(times.begin(), times.end(), time) - times.begin());
+  const auto i0 = i1 - 1;
+  if (sampler.interpolation == cgltf_interpolation_type_step)
+    return finish(values[i0]);
 
-  auto t0 = sampler.times[i0];
-  auto t1 = sampler.times[i1];
-  auto f  = t1 > t0 ? (time - t0) / (t1 - t0) : 0.0f;
-  return sampler.values[i0] + (sampler.values[i1] - sampler.values[i0]) * f;
-}
-
-simd_float4 SampleRotationChannel(const AnimationSamplerData &sampler, float time)
-{
-  if (sampler.times.empty() || sampler.values.empty())
+  const float dt = times[i1] - times[i0];
+  const float t  = (time - times[i0]) / dt;
+  if (cubic)
   {
-    return simd_make_float4(0.0f, 0.0f, 0.0f, 1.0f);
+    // Tangents are derivatives per second. Interpolate the authored quaternion
+    // components without flipping signs, then normalize the result.
+    const float t2 = t * t, t3 = t2 * t;
+    const auto  a = key(i0), b = key(i1);
+    return finish((2 * t3 - 3 * t2 + 1) * a + ((t3 - 2 * t2 + t) * dt) * values[3 * i0 + 2] +
+                  (3 * t2 - 2 * t3) * b + ((t3 - t2) * dt) * values[3 * i1]);
   }
-  if (time <= sampler.times.front())
-  {
-    return NormalizeQuat(sampler.values.front());
-  }
-  if (time >= sampler.times.back())
-  {
-    return NormalizeQuat(sampler.values.back());
-  }
-
-  auto hi = std::upper_bound(sampler.times.begin(), sampler.times.end(), time);
-  auto i1 = static_cast<size_t>(hi - sampler.times.begin());
-  auto i0 = i1 - 1;
-  if (sampler.step)
-  {
-    return NormalizeQuat(sampler.values[i0]);
-  }
-
-  auto t0 = sampler.times[i0];
-  auto t1 = sampler.times[i1];
-  auto f  = t1 > t0 ? (time - t0) / (t1 - t0) : 0.0f;
-  return LerpQuat(sampler.values[i0], sampler.values[i1], f);
+  if constexpr (Rotation)
+    return LerpQuat(values[i0], values[i1], t);
+  return values[i0] + (values[i1] - values[i0]) * t;
 }
 
 std::vector<NodeData> BuildNodes(const cgltf_data *data, std::vector<PoseData> &bindPose)
@@ -665,7 +642,7 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
     {
       const auto &srcSampler = src.samplers[samplerIndex];
       auto       &dstSampler = dst.samplers[samplerIndex];
-      dstSampler.step        = srcSampler.interpolation == cgltf_interpolation_type_step;
+      dstSampler.interpolation = srcSampler.interpolation;
 
       if (srcSampler.input != nullptr)
       {
@@ -673,12 +650,19 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
         for (cgltf_size i = 0; i < srcSampler.input->count; i++)
         {
           cgltf_float value = 0.0f;
-          cgltf_accessor_read_float(srcSampler.input, i, &value, 1);
+          if (!cgltf_accessor_read_float(srcSampler.input, i, &value, 1) ||
+              !std::isfinite(value) || value < 0 || (i && value <= dstSampler.times[i - 1]))
+          {
+            dstSampler.times.clear();
+            break;
+          }
           dstSampler.times[i] = value;
-          dst.duration        = std::max(dst.duration, value);
         }
       }
 
+      if (dstSampler.times.empty())
+        continue;
+      dst.duration = std::max(dst.duration, dstSampler.times.back());
       if (srcSampler.output != nullptr)
       {
         dstSampler.values.resize(srcSampler.output->count);
@@ -718,6 +702,11 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
       default:
         continue;
       }
+      const auto &sampler = dst.samplers[channel.samplerIndex];
+      const bool cubic = sampler.interpolation == cgltf_interpolation_type_cubic_spline;
+      if (sampler.times.size() < (cubic ? 2u : 1u) ||
+          sampler.values.size() != sampler.times.size() * (cubic ? 3 : 1))
+        continue;
       dst.channels.push_back(channel);
     }
   }
@@ -1756,7 +1745,7 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
       }
       case AnimationPath::Rotation:
       {
-        node.rotation  = SampleRotationChannel(sampler, time);
+        node.rotation  = SampleChannel<true>(sampler, time);
         node.hasMatrix = false;
         break;
       }

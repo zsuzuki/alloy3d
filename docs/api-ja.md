@@ -162,6 +162,11 @@ GLBの透明モード・両面・Unlitは自動反映します。[基本マテ�
 - `RigTransform(index, transform)`
 - `RigPosition(index, position)`
 
+移動・回転・スケールのキーは、glTFのSTEP、LINEAR、CUBICSPLINEに対応します。
+再生時刻は秒単位で、負の値は先頭、クリップの長さを超えるとループします。
+ブレンド率は0〜1に制限します。再生時刻またはブレンド率にNaNや無限大を渡すと、
+クリップ、時刻、姿勢を維持したまま、その呼び出しを無視します。
+
 ## Sprite
 
 `Sprite` は2Dスプライト描画用のC++インターフェースです。

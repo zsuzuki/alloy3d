@@ -12,7 +12,7 @@ from pathlib import Path
 import struct
 
 
-def generate(count):
+def generate(count, *, curves=False):
     binary = bytearray()
     views, accessors = [], []
 
@@ -100,6 +100,25 @@ def generate(count):
                 channel(i, "scale", [1, 1, 1, 1.02, .98, 1, 1, 1, 1], "VEC3", "LINEAR")
         clips.append({"name": "Wave" if clip == 0 else "Lift", "samplers": samplers, "channels": channels})
 
+    if curves:
+        # Hold the translation and rotation outside their key range. The scale
+        # track sets the clip duration and has unequal intervals on purpose.
+        def track(path, times, values, interpolation="CUBICSPLINE"):
+            kind = "VEC4" if path == "rotation" else "VEC3"
+            samplers.append({"input": accessor(times, "SCALAR", bounds=True),
+                             "output": accessor(values, kind), "interpolation": interpolation})
+            channels.append({"sampler": len(samplers) - 1,
+                             "target": {"node": node_index(0), "path": path}})
+
+        samplers, channels = [], []
+        track("translation", [.5, 2.5], [0, 0, 0, 1, 0, 0, 2, 0, 0,
+                                         -1, 0, 0, 3, 0, 0, 0, 0, 0])
+        track("rotation", [.5, 2.5], [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0,
+                                      0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0])
+        track("scale", [0, 1, 3], [v for x in (1, 2, 1)
+                                   for v in (0, 0, 0, x, 1, 1, 0, 0, 0)])
+        clips.append({"name": "Cubic", "samplers": samplers, "channels": channels})
+
     doc = {"asset": {"version": "2.0", "generator": "Alloy3D generate_animation_fixtures.py"},
            "scene": 0, "scenes": [{"nodes": [0]}], "nodes": nodes,
            "skins": [{"name": f"Rig{count}", "skeleton": 0,
@@ -121,9 +140,10 @@ def main():
     parser.add_argument("--output-dir", type=Path,
                         default=Path(__file__).resolve().parents[1] / "assets/tests/animation")
     args = parser.parse_args()
-    for count in (25, 100, 200):
-        path = args.output_dir / f"rig_{count}.glb"
-        data = generate(count)
+    for count in (25, 100, 200, 5):
+        curves = count == 5
+        path = args.output_dir / ("curves.glb" if curves else f"rig_{count}.glb")
+        data = generate(count, curves=curves)
         if args.check:
             if not path.exists() or path.read_bytes() != data:
                 raise SystemExit(f"Fixture differs: {path}")

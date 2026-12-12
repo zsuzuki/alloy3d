@@ -130,6 +130,32 @@ static void MatrixEqual(simd_float4x4 actual, simd_float4x4 expected)
             "matrix differs from analytic fixture pose");
 }
 
+static void VerifyCurves(id<MTLDevice> device, const std::filesystem::path &root)
+{
+  auto path  = root / "curves.glb";
+  auto model = [[MetalModel alloc] initWithFile:[NSString stringWithUTF8String:path.c_str()]
+                                         device:device];
+  Check(model.loaded && [model setAnimationName:@"Cubic"] && [model currentAnimationDuration] == 3,
+        "missing cubic test clip");
+  const auto joint = [model rigIndexForName:@"AnimationFixture_LongJointName_000"];
+  auto pose = [&](float time) {
+    [model setAnimationTime:time];
+    simd_float4x4 matrix;
+    Check([model rigTransformAtIndex:joint transform:&matrix], "missing curve joint");
+    return matrix;
+  };
+  const auto rootMatrix = Translation(simd_make_float3(.1f, -.1f, 0));
+  MatrixEqual(pose(0), simd_mul(rootMatrix, Local({{1, 0, 0}, {1, 1, 1}, 0})));
+  // At t=1.5s, the rotation spline yields (0,0,.75,.5) before normalization.
+  const auto mid = simd_mul(rootMatrix, Local({{2.75f, 0, 0}, {1.84375f, 1, 1},
+                                                2 * std::atan2(.75f, .5f)}));
+  MatrixEqual(pose(1.5f), mid);
+  Check(std::abs(pose(1).columns[3].x - 2.06875f) < .00001f, "cubic tangent scaling changed");
+  Check(std::abs(pose(2.75f).columns[3].x - 3.1f) < .00001f, "cubic last key not held");
+  MatrixEqual(pose(4.5f), mid);
+  [model release];
+}
+
 static void Append(std::vector<char> &output, const void *data, size_t size)
 {
   const char *p = static_cast<const char *>(data);
@@ -345,6 +371,7 @@ int main(int argc, char **argv)
           [device newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:argv[2]]]
                               error:&error];
       Check(library != nil, "shader library missing");
+      VerifyCurves(device, argv[1]);
       for (int count : {25, 100, 200})
       {
         auto path  = std::filesystem::path(argv[1]) / ("rig_" + std::to_string(count) + ".glb");
