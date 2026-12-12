@@ -12,6 +12,7 @@
 #import <ImageIO/ImageIO.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <arm_neon.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <cmath>
@@ -28,6 +29,11 @@
 namespace
 {
 constexpr int NoIndex = -1;
+uint64_t      NextShadowRevision()
+{
+  static std::atomic<uint64_t> serial{0};
+  return serial.fetch_add(1, std::memory_order_relaxed) + 1;
+}
 
 // Models and their LODs often embed identical images. Keep a bounded cache of
 // decoded Metal textures, with a single in-flight load per image/device/color
@@ -150,12 +156,58 @@ struct AnimationClipData
 // Immutable after loading, shared by independently animated model instances.
 struct ModelAssetData
 {
+  std::vector<alloy3d::ModelLight3D>       lights;
+  std::vector<alloy3d::ModelLightSwitch3D> switches;
+  std::vector<std::vector<size_t>>         emitters;
   std::vector<NodeData>          nodes;
   std::vector<int>               transformOrder;
   std::vector<PoseData>          bindPose;
   std::vector<SkinData>          skins;
   std::vector<AnimationClipData> animations;
 };
+
+void ReadLighting(ModelAssetData &asset, const cgltf_data *data, const cgltf_node *node)
+{
+  if (const auto *l = node->light)
+  {
+    using Type = alloy3d::PunctualType3D;
+    Type type;
+    switch (l->type)
+    {
+    case cgltf_light_type_point:
+      type = Type::Point;
+      break;
+    case cgltf_light_type_spot:
+      type = Type::Spot;
+      break;
+    case cgltf_light_type_directional:
+      type = Type::Directional;
+      break;
+    default:
+      return;
+    }
+    asset.lights.push_back({l->name ? l->name : (node->name ? node->name : ""),
+                            size_t(node - data->nodes),
+                            size_t(l - data->lights),
+                            type,
+                            {l->color[0], l->color[1], l->color[2]},
+                            l->intensity,
+                            l->range,
+                            l->spot_inner_cone_angle,
+                            l->spot_outer_cone_angle});
+  }
+  if (node->extras.data)
+  {
+    NSData *bytes = [NSData dataWithBytes:node->extras.data length:std::strlen(node->extras.data)];
+    NSDictionary *extras = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nullptr];
+    if ([extras isKindOfClass:NSDictionary.class] && [extras[@"interaction"] isEqual:@"toggle"] &&
+        [extras[@"light"] isKindOfClass:NSString.class] &&
+        [extras[@"emitter"] isKindOfClass:NSString.class])
+      asset.switches.push_back({node->name ? node->name : "",
+                                [extras[@"light"] UTF8String],
+                                [extras[@"emitter"] UTF8String]});
+  }
+}
 
 simd_float3 TransformPoint(const simd_float4x4 &m, simd_float3 p)
 {
@@ -788,6 +840,7 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
   id<MTLTexture>                                        roughnessTexture_, occlusionTexture_;
   float                                                 roughness_, occlusionStrength_, metallic_;
   simd_float3                                           emissive_;
+  bool                                                  emissionDisabled_;
   id<MTLTexture>                                        emissiveTexture_;
   NSUInteger                                            indexCount_;
   simd_float4                                           baseColor_;
@@ -800,6 +853,7 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
   std::shared_ptr<const std::vector<alloy3d::Bounds3D>> influenceBounds_;
   simd_float3                                           sortCenter_;
   alloy3d::Bounds3D                                     renderBounds_;
+  uint64_t                                              shadowRevision_;
   bool                                                  sortCenterDirty_;
 }
 
@@ -811,7 +865,14 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
 @synthesize occlusionTexture  = occlusionTexture_;
 @synthesize roughness         = roughness_;
 @synthesize metallic          = metallic_;
-@synthesize emissive          = emissive_;
+- (simd_float3)emissive
+{
+  return emissionDisabled_ ? simd_make_float3(0) : emissive_;
+}
+- (void)setEmissionDisabled:(bool)value
+{
+  emissionDisabled_ = value;
+}
 @synthesize emissiveTexture   = emissiveTexture_;
 @synthesize occlusionStrength = occlusionStrength_;
 @synthesize indexCount        = indexCount_;
@@ -835,6 +896,7 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
   self = [super init];
   if (self != nil)
   {
+    shadowRevision_ = NextShadowRevision();
     device_       = [vertexBuffer.device retain];
     vertexBuffer_ = [vertexBuffer retain];
     indexBuffer_  = [indexBuffer retain];
@@ -860,6 +922,7 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
   self = [super init];
   if (self != nil)
   {
+    shadowRevision_ = NextShadowRevision();
     device_     = [device retain];
     texture_    = [texture retain];
     indexCount_ = indices.size();
@@ -1003,6 +1066,11 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
   return resources;
 }
 
+- (uint64_t)shadowRevision
+{
+  return shadowRevision_;
+}
+
 - (bool)hasIdentityTransform
 {
   return skinIndex_ == NoIndex && jointMatrices_.size() == 1 &&
@@ -1113,6 +1181,7 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
     part->roughness_         = roughness_;
     part->metallic_          = metallic_;
     part->emissive_          = emissive_;
+    part->emissionDisabled_  = emissionDisabled_;
     part->emissiveTexture_   = [emissiveTexture_ retain];
     part->occlusionStrength_ = occlusionStrength_;
     part->influenceBounds_   = influenceBounds_;
@@ -1151,6 +1220,20 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
   return vertexBuffer_;
 }
 
+- (void)bindJointMatrices:(nonnull id<MTLRenderCommandEncoder>)encoder page:(NSUInteger)page
+{
+  // A rigid part has a single transform. Copy it into Metal's command storage
+  // without a separate per-part allocation the first time it enters the view.
+  if (skinIndex_ == NoIndex && jointMatrices_.size() == 1)
+    [encoder setVertexBytes:jointMatrices_.data()
+                     length:sizeof(simd_float4x4)
+                    atIndex:BufferIndexJointMatrices];
+  else
+    [encoder setVertexBuffer:[self jointMatrixBufferForPage:page]
+                      offset:0
+                     atIndex:BufferIndexJointMatrices];
+}
+
 - (nullable id<MTLBuffer>)jointMatrixBufferForPage:(NSUInteger)pageIndex
 {
   auto         buffer         = jointMatrixBuffers_[pageIndex % 3];
@@ -1187,19 +1270,26 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
       skinIndex_ >= 0 && skinIndex_ < skins.size() ? &skins[skinIndex_] : nullptr;
   if (skin == nullptr)
   {
+    if (jointMatrices_.size() != 1 || !simd_equal(jointMatrices_[0], nodeWorld))
+      shadowRevision_ = NextShadowRevision();
     jointMatrices_.resize(1);
     jointMatrices_[0] = nodeWorld;
     return;
   }
 
+  bool changed = jointMatrices_.size() != skin->joints.size();
   jointMatrices_.resize(std::max<size_t>(1, skin->joints.size()));
   for (size_t i = 0; i < skin->joints.size(); i++)
   {
     auto jointNode    = skin->joints[i];
-    jointMatrices_[i] = jointNode >= 0 && jointNode < nodeWorldMatrices.size()
+    auto matrix       = jointNode >= 0 && jointNode < nodeWorldMatrices.size()
                             ? simd_mul(nodeWorldMatrices[jointNode], skin->inverseBindMatrices[i])
                             : matrix_identity_float4x4;
+    changed |= !simd_equal(jointMatrices_[i], matrix);
+    jointMatrices_[i] = matrix;
   }
+  if (changed)
+    shadowRevision_ = NextShadowRevision();
 }
 
 @end
@@ -1224,6 +1314,9 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
   std::vector<simd_float4x4>            localMatrices_;
   std::vector<simd_float4x4>            currentWorldMatrices_;
   std::vector<uint8_t>                  overridden_;
+  std::vector<float>                    lightMultipliers_;
+  alloy3d::Bounds3D                     casterBounds_;
+  bool                                  casterBoundsReady_;
 
   NSUInteger animationIndex_;
   float      currentTime_;
@@ -1280,6 +1373,7 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
       asset->skins      = BuildSkins(data);
       asset->animations = BuildAnimations(data);
 
+      std::vector<const cgltf_material *> materials;
       auto buildNode = [&](auto &&selfRef, const cgltf_node *node) -> void
       {
         if (node == nullptr)
@@ -1288,6 +1382,8 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
         }
 
         auto nodeIndex = NodeIndex(data, node);
+        if (data->scene && data->lights_count)
+          ReadLighting(*asset, data, node);
         if (node->mesh != nullptr)
         {
           for (cgltf_size primitiveIndex = 0; primitiveIndex < node->mesh->primitives_count;
@@ -1447,6 +1543,8 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
                            vertices:vertices
                          jointCount:skinIndex == NoIndex ? 1 : data->skins[skinIndex].joints_count
                              sources:textureSources];
+            if (data->lights_count)
+              materials.push_back(material);
             [parts addObject:part];
             [part release];
             [texture release];
@@ -1470,8 +1568,46 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
       {
         for (cgltf_size i = 0; i < data->nodes_count; i++)
         {
+          // The mesh fallback traverses descendants recursively. Read each light only once.
+          if (data->lights_count)
+            ReadLighting(*asset, data, &data->nodes[i]);
           buildNode(buildNode, &data->nodes[i]);
         }
+      }
+      lightMultipliers_.assign(asset->lights.size(), 1.f);
+      for (auto &link : asset->switches)
+      {
+        auto &indices = asset->emitters.emplace_back();
+        if (link.light.empty() || link.emitter.empty())
+          continue;
+        for (size_t i = 0; i < asset->lights.size(); ++i)
+        {
+          if (asset->lights[i].name != link.light)
+            continue;
+          if (link.lightIndex >= 0)
+          {
+            link.lightIndex = -1;
+            break;
+          }
+          link.lightIndex = int(i);
+        }
+        if (link.lightIndex < 0)
+          continue;
+        const cgltf_material *match = nullptr;
+        for (size_t i = 0; i < materials.size(); ++i)
+        {
+          auto m = materials[i];
+          if (!m || !m->name || link.emitter != m->name)
+            continue;
+          if (match && match != m)
+          {
+            indices.clear();
+            break;
+          }
+          match = m;
+          indices.push_back(i);
+        }
+        link.resolved = !indices.empty();
       }
       loaded_ = parts.count > 0;
     }
@@ -1495,6 +1631,57 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
   return self;
 }
 
+- (alloy3d::Bounds3D)casterBounds
+{
+  if (!casterBoundsReady_)
+  {
+    casterBounds_ = {};
+    for (ModelPart *part in parts_)
+    {
+      if (part.alphaMode == 2)
+        continue;
+      const auto b = part.renderBounds;
+      if (!b.isValid())
+      {
+        casterBounds_ = {}; // Unknown bounds must remain visible.
+        break;
+      }
+      casterBounds_.include(b);
+    }
+    casterBoundsReady_ = true;
+  }
+  return casterBounds_;
+}
+
+- (std::span<const alloy3d::ModelLight3D>)lights
+{
+  return asset_->lights;
+}
+- (std::span<const alloy3d::ModelLightSwitch3D>)lightSwitches
+{
+  return asset_->switches;
+}
+- (std::span<const float>)lightMultipliers
+{
+  return lightMultipliers_;
+}
+- (bool)setLightSwitch:(NSUInteger)index enabled:(bool)enabled
+{
+  if (index >= asset_->switches.size() || !asset_->switches[index].resolved)
+    return false;
+  lightMultipliers_[asset_->switches[index].lightIndex] = enabled ? 1.f : 0.f;
+  for (auto part : asset_->emitters[index])
+    [parts_[part] setEmissionDisabled:!enabled];
+  return true;
+}
+- (bool)setLightMultiplier:(float)value atIndex:(NSUInteger)index
+{
+  if (index >= lightMultipliers_.size() || !std::isfinite(value) || value < 0)
+    return false;
+  lightMultipliers_[index] = value;
+  return true;
+}
+
 - (MetalModel *)newInstance
 {
   auto            instance = [[MetalModel alloc] init];
@@ -1502,6 +1689,7 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
   try
   {
     instance->asset_          = asset_;
+    instance->lightMultipliers_ = lightMultipliers_;
     instance->loaded_         = loaded_;
     instance->animationIndex_ = animationIndex_;
     instance->currentTime_    = currentTime_;
@@ -1821,6 +2009,7 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
                                              : simd_mul(worldMatrices[parent], localMatrices[index]);
   }
 
+  casterBoundsReady_ = false;
   for (ModelPart *part in parts_)
   {
     [part updateWithNodeWorldMatrices:worldMatrices skins:asset_->skins];

@@ -368,6 +368,12 @@ add_test(NAME external_texture_regression COMMAND alloy3d_external_texture_regre
   ${CMAKE_BINARY_DIR}/shaders/shaders.metallib ${EXTERNAL_TEXTURE_FIXTURES})
 set_tests_properties(external_texture_regression PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77 TIMEOUT 90)
 
+add_executable(alloy3d_light_grid_regression light_grid_regression.mm)
+target_include_directories(alloy3d_light_grid_regression PRIVATE ../functions/src ../shaders)
+target_link_libraries(alloy3d_light_grid_regression PRIVATE Alloy3D::application)
+add_test(NAME light_grid_regression COMMAND alloy3d_light_grid_regression)
+set_tests_properties(light_grid_regression PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77)
+
 if(TARGET alloy3d_glb_checker)
   add_test(NAME glb_checker COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/glb_checker.py"

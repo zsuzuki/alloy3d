@@ -1,6 +1,7 @@
 #include "scene.h"
 #include <algorithm>
 #include <charconv>
+#include <exception>
 #include <vector>
 
 namespace checker
@@ -45,14 +46,39 @@ static bool number(NSString *arg, int &value)
   return r.ec == std::errc{} && r.ptr == end && value >= 0;
 }
 
+static bool point(NSString *arg, simd_float3 &out)
+{
+  auto parts = [arg componentsSeparatedByString:@","];
+  if (parts.count != 3)
+    return false;
+  for (int i = 0; i < 3; ++i)
+  {
+    char     *end  = nullptr;
+    NSString *part = parts[i];
+    float     v    = strtof(part.UTF8String, &end);
+    if (!part.length || *end || !std::isfinite(v))
+      return false;
+    out[i] = v;
+  }
+  return true;
+}
+
 int check(NSArray<NSString *> *args)
+try
 {
   NSString *usage =
       @"Usage: alloy3d_glb_checker [model.glb]\n"
        "       alloy3d_glb_checker --check model.glb [--png new.png] [--frames 1..10000]\n"
        "          [--clip index] [--time seconds] [--view angle|front|side|back|top]\n"
        "          [--mode lit|base|normal|uv|wire] [--zoom 0.1..100] [--ortho] [--shadows] "
-       "[--detail] [--no-normal-map]";
+       "[--detail] [--no-normal-map]\n"
+       "          [--lighting standard|glb|both] [--lights all|none|N] [--link-emitters] "
+       "[--ambient 0..1]\n"
+       "          [--hdr] [--exposure 0..16] [--eye x,y,z --target x,y,z] [--size WxH]\n"
+       "          [--game-lights | --open-world] [--lights-per-cell 1..32] [--cell-size metres] "
+       "[--default-range "
+       "metres]\n"
+       "          [--point-shadows 0..4] [--point-shadow-size 64..1024] [--no-shadow-cache]";
   if ([args[1] isEqual:@"--help"])
   {
     puts(usage.UTF8String);
@@ -64,10 +90,34 @@ int check(NSArray<NSString *> *args)
   NSString *png = nil, *viewName = @"angle", *mode = @"lit";
   int       frames = 30, clip = 0;
   float     time = 0, zoom = 1;
+  NSString *lighting     = nil;
+  bool      linkEmitters = false, game = false, overrideGrid = false;
+  auto      settings = alloy3d::ModelLighting3D::Game();
+  int       limit = -1, width = 1024, height = 1024;
+  bool      hasEye = false, hasTarget = false, hasAmbient = false;
   for (NSUInteger i = 3; i < args.count; ++i)
   {
     auto flag = args[i];
-    if ([flag isEqual:@"--ortho"])
+    if ([flag isEqual:@"--open-world"])
+    {
+      const auto preset             = alloy3d::ModelLighting3D::OpenWorld();
+      game                          = true;
+      settings.lightCullDistance    = preset.lightCullDistance;
+      settings.lightFadeWidth       = preset.lightFadeWidth;
+      settings.shadowCasterDistance = preset.shadowCasterDistance;
+    }
+    else if ([flag isEqual:@"--game-lights"])
+      game = true;
+    else if ([flag isEqual:@"--no-shadow-cache"])
+    {
+      settings.cachePointShadows = false;
+      overrideGrid               = true;
+    }
+    else if ([flag isEqual:@"--link-emitters"])
+      linkEmitters = true;
+    else if ([flag isEqual:@"--hdr"])
+      scene.hdr = true;
+    else if ([flag isEqual:@"--ortho"])
       scene.ortho = true;
     else if ([flag isEqual:@"--shadows"])
       scene.shadows = true;
@@ -86,7 +136,63 @@ int check(NSArray<NSString *> *args)
         mode = value;
       else if ([flag isEqual:@"--view"])
         viewName = value;
-      else if ([flag isEqual:@"--time"] || [flag isEqual:@"--zoom"])
+      else if ([flag isEqual:@"--size"])
+      {
+        auto dims = [value componentsSeparatedByString:@"x"];
+        if (dims.count != 2 || !number(dims[0], width) || !number(dims[1], height) || width < 64 ||
+            height < 64 || width > 4096 || height > 4096)
+          return fail(usage, 2);
+      }
+      else if ([flag isEqual:@"--lights-per-cell"] || [flag isEqual:@"--point-shadows"] ||
+               [flag isEqual:@"--point-shadow-size"])
+      {
+        int v = 0;
+        if (!number(value, v))
+          return fail(usage, 2);
+        if ([flag isEqual:@"--lights-per-cell"] && v >= 1 && v <= 32)
+          settings.lightsPerCell = v;
+        else if ([flag isEqual:@"--point-shadows"] && v <= 4)
+          settings.pointShadowCount = v;
+        else if ([flag isEqual:@"--point-shadow-size"] && v >= 64 && v <= 1024)
+          settings.shadowResolution = v;
+        else
+          return fail(usage, 2);
+        overrideGrid = true;
+      }
+      else if ([flag isEqual:@"--cell-size"] || [flag isEqual:@"--default-range"])
+      {
+        char *end = nullptr;
+        float v   = strtof(value.UTF8String, &end);
+        if (!value.length || *end || !std::isfinite(v))
+          return fail(usage, 2);
+        if ([flag isEqual:@"--cell-size"] && v >= .25f)
+          settings.cellSize = v;
+        else if ([flag isEqual:@"--default-range"] && v >= .01f)
+          settings.defaultRange = v;
+        else
+          return fail(usage, 2);
+        overrideGrid = true;
+      }
+      else if ([flag isEqual:@"--lighting"])
+        lighting = value;
+      else if ([flag isEqual:@"--lights"])
+      {
+        if ([value isEqual:@"all"])
+          limit = -1;
+        else if ([value isEqual:@"none"])
+          limit = 0;
+        else if (!number(value, limit))
+          return fail(usage, 2);
+      }
+      else if ([flag isEqual:@"--eye"] || [flag isEqual:@"--target"])
+      {
+        bool eye = [flag isEqual:@"--eye"];
+        if (!point(value, eye ? scene.eye : scene.targetPoint))
+          return fail(usage, 2);
+        (eye ? hasEye : hasTarget) = true;
+      }
+      else if ([flag isEqual:@"--time"] || [flag isEqual:@"--zoom"] ||
+               [flag isEqual:@"--exposure"] || [flag isEqual:@"--ambient"])
       {
         char *end = nullptr;
         float v   = strtof(value.UTF8String, &end);
@@ -94,7 +200,17 @@ int check(NSArray<NSString *> *args)
           return fail(usage, 2);
         if ([flag isEqual:@"--time"])
           time = v;
-        else if (v >= .1f && v <= 100)
+        else if ([flag isEqual:@"--ambient"] && v <= 1)
+        {
+          scene.ambient = v;
+          hasAmbient    = true;
+        }
+        else if ([flag isEqual:@"--exposure"] && v <= 16)
+        {
+          scene.exposure = v;
+          scene.hdr      = true;
+        }
+        else if ([flag isEqual:@"--zoom"] && v >= .1f && v <= 100)
           zoom = v;
         else
           return fail(usage, 2);
@@ -121,21 +237,68 @@ int check(NSArray<NSString *> *args)
     return fail(usage, 2);
   scene.viewpoint(direction);
 
+  if (!lighting)
+    lighting = game ? @"both" : @"standard";
+  if ((overrideGrid && !game) || (game && [lighting isEqual:@"standard"]))
+    return fail(usage, 2);
+  if (game)
+  {
+    scene.lighting = settings;
+    scene.hdr      = true;
+  }
+  scene.standardLight = [lighting isEqual:@"standard"] || [lighting isEqual:@"both"];
+  scene.glbLights     = [lighting isEqual:@"glb"] || [lighting isEqual:@"both"];
+  scene.fixedCamera   = hasEye && hasTarget;
+  if ((!scene.standardLight && !scene.glbLights) || hasEye != hasTarget ||
+      (!scene.standardLight && scene.shadows) ||
+      (scene.fixedCamera && (scene.ortho || direction || zoom != 1 ||
+                             !(simd_length(simd_cross(scene.targetPoint - scene.eye,
+                                                      simd_make_float3(0, 1, 0))) > 1e-6f))))
+    return fail(usage, 2);
+  if (!scene.standardLight && !hasAmbient)
+    scene.ambient = 0;
+
   auto device = MTLCreateSystemDefaultDevice();
   if (!device)
     return fail(@"Metal device unavailable", 77);
-  constexpr int size = 1024;
-  auto          view = [[MTKView alloc] initWithFrame:NSMakeRect(0, 0, size, size) device:device];
+  auto view = [[MTKView alloc] initWithFrame:NSMakeRect(0, 0, width, height) device:device];
   if (auto error = scene.initialize(view))
     return fail(error);
   if (auto error = scene.load([NSURL fileURLWithPath:args[2]].path, clip, time))
     return fail(error);
   scene.zoom = zoom;
+  const auto lights = [scene.model lights];
+  if (limit >= 0 && size_t(limit) > lights.size())
+    return fail(@"指定した灯数がモデルの光源数を超えています。", 2);
+  auto unsupported = [NSMutableArray array];
+  auto hasType     = [&](alloy3d::PunctualType3D type)
+  {
+    return std::any_of(lights.begin(), lights.end(), [&](const auto &l) { return l.type == type; });
+  };
+  if (hasType(alloy3d::PunctualType3D::Spot))
+    [unsupported addObject:@"spot_shadows"];
+  if (hasType(alloy3d::PunctualType3D::Directional))
+    [unsupported addObject:@"glb_directional_shadows"];
+  size_t enabled = 0;
+  for (size_t i = 0; i < lights.size(); ++i)
+  {
+    if (limit >= 0 && i >= size_t(limit))
+      [scene.model setLightMultiplier:0 atIndex:i];
+    else if (lights[i].intensity > 0)
+      ++enabled;
+  }
+  if (linkEmitters)
+  {
+    auto links = [scene.model lightSwitches];
+    for (size_t i = 0; i < links.size(); ++i)
+      if (links[i].resolved)
+        [scene.model setLightSwitch:i enabled:limit < 0 || links[i].lightIndex < limit];
+  }
   if (auto error = scene.setMode(Mode(index)))
     return fail(error);
   auto desc        = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:view.colorPixelFormat
-                                                                        width:size
-                                                                       height:size
+                                                                        width:width
+                                                                       height:height
                                                                     mipmapped:NO];
   desc.usage       = MTLTextureUsageRenderTarget;
   desc.storageMode = MTLStorageModeShared;
@@ -155,6 +318,8 @@ int check(NSArray<NSString *> *args)
   pass.stencilAttachment.texture       = depth;
   pass.stencilAttachment.loadAction    = MTLLoadActionClear;
   std::vector<double> cpu, gpu;
+  alloy3d::LightStats3D initial{};
+  size_t                measuredFaces = 0, measuredCells = 0;
   for (int frame = -3; frame < frames; ++frame)
   {
     @autoreleasepool
@@ -168,8 +333,13 @@ int check(NSArray<NSString *> *args)
       [commands waitUntilCompleted];
       if (commands.status != MTLCommandBufferStatusCompleted)
         return fail(commands.error.localizedDescription ?: @"Metal command failed");
+      auto lightStats = [scene.draw lightStats];
+      if (frame == -3)
+        initial = lightStats;
       if (frame >= 0)
       {
+        measuredFaces += lightStats.updatedShadowFaces;
+        measuredCells += lightStats.updatedCells;
         cpu.push_back(ms);
         double duration = (commands.GPUEndTime - commands.GPUStartTime) * 1000;
         if (duration > 0)
@@ -189,9 +359,64 @@ int check(NSArray<NSString *> *args)
   };
   NSMutableDictionary *report = [scene.info mutableCopy];
   auto                 span   = scene.bounds.max - scene.bounds.min;
+  auto                 stats  = [scene.draw lightStats];
+  [report removeObjectForKey:@"light_definitions"];
+  NSMutableArray *switches = [NSMutableArray array];
+  for (auto &link : [scene.model lightSwitches])
+    [switches addObject:@{
+      @"name" : @(link.name.c_str()),
+      @"light" : @(link.light.c_str()),
+      @"emitter" : @(link.emitter.c_str()),
+      @"resolved" : @(link.resolved)
+    }];
+  if (scene.fixedCamera)
+  {
+    auto xyz          = [](simd_float3 v) { return @[ @(v.x), @(v.y), @(v.z) ]; };
+    report[@"eye"]    = xyz(scene.eye);
+    report[@"target"] = xyz(scene.targetPoint);
+    viewName          = @"fixed";
+  }
   [report addEntriesFromDictionary:@{
+    @"lighting" : @{
+      @"mode" : lighting,
+      @"link_emitters" : @(linkEmitters),
+      @"ambient" : @(scene.ambient),
+      @"hdr" : @(scene.hdr),
+      @"exposure" : @(scene.exposure),
+      @"light_instances" : @(lights.size()),
+      @"light_definitions" : scene.info[@"light_definitions"],
+      @"enabled_lights" : @(enabled),
+      @"submitted_lights" : @(stats.submitted),
+      @"used_lights" : @(stats.used),
+      @"budget_dropped" : @(stats.dropped),
+      @"invalid_lights" : @(stats.invalid),
+      @"switches" : switches,
+      @"grid_enabled" : @(game),
+      @"light_cull_distance" : @(settings.lightCullDistance),
+      @"light_fade_width" : @(settings.lightFadeWidth),
+      @"shadow_caster_distance" : @(settings.shadowCasterDistance),
+      @"distance_culled_lights" : @(stats.distanceCulledLights),
+      @"fading_lights" : @(stats.fadingLights),
+      @"distance_culled_casters" : @(stats.distanceCulledCasters),
+      @"lights_per_cell" : @(game ? settings.lightsPerCell : 0),
+      @"default_range" : @(game ? settings.defaultRange : 0),
+      @"effective_cell_size" : @(stats.effectiveCellSize),
+      @"grid_cells" : @(stats.gridCells),
+      @"max_lights_in_cell" : @(stats.maxLightsInCell),
+      @"saturated_cells" : @(stats.saturatedCells),
+      @"initial_updated_cells" : @(initial.updatedCells),
+      @"measured_updated_cells" : @(measuredCells),
+      @"point_shadow_limit" : @(game ? settings.pointShadowCount : 0),
+      @"point_shadow_size" : @(game ? settings.shadowResolution : 0),
+      @"shadowed_lights" : @(stats.shadowedLights),
+      @"point_shadow_draws" : @(stats.pointShadowDraws),
+      @"initial_shadow_faces" : @(initial.updatedShadowFaces),
+      @"measured_shadow_faces" : @(measuredFaces),
+      @"shadow_cache" : @(game && settings.cachePointShadows),
+      @"unsupported" : unsupported
+    },
     @"device" : device.name,
-    @"resolution" : @[ @(size), @(size) ],
+    @"resolution" : @[ @(width), @(height) ],
     @"frames" : @(frames),
     @"size_xyz" : @[ @(span.x), @(span.y), @(span.z) ],
     @"clip" : @(clip),
@@ -217,5 +442,9 @@ int check(NSArray<NSString *> *args)
   fwrite(json.bytes, 1, json.length, stdout);
   puts("");
   return 0;
+}
+catch (const std::exception &error)
+{
+  return fail(@(error.what()));
 }
 } // namespace checker

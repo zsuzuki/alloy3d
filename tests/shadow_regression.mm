@@ -21,6 +21,52 @@ static void Model(Draw3D *draw, MetalModel *model, float x = -.3f, float z = 1, 
             scale:{scale, scale, scale}
             color:{1, 1, 1, alpha}];
 }
+static void TestCasterRange(Harness &h, const std::filesystem::path &root)
+{
+  auto                model = h.Load(root / "single_sided.glb");
+  alloy3d::CameraData camera;
+  camera.buildModelView({0, 0, 5}, {0, 0, 0}, {0, 1, 0});
+  camera.buildOrthographic(4, 1, .1, 20);
+  alloy3d::DirectionalShadow3D shadow;
+  shadow.resolution = 128;
+  shadow.enabled    = true;
+  shadow.bounds     = {{-3, -3, -3}, {3, 3, 3}};
+  [h.draw setDirectionalShadow:shadow];
+  auto settings                 = alloy3d::ModelLighting3D::OpenWorld();
+  settings.shadowCasterDistance = 5;
+  settings.pointShadowCount     = 0;
+  std::vector<Instance> placements(2);
+  placements[0].position = {-.4f, 0, 1};
+  placements[1].position = {.4f, 0, -1};
+  for (bool cull : {false, true})
+  {
+    [h.draw setShadowCulling:cull];
+    auto batch = h.Run(camera,
+                       [&]
+                       {
+                         [h.draw setModelLighting:settings];
+                         [h.draw drawModelInstances:model instances:placements];
+                       });
+    Check([h.draw lightStats].distanceCulledCasters == 1 && [h.draw shadowDrawCallCount] == 1,
+          "one distant instance should lose its shadow");
+    auto reference =
+        h.Run(camera,
+              [&]
+              {
+                [h.draw setModelLighting:alloy3d::ModelLighting3D{}];
+                for (int i = 0; i < 2; ++i)
+                {
+                  [h.draw setModelVisibility:alloy3d::ModelVisibility3D{true, i == 0}];
+                  [h.draw drawModelInstances:model
+                                   instances:std::span<const Instance>(placements).subspan(i, 1)];
+                }
+                [h.draw setModelVisibility:alloy3d::ModelVisibility3D{}];
+              });
+    Check(batch == reference, "shadow distance changed visible geometry");
+  }
+  [model release];
+}
+
 static void TestSunlight(Harness &h,const std::filesystem::path &root) {
  alloy3d::CameraData camera;camera.buildModelView({0,0,5},{0,0,0},{0,1,0});camera.buildOrthographic(4,1,.1,20);
  auto receiver=h.Load(root/"single_sided.glb");auto caster=h.Load(root/"single_sided.glb");
@@ -421,6 +467,7 @@ int main(int argc, char **argv)
         }
         Test(h, argv[2]);
         TestSunlight(h, argv[2]);
+        TestCasterRange(h, argv[2]);
       }
       [device release];
       return 0;

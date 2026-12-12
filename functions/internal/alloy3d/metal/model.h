@@ -33,6 +33,8 @@
 // Conservative current-pose center for per-part transparency sorting (cached).
 @property(readonly) simd_float3       sortCenter;
 @property(readonly) alloy3d::Bounds3D renderBounds;
+// Unique for each geometry and pose revision, including motion with unchanged bounds.
+@property(readonly) uint64_t shadowRevision;
 
 - (nonnull instancetype)initWithVertexBuffer:(nonnull id<MTLBuffer>)vertexBuffer
                                  indexBuffer:(nonnull id<MTLBuffer>)indexBuffer
@@ -41,6 +43,7 @@
                                    baseColor:(simd_float4)baseColor;
 - (nonnull NSArray<id<MTLResource>> *)resources;
 - (nullable id<MTLBuffer>)vertexBufferForPage:(NSUInteger)pageIndex;
+- (void)bindJointMatrices:(nonnull id<MTLRenderCommandEncoder>)encoder page:(NSUInteger)page;
 - (nullable id<MTLBuffer>)jointMatrixBufferForPage:(NSUInteger)pageIndex;
 
 @end
@@ -48,6 +51,8 @@
 @interface MetalModel : NSObject
 
 @property(readonly) BOOL loaded;
+// Conservative aggregate for the current pose. No vertex readback.
+@property(readonly) alloy3d::Bounds3D casterBounds;
 @property(readonly) NSArray<ModelPart *> *_Nonnull parts;
 
 - (nonnull instancetype)initWithFile:(nonnull NSString *)fname device:(nonnull id<MTLDevice>)device;
@@ -55,6 +60,11 @@
 - (BOOL)getBounds:(nonnull alloy3d::Bounds3D *)bounds;
 // Diagnostic identity for immutable node/skin/clip data (not a public API).
 - (BOOL)sharesAssetWith:(nonnull MetalModel *)other;
+- (std::span<const alloy3d::ModelLight3D>)lights;
+- (std::span<const alloy3d::ModelLightSwitch3D>)lightSwitches;
+- (std::span<const float>)lightMultipliers;
+- (bool)setLightSwitch:(NSUInteger)index enabled:(bool)enabled;
+- (bool)setLightMultiplier:(float)value atIndex:(NSUInteger)index;
 - (NSUInteger)animationCount;
 - (nonnull NSString *)animationNameAtIndex:(NSUInteger)index;
 - (float)animationDurationAtIndex:(NSUInteger)index;

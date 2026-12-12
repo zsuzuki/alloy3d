@@ -121,6 +121,19 @@ public:
   {
     return model_ != nil && [model_ getBounds:&bounds];
   }
+  std::span<const alloy3d::ModelLight3D>       Lights() const override { return [model_ lights]; }
+  std::span<const alloy3d::ModelLightSwitch3D> LightSwitches() const override
+  {
+    return [model_ lightSwitches];
+  }
+  bool SetLightSwitch(size_t index, bool enabled) override
+  {
+    return [model_ setLightSwitch:index enabled:enabled];
+  }
+  bool SetLightMultiplier(size_t index, float value) override
+  {
+    return [model_ setLightMultiplier:value atIndex:index];
+  }
   std::size_t AnimationCount() const override
   {
     return model_ != nil ? [model_ animationCount] : 0;
@@ -238,6 +251,7 @@ public:
     stats.vertexBufferBytes += other.vertexBufferBytes;
     stats.instanceBufferBytes += other.instanceBufferBytes;
     stats.shadowMapBytes += other.shadowMapBytes;
+    stats.lightBufferBytes += other.lightBufferBytes;
     stats.textBitmapCacheBytes += other.textBitmapCacheBytes;
     stats.textTextureCacheBytes += other.textTextureCacheBytes;
     stats.textCacheEntries += other.textCacheEntries;
@@ -433,6 +447,21 @@ public:
     return true;
   }
 
+  bool SetModelLighting3D(const alloy3d::ModelLighting3D &settings) override
+  {
+    [draw3d_ setModelLighting:settings];
+    return true;
+  }
+  bool SubmitModelLights3D(ModelPtr model, simd_float3 position, simd_float3 rotation,
+                           simd_float3 scale) override
+  {
+    auto impl = std::dynamic_pointer_cast<ModelImpl>(model);
+    if (!impl)
+      return false;
+    [draw3d_ submitModelLights:impl->GetModel() position:position rotation:rotation scale:scale];
+    return true;
+  }
+  alloy3d::LightStats3D GetLightStats3D() const override { return [draw3d_ lightStats]; }
   void SetDirectionalLight3D(const alloy3d::DirectionalLight3D &light) override
   {
     [draw3d_ setDirectionalLight:light];

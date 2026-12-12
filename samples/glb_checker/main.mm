@@ -20,9 +20,44 @@ static constexpr CGFloat Panel = 324;
 @property(nonatomic, copy) void (^openFile)(NSString *);
 @end
 @implementation Stage
+- (BOOL)acceptsFirstResponder
+{
+  return YES;
+}
+- (void)mouseDown:(NSEvent *)event
+{
+  [self.window makeFirstResponder:self];
+}
+- (void)keyDown:(NSEvent *)event
+{
+  if (_scene->firstPerson && !(event.modifierFlags & NSEventModifierFlagCommand))
+  {
+    auto              key     = event.charactersIgnoringModifiers.lowercaseString;
+    const auto        yaw     = _scene->yaw;
+    const simd_float3 forward = {-sinf(yaw), 0, -cosf(yaw)}, right = {cosf(yaw), 0, -sinf(yaw)},
+                      up   = {0, 1, 0};
+    float             step = event.modifierFlags & NSEventModifierFlagShift ? .5f : .1f;
+    if ([key isEqual:@"w"])
+      _scene->eye += forward * step;
+    else if ([key isEqual:@"s"])
+      _scene->eye -= forward * step;
+    else if ([key isEqual:@"a"])
+      _scene->eye -= right * step;
+    else if ([key isEqual:@"d"])
+      _scene->eye += right * step;
+    else if ([key isEqual:@"q"])
+      _scene->eye -= up * step;
+    else if ([key isEqual:@"e"])
+      _scene->eye += up * step;
+    else
+      [super keyDown:event];
+    return;
+  }
+  [super keyDown:event];
+}
 - (void)mouseDragged:(NSEvent *)event
 {
-  if (event.modifierFlags & NSEventModifierFlagShift)
+  if (!_scene->firstPerson && (event.modifierFlags & NSEventModifierFlagShift))
   {
     [self rightMouseDragged:event];
     return;
@@ -33,12 +68,16 @@ static constexpr CGFloat Panel = 324;
 }
 - (void)rightMouseDragged:(NSEvent *)event
 {
+  if (_scene->firstPerson)
+    return;
   auto s = self.bounds.size;
   _scene->pan += simd_make_float2(-event.deltaX, event.deltaY) *
                  float(2.14 / (std::min(s.width, s.height) * _scene->zoom));
 }
 - (void)scrollWheel:(NSEvent *)event
 {
+  if (_scene->firstPerson)
+    return;
   float speed = event.hasPreciseScrollingDeltas ? .004f : .08f;
   _scene->zoom =
       std::clamp(_scene->zoom * expf(std::clamp(float(speed * event.scrollingDeltaY), -.25f, .25f)),
@@ -47,6 +86,8 @@ static constexpr CGFloat Panel = 324;
 }
 - (void)magnifyWithEvent:(NSEvent *)event
 {
+  if (_scene->firstPerson)
+    return;
   _scene->zoom = std::clamp(_scene->zoom * float(1 + event.magnification), .1f, 100.f);
 }
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender
@@ -76,7 +117,10 @@ static constexpr CGFloat Panel = 324;
   NSTextField         *nameLabel, *geometry, *perf, *timing, *welcome, *warnings;
   NSPopUpButton       *clips, *modes, *views, *backgrounds;
   NSButton            *play, *reload, *shadow, *grid, *box, *detail, *normalMap, *ortho;
-  NSSlider            *timeline, *light;
+  NSSlider            *timeline, *light, *ambient;
+  NSPopUpButton       *lightingMode, *cellLimit, *pointLimit, *lamps;
+  NSButton            *linkEmitters, *lampOn, *allOn, *allOff, *debugLight, *walk;
+  NSTextField         *lightingStats;
   Scene                scene;
   float                seconds;
   bool                 playing;
@@ -132,10 +176,14 @@ static constexpr CGFloat Panel = 324;
 - (void)buildInspector
 {
   auto root              = window.contentView;
-  panel                  = [[Inspector alloc]
+  auto scroll                = [[NSScrollView alloc]
       initWithFrame:NSMakeRect(stage.frame.size.width, 0, Panel, root.bounds.size.height)];
-  panel.autoresizingMask = NSViewMinXMargin | NSViewHeightSizable;
-  [root addSubview:panel];
+  scroll.autoresizingMask    = NSViewMinXMargin | NSViewHeightSizable;
+  scroll.hasVerticalScroller = YES;
+  scroll.autohidesScrollers  = YES;
+  panel                      = [[Inspector alloc] initWithFrame:NSMakeRect(0, 0, Panel, 1004)];
+  scroll.documentView        = panel;
+  [root addSubview:scroll];
   nameLabel          = [self label:@"GLB Checker" y:17 height:25];
   nameLabel.font     = [NSFont systemFontOfSize:17 weight:NSFontWeightSemibold];
   auto open          = [self button:@"GLB を開く…" action:@selector(open:) x:16 y:47 w:150];
@@ -186,29 +234,86 @@ static constexpr CGFloat Panel = 324;
   [panel addSubview:light];
   grid            = [self toggle:@"グリッド" x:20 y:480];
   box             = [self toggle:@"表示範囲" x:168 y:480];
-  shadow          = [self toggle:@"影" x:20 y:506];
+  shadow          = [self toggle:@"標準光の影" x:20 y:506];
   normalMap       = [self toggle:@"法線マップ" x:168 y:506];
   normalMap.state = NSControlStateValueOn;
   detail          = [self toggle:@"金属・粗さ・AO" x:20 y:532];
 
-  [self heading:@"アニメーション" y:571];
-  clips          = [self popup:@[ @"クリップなし" ] action:@selector(selectClip:) x:16 y:592 w:292];
+  linkEmitters = [self toggle:@"発光を連動" x:168 y:532];
+  [self heading:@"照明" y:568];
+  lightingMode = [self popup:@[ @"標準", @"GLB のみ · HDR", @"併用 · HDR" ]
+                      action:@selector(settings:)
+                           x:16
+                           y:590
+                           w:155];
+  cellLimit    = [self popup:@[
+    @"全体 64 灯",
+    @"区画 8 灯",
+    @"区画 12 灯",
+    @"区画 16 灯",
+    @"区画 24 灯",
+    @"区画 32 灯",
+    @"広域 16 灯"
+  ]
+                      action:@selector(settings:)
+                           x:174
+                           y:590
+                           w:135];
+  [cellLimit selectItemAtIndex:3];
+  pointLimit = [self popup:@[
+    @"点光源の影なし",
+    @"点光源の影 1 灯",
+    @"点光源の影 2 灯",
+    @"点光源の影 3 灯",
+    @"点光源の影 4 灯"
+  ]
+                    action:@selector(settings:)
+                         x:16
+                         y:621
+                         w:155];
+  [pointLimit selectItemAtIndex:4];
+  debugLight             = [self toggle:@"位置・範囲" x:180 y:624];
+  auto ambientLabel      = [self label:@"環境光" y:658 height:22];
+  ambientLabel.frameSize = NSMakeSize(70, 22);
+  ambient                = [NSSlider sliderWithValue:scene.ambient
+                                            minValue:0
+                                            maxValue:1
+                                              target:self
+                                              action:@selector(settings:)];
+  ambient.frame          = NSMakeRect(94, 654, 210, 26);
+  [panel addSubview:ambient];
+  lamps            = [self popup:@[ @"光源なし" ] action:@selector(selectLamp:) x:16 y:683 w:218];
+  lampOn           = [self toggle:@"点灯" x:240 y:686];
+  lampOn.frameSize = NSMakeSize(68, 22);
+  lampOn.action    = @selector(switchLamp:);
+  allOn            = [self button:@"全点灯" action:@selector(switchLamp:) x:16 y:714 w:86];
+  allOff           = [self button:@"全消灯" action:@selector(switchLamp:) x:103 y:714 w:86];
+  walk             = [self toggle:@"一人称" x:201 y:718];
+  walk.enabled     = NO;
+  walk.frameSize   = NSMakeSize(107, 22);
+  debugLight.frameSize = NSMakeSize(128, 22);
+  lightingStats        = [self label:@"—" y:751 height:42];
+  [self selectLamp:nil];
+  [self heading:@"アニメーション" y:806];
+  clips          = [self popup:@[ @"クリップなし" ] action:@selector(selectClip:) x:16 y:827 w:292];
   clips.enabled  = NO;
   timeline       = [NSSlider sliderWithValue:0
                                     minValue:0
                                     maxValue:1
                                       target:self
                                       action:@selector(scrub:)];
-  timeline.frame = NSMakeRect(18, 626, 288, 23);
+  timeline.frame = NSMakeRect(18, 861, 288, 23);
   timeline.enabled = NO;
   [panel addSubview:timeline];
-  play         = [self button:@"再生" action:@selector(play:) x:16 y:655 w:102];
+  play         = [self button:@"再生" action:@selector(play:) x:16 y:890 w:102];
   play.enabled = NO;
-  timing       = [self label:@"—" y:660 height:23];
-  timing.frame = NSMakeRect(130, 661, 174, 22);
-  auto help    = [self label:@"ドラッグで回転  ·  右ドラッグで移動\nスクロールまたはピンチでズーム"
-                           y:701
-                      height:42];
+  timing       = [self label:@"—" y:895 height:23];
+  timing.frame = NSMakeRect(130, 896, 174, 22);
+  auto help =
+      [self label:@"ドラッグで回転  ·  右ドラッグで移動\nズームはスクロールかピンチ\n一人称は WASD "
+                  @"で移動、Q / E で上下"
+                y:935
+           height:60];
   help.font    = [NSFont systemFontOfSize:12];
   help.textColor = NSColor.secondaryLabelColor;
 }
@@ -285,6 +390,21 @@ static constexpr CGFloat Panel = 324;
   welcome.hidden = YES;
   reload.enabled = YES;
   [self showGeometry];
+  [lamps removeAllItems];
+  auto lights = [scene.model lights];
+  for (size_t i = 0; i < lights.size(); ++i)
+    [lamps addItemWithTitle:[NSString stringWithFormat:@"%zu  %@", i, @(lights[i].name.c_str())]];
+  if (lights.empty())
+    [lamps addItemWithTitle:@"光源なし"];
+  [lamps selectItemAtIndex:0];
+  [self selectLamp:nil];
+  walk.enabled = YES;
+  if (!again)
+  {
+    walk.state        = NSControlStateValueOff;
+    scene.firstPerson = false;
+    ortho.enabled     = YES;
+  }
   [clips removeAllItems];
   for (NSUInteger i = 0; i < scene.model.animationCount; ++i)
     [clips
@@ -336,6 +456,9 @@ static constexpr CGFloat Panel = 324;
 }
 - (void)fit:(id)sender
 {
+  walk.state        = NSControlStateValueOff;
+  scene.firstPerson = false;
+  ortho.enabled     = YES;
   if (scene.model && scene.fit())
     [self showGeometry];
 }
@@ -343,8 +466,102 @@ static constexpr CGFloat Panel = 324;
 {
   scene.viewpoint(views.indexOfSelectedItem);
 }
+- (void)selectLamp:(id)sender
+{
+  const bool hasLights = scene.model && ![scene.model lights].empty();
+  cellLimit.enabled    = scene.glbLights;
+  pointLimit.enabled   = scene.lighting.gridEnabled;
+  lamps.enabled = debugLight.enabled = hasLights;
+  lampOn.enabled = allOn.enabled = allOff.enabled = hasLights && scene.glbLights;
+  linkEmitters.enabled = scene.model && ![scene.model lightSwitches].empty();
+  lampOn.state         = hasLights && [scene.model lightMultipliers][lamps.indexOfSelectedItem] > 0;
+  scene.debugLight     = hasLights && debugLight.state ? lamps.indexOfSelectedItem : -1;
+}
+- (void)switchLamp:(id)sender
+{
+  for (size_t i = 0; i < [scene.model lights].size(); ++i)
+    if (sender != lampOn || i == lamps.indexOfSelectedItem)
+      [scene.model
+          setLightMultiplier:sender == allOn || (sender == lampOn && lampOn.state) ? 1.f : 0.f
+                     atIndex:i];
+  if (linkEmitters.state)
+    [self syncEmitters];
+  [self selectLamp:nil];
+}
+- (void)syncEmitters
+{
+  if (!scene.model)
+    return;
+  auto links = [scene.model lightSwitches];
+  for (size_t i = 0; i < links.size(); ++i)
+  {
+    if (!links[i].resolved)
+      continue;
+    auto index = links[i].lightIndex;
+    auto value = [scene.model lightMultipliers][index];
+    // Unlinking restores the authored emission while preserving the current lamp state.
+    [scene.model setLightSwitch:i enabled:!linkEmitters.state || value > 0];
+    [scene.model setLightMultiplier:value atIndex:index];
+  }
+}
 - (void)settings:(id)sender
 {
+  if (sender == linkEmitters)
+    [self syncEmitters];
+  if (sender == lightingMode)
+  {
+    const auto index = lightingMode.indexOfSelectedItem;
+    const bool hdr   = index != 0;
+    if (hdr != scene.hdr)
+    {
+      Scene next{};
+      next.hdr = hdr;
+      if (auto error = next.initialize(stage))
+      {
+        [lightingMode selectItemAtIndex:scene.glbLights ? (scene.standardLight ? 2 : 1) : 0];
+        [self error:error];
+        return;
+      }
+      // Finish reads of model pages before switching command queues.
+      for (int i = 0; i < 3; ++i)
+        dispatch_semaphore_wait(slots, DISPATCH_TIME_FOREVER);
+      scene.draw     = next.draw;
+      scene.queue    = next.queue;
+      scene.post     = std::move(next.post);
+      scene.postPage = 0;
+      scene.hdr      = hdr;
+      scene.diagnostic.reset();
+      for (int i = 0; i < 3; ++i)
+        dispatch_semaphore_signal(slots);
+    }
+    scene.glbLights     = hdr;
+    scene.standardLight = index != 1;
+    ambient.floatValue  = scene.standardLight ? .32f : 0.f;
+  }
+  constexpr unsigned limits[] = {0, 8, 12, 16, 24, 32, 16};
+  const auto         index    = cellLimit.indexOfSelectedItem;
+  const auto         limit    = limits[index];
+  scene.lighting              = {};
+  if (scene.glbLights && limit)
+  {
+    scene.lighting =
+        index == 6 ? alloy3d::ModelLighting3D::OpenWorld() : alloy3d::ModelLighting3D::Game();
+    scene.lighting.lightsPerCell    = limit;
+    scene.lighting.pointShadowCount = pointLimit.indexOfSelectedItem;
+  }
+  shadow.enabled = light.enabled = scene.standardLight;
+  scene.ambient                  = ambient.floatValue;
+  [self selectLamp:nil];
+  if (sender == walk)
+  {
+    scene.firstPerson = walk.state;
+    if (scene.firstPerson)
+    {
+      scene.enterRoom(lamps.indexOfSelectedItem);
+      [window makeFirstResponder:stage];
+    }
+  }
+  ortho.enabled = !scene.firstPerson;
   if (auto error = scene.setMode(Mode(modes.indexOfSelectedItem)))
   {
     [modes selectItemAtIndex:scene.mode];
@@ -353,7 +570,7 @@ static constexpr CGFloat Panel = 324;
   scene.ortho      = ortho.state;
   scene.box        = box.state;
   scene.grid       = grid.state;
-  scene.shadows    = shadow.state;
+  scene.shadows    = shadow.enabled && shadow.state;
   scene.normalMap  = normalMap.state;
   scene.detail     = detail.state;
   scene.light      = light.floatValue;
@@ -476,6 +693,19 @@ static constexpr CGFloat Panel = 324;
   {
     auto s           = scene.info;
     auto pixels      = view.drawableSize;
+    auto lights               = [scene.draw lightStats];
+    lightingStats.stringValue = [NSString
+        stringWithFormat:@"点灯 %zu   選択 %zu   区画内最大 %zu\n点光源の影 %zu 灯   更新 %zu 面",
+                         lights.enabled,
+                         lights.used,
+                         lights.maxLightsInCell,
+                         lights.shadowedLights,
+                         lights.updatedShadowFaces];
+    lightingStats.toolTip =
+        [NSString stringWithFormat:@"距離で除外 %zu 灯・%zu 配置、フェード中 %zu 灯",
+                                   lights.distanceCulledLights,
+                                   lights.distanceCulledCasters,
+                                   lights.fadingLights];
     perf.stringValue = [NSString
         stringWithFormat:@"%.1f FPS   %.2f ms/f   %.0f×%.0f\nCPU %.3f ms   GPU %.3f ms\nDraw %lu + "
                          @"影 %lu   Load %.1f ms\nBuffer %.2f   Tex %.2f MiB",

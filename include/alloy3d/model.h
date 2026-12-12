@@ -4,6 +4,7 @@
 #pragma once
 
 #include <alloy3d/bounds.h>
+#include <alloy3d/lighting.h>
 #include <cstddef>
 #include <simd/simd.h>
 #include <simd/vector_make.h>
@@ -32,6 +33,26 @@ public:
   // On-demand O(index count) CPU query; no extra vertex copy or GPU readback.
   // False (and unchanged output) when unavailable, including custom implementations.
   virtual bool        GetBounds(Bounds3D &bounds) const { return false; }
+  virtual std::span<const ModelLight3D>       Lights() const { return {}; }
+  virtual std::span<const ModelLightSwitch3D> LightSwitches() const { return {}; }
+  // Return -1 for missing, empty or ambiguous names.
+  int LightIndex(std::string_view name) const
+  {
+    int  result = -1;
+    auto lights = Lights();
+    for (size_t i = 0; !name.empty() && i < lights.size(); ++i)
+      if (lights[i].name == name)
+      {
+        if (result >= 0)
+          return -1;
+        result = int(i);
+      }
+    return result;
+  }
+  // Toggle an explicit extras link. Unresolved links leave both states unchanged.
+  virtual bool SetLightSwitch(size_t index, bool enabled) { return false; }
+  // Per-instance multiplier. Zero disables without modifying the asset.
+  virtual bool        SetLightMultiplier(size_t index, float multiplier) { return false; }
   virtual std::size_t AnimationCount() const = 0;
   virtual std::string AnimationName(std::size_t index) const = 0;
   virtual float AnimationDuration(std::size_t index) const = 0;

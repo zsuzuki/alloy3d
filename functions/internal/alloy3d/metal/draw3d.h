@@ -140,6 +140,12 @@ enum class ScenePhase
 - (bool)setModelShader:(alloy3d::ModelShaderPtr)shader parameters:(simd_float4)parameters;
 - (void)setModelTextureTransform:(const alloy3d::ModelTextureTransform3D &)transform;
 - (void)setModelHighlight:(const alloy3d::ModelHighlight3D &)highlight;
+- (void)setModelLighting:(const alloy3d::ModelLighting3D &)settings;
+- (void)submitModelLights:(nonnull MetalModel *)model
+                 position:(simd_float3)position
+                 rotation:(simd_float3)rotation
+                    scale:(simd_float3)scale;
+- (alloy3d::LightStats3D)lightStats;
 - (void)setLightDirection:(simd_float3)direction ambient:(float)ambient diffuse:(float)diffuse;
 - (void)setDirectionalLight:(const alloy3d::DirectionalLight3D &)light;
 - (void)setDirectionalShadow:(const alloy3d::DirectionalShadow3D &)shadow;

@@ -141,7 +141,7 @@ vertex v2f modelVert3d(device const VertexDataModel3D *vertexData [[buffer(0)]],
       cameraData.fogColorAndEnabled.w != 0 ? -(cameraData.worldTransform * position).z : 0;
   // Custom surfaces need view position even with highlights disabled or unlit materials.
 #ifndef ALLOY3D_CUSTOM_SURFACE
-  if ((material.highlight.x > 0 && material.highlight.z != 0 && material.parameters.w == 0) ||
+  if (cameraData.punctualCount > 0 || (material.highlight.x > 0 && material.highlight.z != 0 && material.parameters.w == 0) ||
       (material.surfaceDetail.x != 0 && material.pbr.x > 0) ||
       material.normalMapping.x != 0 || material.transmission.w > 0 || material.softDistance > 0 ||
       material.screenSurface.x > 0 || material.screenSurface.z > 0 ||
@@ -184,7 +184,7 @@ vertex v2f modelInstanceVert3d(device const VertexDataModel3D     *vertexData [[
   o.viewDepth = cameraData.fogColorAndEnabled.w != 0 ? -(instance.modelView * position).z : 0;
   // Custom surfaces need view position even with highlights disabled or unlit materials.
 #ifndef ALLOY3D_CUSTOM_SURFACE
-  if ((material.highlight.x > 0 && material.highlight.z != 0 && material.parameters.w == 0) ||
+  if (cameraData.punctualCount > 0 || (material.highlight.x > 0 && material.highlight.z != 0 && material.parameters.w == 0) ||
       (material.surfaceDetail.x != 0 && material.pbr.x > 0) ||
       material.normalMapping.x != 0 || material.transmission.w > 0 || material.softDistance > 0 ||
       material.screenSurface.x > 0 || material.screenSurface.z > 0 ||
@@ -292,6 +292,32 @@ inline half3 SceneSurfaceColor(half3 color, float2 pixel, float3 position, float
   return color;
 }
 
+// Same +/-X, +/-Y, +/-Z order and camera up axes as PointShadowCache.
+inline float PointVisibility(float3 delta, float4 shadow, depth2d_array<float> maps)
+{
+  float3 a = abs(delta);
+  float major = max(a.x, max(a.y, a.z));
+  if (major <= 0) return 1;
+  float depth = shadow.y + shadow.z / major;
+  if (depth <= 0 || depth >= 1) return 1;
+  float2 uv;
+  uint face;
+  if (a.x >= max(a.y, a.z)) {
+    face = delta.x > 0 ? 0 : 1;
+    uv = float2(delta.x > 0 ? -delta.z : delta.z, delta.y);
+  } else if (a.y >= a.z) {
+    face = delta.y > 0 ? 2 : 3;
+    uv = float2(delta.x, delta.y > 0 ? -delta.z : delta.z);
+  } else {
+    face = delta.z > 0 ? 4 : 5;
+    uv = float2(delta.z > 0 ? delta.x : -delta.x, delta.y);
+  }
+  constexpr sampler pcf(coord::normalized, address::clamp_to_edge, filter::linear,
+                        compare_func::less_equal);
+  return maps.sample_compare(pcf, uv * (.5f / major) + .5f, uint(shadow.x) - 1 + face,
+                             depth - shadow.w);
+}
+
 fragment half4 modelFrag3d(
     v2f in [[stage_in]], bool frontFacing [[front_facing]],
     device const Uniforms          &cameraData [[buffer(1)]],
@@ -304,6 +330,10 @@ fragment half4 modelFrag3d(
     texturecube<half> environmentSpecular [[texture(9)]],
     texturecube<half> environmentDiffuse [[texture(10)]],
     texture2d<half> environmentBRDF [[texture(11)]],
+    device const PunctualUniforms *lights [[buffer(8)]],
+    device const ushort *cells [[buffer(9)]],
+    constant LightGridUniforms &grid [[buffer(10)]],
+    depth2d_array<float> pointDepth [[texture(12)]],
     constant SunlightMaskUniforms &sunlight [[buffer(7)]]
 #ifdef ALLOY3D_CUSTOM_SURFACE
                                                ,
@@ -486,6 +516,64 @@ fragment half4 modelFrag3d(
       specularColor = half3(mix(float3(specular), conductor, metallic)) * lightColor;
       litColor += specularColor;
     }
+  }
+  if (!unlit && cameraData.punctualCount > 0)
+  {
+    float3 direct = 0;
+    float3 albedo = float3(baseColor.rgb);
+    float3 v = material.highlight.z != 0 ? UnitModelNormal(-in.viewPosition) : float3(0,0,1);
+    float nv = saturate(dot(n,v));
+    float exponent = material.surfaceDetail.x != 0 || modifiedRoughness
+        ? clamp(2.f / max(roughness * roughness, .015f) - 2.f, 1.f, 128.f)
+        : material.highlight.y;
+    uint count = cameraData.punctualCount, offset = 0;
+    if (grid.dimensions.w) {
+      float3 world = (sunlight.viewToWorld * float4(in.viewPosition, 1)).xyz;
+      float3 cell = floor((world - grid.origin.xyz) * grid.origin.w);
+      uint3 dims = grid.dimensions.xyz;
+      if (all(cell >= 0) && all(cell < float3(dims))) {
+        uint3 p = uint3(cell);
+        offset = (1 + p.x + dims.x * (p.y + dims.y * p.z)) * grid.dimensions.w;
+      }
+      count = cells[offset];
+    }
+    for (uint i = 0; i < count; ++i)
+    {
+      PunctualUniforms light = lights[grid.dimensions.w ? uint(cells[offset + 1 + i]) : i];
+      float3 ray = -light.direction.xyz;
+      float attenuation = 1;
+      if (light.position.w >= 0)
+      {
+        float3 delta = light.position.xyz - in.viewPosition;
+        float d2 = max(dot(delta, delta), 1.e-8f);
+        ray = delta * rsqrt(d2);
+        float r2 = d2 * light.position.w * light.position.w;
+        float cone = saturate(dot(-ray, light.direction.xyz) * light.direction.w + light.color.w);
+        attenuation = saturate(1 - r2*r2) * (cone * cone) / d2;
+      }
+      float nl = saturate(dot(n, ray));
+      if (nl * attenuation <= 0)
+        continue;
+      if (light.shadow.x > 0) {
+        float3 delta = cameraData.iblViewToWorld * (in.viewPosition - light.position.xyz);
+        attenuation *= PointVisibility(delta, light.shadow, pointDepth);
+      }
+      float3 response = albedo * ((1-metallic) * nl);
+      if (nv > 0 && (metallic > 0 || material.highlight.x > 0))
+      {
+        float3 h = UnitModelNormal(ray + v);
+        float nh = saturate(dot(n,h));
+        float spec = material.highlight.x * pow(nh,exponent);
+        float alpha = max(roughness * roughness, .04f), a2 = alpha * alpha;
+        float denom = nh * nh * (a2 - 1) + 1;
+        float distribution = a2 / (M_PI_F * denom * denom);
+        float geometry = nl / ((nv + sqrt(a2 + (1-a2)*nv*nv)) * (nl + sqrt(a2 + (1-a2)*nl*nl)));
+        float3 fresnel = albedo + (1-albedo) * pow(1-saturate(dot(v,h)),5.f);
+        response += mix(float3(spec), fresnel * (distribution * geometry), metallic);
+      }
+      direct += response * light.color.rgb * attenuation;
+    }
+    litColor = half3(min(float3(litColor) + direct, float3(65504)));
   }
   if (!unlit && cameraData.iblParameters.x > 0)
   {

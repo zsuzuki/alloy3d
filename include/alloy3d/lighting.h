@@ -1,10 +1,82 @@
 #pragma once
 #include <alloy3d/bounds.h>
 #include <cstdint>
+#include <cstddef>
 #include <string>
 
 namespace alloy3d
 {
+enum class PunctualType3D
+{
+  Point,
+  Spot,
+  Directional
+};
+
+// One node attachment, indexed within a loaded model. The node supplies the
+// current pose. A definition can be referenced by more than one node.
+struct ModelLight3D
+{
+  std::string    name;
+  size_t         node, definition;
+  PunctualType3D type;
+  simd_float3    color;
+  float          intensity;            // candela (Point/Spot), lux (Directional)
+  float          range;                // 0 = unlimited
+  float          innerCone, outerCone; // half-angles in radians
+};
+
+struct ModelLightSwitch3D
+{
+  std::string name, light, emitter; // optional extras links, not inferred from names
+  int         lightIndex = -1;
+  bool        resolved   = false; // Both references are unique and the emitter material is in use.
+};
+
+// Opt-in world-space selection. Standalone defaults preserve the original light list.
+struct ModelLighting3D
+{
+  bool     gridEnabled       = false;
+  float    cellSize          = 2;   // World units, >= 0.25. May grow for very large scenes.
+  float    defaultRange      = 8;   // Only applies to lights with no authored range.
+  uint32_t lightsPerCell     = 16;  // 1..32, including GLB directional lights.
+  uint32_t pointShadowCount  = 0;   // 0..4 nearest active point lights, requires gridEnabled.
+  uint32_t shadowResolution  = 512; // 64..1024 per face
+  bool     cachePointShadows = true;
+  // Camera distance to the nearest edge of the light sphere / caster bounds.
+  // Zero disables each limit. Fade affects local light only, never emission.
+  float                  lightCullDistance    = 0;
+  float                  lightFadeWidth       = 0;
+  float                  shadowCasterDistance = 0;
+  static ModelLighting3D Game()
+  {
+    ModelLighting3D result;
+    result.gridEnabled      = true;
+    result.pointShadowCount = 4;
+    return result;
+  }
+  static ModelLighting3D OpenWorld()
+  {
+    auto result                 = Game();
+    result.lightCullDistance    = 32;
+    result.lightFadeWidth       = 6;
+    result.shadowCasterDistance = 18;
+    return result;
+  }
+};
+
+struct LightStats3D
+{
+  size_t enabled = 0, submitted = 0, used = 0, dropped = 0, invalid = 0;
+  size_t gridCells = 0, updatedCells = 0, saturatedCells = 0, maxLightsInCell = 0;
+  float  effectiveCellSize = 0;
+  size_t shadowedLights = 0, updatedShadowFaces = 0, pointShadowDraws = 0;
+  size_t distanceCulledLights = 0, fadingLights = 0, distanceCulledCasters = 0;
+};
+
+inline constexpr size_t MaxPunctualLights3D = 64;
+inline constexpr size_t MaxGridLights3D     = 4096;
+
 struct ModelTransmission3D
 {
   // Thin-surface backlighting; does not change alpha or refract the background.

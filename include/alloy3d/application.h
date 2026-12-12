@@ -192,6 +192,16 @@ public:
                           simd_float3 rotation, simd_float4 color,
                           TextAlign3D align = TextAlign3D::LeftBottom)                    = 0;
   using ModelPtr                                = std::shared_ptr<Model>;
+  // Persistent. Configure before submitting any light placements in a frame.
+  virtual bool SetModelLighting3D(const ModelLighting3D &) { return false; }
+  // Opt in once per placement per frame, independently of mesh visibility.
+  virtual bool SubmitModelLights3D(ModelPtr model, simd_float3 position, simd_float3 rotation,
+                                   simd_float3 scale)
+  {
+    return false;
+  }
+  virtual LightStats3D GetLightStats3D() const { return {}; }
+
   virtual ModelPtr LoadModel(std::string fname) = 0;
   // Retains only loading dependencies; callable from worker threads after this callback
   // context has expired. Each returned model must be published before owner-thread use.

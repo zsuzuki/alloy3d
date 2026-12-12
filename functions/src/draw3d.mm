@@ -4,6 +4,7 @@
 #include "dsemaphore.h"
 #include "ibl.h"
 #include "model_shader_source.h"
+#include "point_shadow_cache.h"
 #include "shader_def.h"
 #import <Metal/Metal.h>
 #include <algorithm>
@@ -92,6 +93,7 @@ struct DrawModel3D
   alloy3d::ModelScreenSpace3D       screenSpace;
   NSUInteger                        instanceOffset = 0;
   NSUInteger                        instanceCount  = 0;
+  size_t shadowOffset = 0; // Filled after submission, before encoding depth passes.
 
   DrawModel3D(MetalModel *m, simd_float3 p, simd_float3 r, simd_float3 s, simd_float4 c)
       : model([m retain]), position(p), rotation(r), scale(s), color(c)
@@ -197,6 +199,12 @@ alloy3d::Bounds3D WindBounds(alloy3d::Bounds3D bounds, const alloy3d::ModelWind3
   return bounds;
 }
 
+struct ShadowPlacement
+{
+  alloy3d::Bounds3D bounds;
+  bool              culled;
+};
+
 struct TransparentPart
 {
   const DrawModel3D *draw;
@@ -246,6 +254,12 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
 } // namespace
 
 @interface Draw3D ()
+- (bool)encodeDepth:(id<MTLCommandBuffer>)commands
+             camera:(alloy3d::CameraData *)camera
+              light:(const alloy3d::CameraData &)lightCamera
+                map:(id<MTLTexture>)map
+              slice:(NSUInteger)slice
+              point:(bool)point;
 @end
 
 @implementation Draw3D
@@ -296,6 +310,18 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
   std::vector<size_t>                                 visibleInstances_;
   alloy3d::metal::VertexBuffer<ModelInstanceUniforms> instanceBuffers_[3];
   NSUInteger                                          modelDrawCalls_;
+  alloy3d::ModelLighting3D                            modelLighting_;
+  std::vector<PunctualUniforms>                       lights_;
+  std::vector<float>                                  lightWeights_;
+  bool                                                lightsPrepared_;
+  std::vector<ShadowPlacement>                        shadowPlacements_;
+  std::vector<uint8_t>                                shadowInstanceMask_;
+  alloy3d::metal::LightGrid                           grid_;
+  alloy3d::metal::PointShadowCache                    pointCache_;
+  alloy3d::metal::VertexBuffer<PunctualUniforms>      lightBuffers_[3];
+  id<MTLTexture>                                      pointFallback_;
+  alloy3d::LightStats3D                               lastLightStats_;
+  alloy3d::LightStats3D                               lightStats_;
 
   std::shared_ptr<const int>        shaderOwner_;
   std::shared_ptr<MetalModelShader> modelShader_;
@@ -327,6 +353,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
   id<MTLRenderPipelineState>   opaqueInstanceShadow_;
   id<MTLRenderPipelineState>   shadowPipelines_[3]; // primitive, model, instanced model
   simd_float4x4                lightViewProjection_;
+  bool                         hadPlanes_;
   bool                         shadowReady_, instancesPrepared_, deferInstanceUniforms_;
   NSUInteger                   shadowDrawCalls_;
 
@@ -457,7 +484,11 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
   depthDesc.storageMode = MTLStorageModePrivate;
   depthDesc.usage       = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
   shadowFallback_       = [device_ newTextureWithDescriptor:depthDesc];
-  if (!shadowFallback_)
+  pointFallback_        = [shadowFallback_ newTextureViewWithPixelFormat:MTLPixelFormatDepth32Float
+                                                             textureType:MTLTextureType2DArray
+                                                                  levels:NSMakeRange(0, 1)
+                                                                  slices:NSMakeRange(0, 1)];
+  if (!shadowFallback_ || !pointFallback_)
     throw std::bad_alloc();
 }
 
@@ -729,6 +760,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
   iblTextures_.reset();
   [iblFallback_ release];
   [sunlightTexture_ release];
+  [pointFallback_ release];
   [shadowFallback_ release];
   [super dealloc];
 }
@@ -1155,6 +1187,103 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
 }
 
 //
+- (alloy3d::LightStats3D)lightStats
+{
+  return lastLightStats_;
+}
+
+- (void)setModelLighting:(const alloy3d::ModelLighting3D &)settings
+{
+  if (!std::isfinite(settings.cellSize) || settings.cellSize < .25f ||
+      !std::isfinite(settings.defaultRange) || settings.defaultRange < .01f ||
+      settings.lightsPerCell < 1 || settings.lightsPerCell > 32 || settings.pointShadowCount > 4 ||
+      (settings.pointShadowCount && !settings.gridEnabled) || settings.shadowResolution < 64 ||
+      settings.shadowResolution > 1024 || !std::isfinite(settings.lightCullDistance) ||
+      settings.lightCullDistance < 0 || !std::isfinite(settings.lightFadeWidth) ||
+      settings.lightFadeWidth < 0 || settings.lightFadeWidth > settings.lightCullDistance ||
+      !std::isfinite(settings.shadowCasterDistance) || settings.shadowCasterDistance < 0 ||
+      (settings.lightCullDistance && !settings.gridEnabled))
+    throw std::invalid_argument("Invalid model lighting settings");
+  if (!lights_.empty())
+    throw std::logic_error("Configure lighting before light submission");
+  modelLighting_ = settings;
+  if (!settings.gridEnabled)
+    grid_.clear();
+  if (!settings.pointShadowCount)
+    pointCache_.clear();
+}
+
+- (void)submitModelLights:(MetalModel *)model
+                 position:(simd_float3)position
+                 rotation:(simd_float3)rotation
+                    scale:(simd_float3)scale
+{
+  if (!model)
+    return;
+  const auto placement   = BuildModelMatrix(position, rotation, scale);
+  const auto lights      = [model lights];
+  const auto multipliers = [model lightMultipliers];
+  using Type             = alloy3d::PunctualType3D;
+  for (size_t i = 0; i < lights.size(); ++i)
+  {
+    const auto &light     = lights[i];
+    float       intensity = light.intensity * multipliers[i];
+    if (intensity == 0 && !modelLighting_.gridEnabled)
+      continue;
+    const bool    spot        = light.type == Type::Spot;
+    const bool    directional = light.type == Type::Directional;
+    simd_float4x4 node;
+    if (!std::isfinite(intensity) || intensity < 0 || !std::isfinite(light.range) ||
+        light.range < 0 || !simd_all(light.color >= 0.f) || !simd_all(light.color <= 1.f) ||
+        (spot && !(light.innerCone >= 0 && light.innerCone < light.outerCone &&
+                   light.outerCone <= Pi * .5f)) ||
+        ![model rigTransformAtIndex:light.node transform:&node])
+    {
+      ++lightStats_.invalid;
+      continue;
+    }
+    auto        world = simd_mul(placement, node);
+    simd_float3 axis  = {0, 0, 0};
+    if (spot || directional)
+      axis = simd_normalize(-world.columns[2].xyz);
+    auto pos = world.columns[3].xyz;
+    if (!std::isfinite(simd_length_squared(pos)) || !std::isfinite(simd_length_squared(axis)))
+    {
+      ++lightStats_.invalid;
+      continue;
+    }
+    if (intensity > 0)
+      ++lightStats_.enabled;
+    const auto limit =
+        modelLighting_.gridEnabled ? alloy3d::MaxGridLights3D : alloy3d::MaxPunctualLights3D;
+    if (!modelLighting_.lightCullDistance && lights_.size() >= limit)
+    {
+      if (intensity > 0)
+        ++lightStats_.dropped;
+      continue;
+    }
+    float distance = light.range;
+    if (distance == 0 && modelLighting_.gridEnabled)
+      distance = modelLighting_.defaultRange;
+    const float range = directional ? -1.f : distance > 0 ? 1.f / distance : 0.f;
+    if (!std::isfinite(range) || (range > 0 && !std::isfinite(1.f / range)))
+    {
+      ++lightStats_.invalid;
+      continue;
+    }
+    const float outer = std::cos(light.outerCone);
+    const float cone  = spot ? 1.f / std::max(.001f, std::cos(light.innerCone) - outer) : 0.f;
+    // Match the engine's unit diffuse response at 1000 lux.
+    if (intensity > 0)
+      ++lightStats_.submitted;
+    lights_.push_back(
+        {simd_make_float4(pos, range),
+         simd_make_float4(axis, cone),
+         simd_make_float4(light.color * (intensity * .001f), spot ? -outer * cone : 1.f),
+         {}});
+  }
+}
+
 - (void)setLightDirection:(simd_float3)direction ambient:(float)ambient diffuse:(float)diffuse
 {
   if (std::isfinite(direction.x) && std::isfinite(direction.y) && std::isfinite(direction.z))
@@ -1401,19 +1530,24 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
     return;
   // A shadow pass or multiple parts can reuse the same uniforms. For single-part
   // color batches, only write uniforms for placements that survive culling.
-  deferInstanceUniforms_ = frustumCulling_ && !shadowSettings_.enabled && !modelInstances_.empty() &&
-      std::none_of(drawModelList_.begin(), drawModelList_.end(), [](const auto &draw) {
-        return draw.instanceCount && draw.model.parts.count > 1;
-      });
+  deferInstanceUniforms_ =
+      frustumCulling_ && !shadowSettings_.enabled && !modelLighting_.pointShadowCount &&
+      !modelInstances_.empty() &&
+      std::none_of(drawModelList_.begin(),
+                   drawModelList_.end(),
+                   [](const auto &draw)
+                   { return draw.instanceCount && draw.model.parts.count > 1; });
   const size_t count = deferInstanceUniforms_ ? 0 : modelInstances_.size();
   auto instances = instanceBuffers_[pageIndex_].append(device_, 0, count);
-  if (frustumCulling_ || shadowCulling_)
+  if (frustumCulling_ || shadowCulling_ || modelLighting_.pointShadowCount ||
+      modelLighting_.shadowCasterDistance)
     instanceTransforms_.resize(modelInstances_.size());
   for (NSUInteger i = 0; i < modelInstances_.size(); ++i)
   {
     const auto &source = modelInstances_[i];
     const auto transform = BuildModelMatrix(source.position, source.rotation, source.scale);
-    if (frustumCulling_ || shadowCulling_)
+    if (frustumCulling_ || shadowCulling_ || modelLighting_.pointShadowCount ||
+        modelLighting_.shadowCasterDistance)
       instanceTransforms_[i] = transform;
     if (!deferInstanceUniforms_)
       WriteInstance(instances[i], source, simd_mul(view, transform));
@@ -1427,10 +1561,130 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
   return shadowDrawCalls_;
 }
 
+- (void)prepareLightList:(simd_float3)eye
+{
+  if (lightsPrepared_)
+    return;
+  lightsPrepared_ = true;
+  if (modelLighting_.lightCullDistance > 0)
+    alloy3d::metal::CullLights(lights_, lightWeights_, eye, modelLighting_, lightStats_);
+  if (modelLighting_.gridEnabled && lightStats_.submitted)
+    grid_.prepare(device_, lights_, modelLighting_, lightStats_);
+}
+
+// One conservative world-space bound per placement. Use the same decision
+// for cache invalidation, the directional pass and every point shadow face.
+- (void)prepareShadowPlacements:(alloy3d::CameraData *)camera
+{
+  shadowPlacements_.clear();
+  const float limit = modelLighting_.shadowCasterDistance;
+  if (!limit ||
+      (!shadowSettings_.enabled && !(modelLighting_.pointShadowCount && lightStats_.submitted)))
+    return;
+  [self prepareInstances:camera->getModelViewMatrix()];
+  const auto eye = camera->getEyePosition();
+  for (auto &draw : drawModelList_)
+  {
+    if (!draw.visibility.castShadow || draw.visibility.background ||
+        (!draw.instanceCount && draw.color.w < 1))
+      continue;
+    const auto bounds = WindBounds(draw.model.casterBounds, draw.wind);
+    draw.shadowOffset = shadowPlacements_.size();
+    for (size_t i = 0; i < std::max<size_t>(1, draw.instanceCount); ++i)
+    {
+      auto transform = draw.instanceCount
+                           ? instanceTransforms_[draw.instanceOffset + i]
+                           : BuildModelMatrix(draw.position, draw.rotation, draw.scale);
+      auto world     = bounds.transformed(transform);
+      bool culled =
+          world.isValid() &&
+          simd_distance_squared(eye, simd_clamp(eye, world.min, world.max)) > limit * limit;
+      shadowPlacements_.push_back({world, culled});
+      lightStats_.distanceCulledCasters += culled;
+    }
+  }
+}
+
+- (void)preparePointShadows:(id<MTLCommandBuffer>)commands camera:(alloy3d::CameraData *)camera
+{
+  if (!modelLighting_.gridEnabled || !lightStats_.submitted)
+  {
+    pointCache_.clear();
+    return;
+  }
+  if (!modelLighting_.pointShadowCount)
+    return;
+  [self prepareInstances:camera->getModelViewMatrix()];
+  // Immediate triangles have no persistent identity. Refresh conservatively.
+  pointCache_.begin(!modelLighting_.cachePointShadows || nbPlanes_ > 0 || hadPlanes_);
+  hadPlanes_ = nbPlanes_ > 0;
+  for (const auto &draw : drawModelList_)
+  {
+    if (!draw.visibility.castShadow || draw.visibility.background ||
+        (!draw.instanceCount && draw.color.w < 1))
+      continue;
+    auto uv = simd_make_float4(draw.textureTransform.scale, draw.textureTransform.offset);
+    for (NSUInteger i = 0; i < std::max<NSUInteger>(1, draw.instanceCount); ++i)
+    {
+      if (!shadowPlacements_.empty() && shadowPlacements_[draw.shadowOffset + i].culled)
+      {
+        pointCache_.skip(draw.model.parts.count);
+        continue;
+      }
+      auto index     = draw.instanceOffset + i;
+      auto transform = draw.instanceCount
+                           ? instanceTransforms_[index]
+                           : BuildModelMatrix(draw.position, draw.rotation, draw.scale);
+      auto coverage  = draw.instanceCount ? modelInstances_[index].coverage : draw.coverage;
+      for (ModelPart *part in draw.model.parts)
+      {
+        if (part.alphaMode == 2)
+        {
+          if (!shadowPlacements_.empty())
+            pointCache_.skip(1);
+          continue;
+        }
+        pointCache_.track(part.shadowRevision,
+                          transform,
+                          uv,
+                          coverage,
+                          draw.maxAnisotropy,
+                          WindBounds(part.renderBounds, draw.wind),
+                          draw.wind.strength > 0);
+      }
+    }
+  }
+  bool ok =
+      pointCache_.encode(device_,
+                         modelLighting_,
+                         grid_,
+                         lights_,
+                         camera->getEyePosition(),
+                         lightStats_,
+                         [&](const alloy3d::CameraData &light, id<MTLTexture> map, NSUInteger slice)
+                         {
+                           return [self encodeDepth:commands
+                                             camera:camera
+                                              light:light
+                                                map:map
+                                              slice:slice
+                                              point:true];
+                         });
+  if (!ok)
+  {
+    for (auto &l : lights_)
+      l.shadow = {};
+    lightStats_.shadowedLights = 0;
+  }
+}
+
 - (void)encodeShadowMap:(id<MTLCommandBuffer>)commands camera:(alloy3d::CameraData *)camera
 {
   shadowReady_     = false;
   shadowDrawCalls_ = 0;
+  [self prepareLightList:camera->getEyePosition()];
+  [self prepareShadowPlacements:camera];
+  [self preparePointShadows:commands camera:camera];
   if (!shadowSettings_.enabled)
     return;
   auto &map = shadowMaps_[pageIndex_];
@@ -1451,34 +1705,56 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
   auto lightCamera = alloy3d::BuildDirectionalShadowCamera3D(shadowSettings_, lightDirection_);
   lightViewProjection_ =
       simd_mul(lightCamera.getProjectionMatrix(), lightCamera.getModelViewMatrix());
-  const alloy3d::Frustum3D shadowFrustum(lightCamera);
   const auto view = camera->getModelViewMatrix();
   [self prepareInstances:view];
+  shadowReady_ = [self encodeDepth:commands
+                            camera:camera
+                             light:lightCamera
+                               map:map
+                             slice:0
+                             point:false];
+}
+
+- (bool)encodeDepth:(id<MTLCommandBuffer>)commands
+             camera:(alloy3d::CameraData *)camera
+              light:(const alloy3d::CameraData &)lightCamera
+                map:(id<MTLTexture>)map
+              slice:(NSUInteger)slice
+              point:(bool)point
+{
+  const bool cull      = point || shadowCulling_;
+  auto      &drawCalls = point ? lightStats_.pointShadowDraws : shadowDrawCalls_;
+  auto       viewProjection =
+      simd_mul(lightCamera.getProjectionMatrix(), lightCamera.getModelViewMatrix());
+  const alloy3d::Frustum3D shadowFrustum(lightCamera);
+  const auto               view = camera->getModelViewMatrix();
+
   auto pass                        = [MTLRenderPassDescriptor renderPassDescriptor];
   pass.depthAttachment.texture     = map;
+  pass.depthAttachment.slice       = slice;
   pass.depthAttachment.loadAction  = MTLLoadActionClear;
   pass.depthAttachment.storeAction = MTLStoreActionStore;
   pass.depthAttachment.clearDepth  = 1;
   auto encoder                     = [commands renderCommandEncoderWithDescriptor:pass];
   if (!encoder)
-    return;
-  encoder.label = @"Alloy3D directional shadow";
-  [encoder setDepthBias:0 slopeScale:shadowSettings_.slopeScale clamp:.01f];
+    return false;
+  encoder.label = point ? @"Alloy3D point shadow" : @"Alloy3D directional shadow";
+  [encoder setDepthBias:0 slopeScale:point ? 2.f : shadowSettings_.slopeScale clamp:.01f];
   [encoder setDepthStencilState:modelDepth_[0]];
   [encoder setFrontFacingWinding:MTLWindingCounterClockwise];
   [encoder setCullMode:MTLCullModeNone];
   Uniforms uniform{};
   if (nbPlanes_)
   {
-    uniform.perspectiveTransform = lightViewProjection_;
+    uniform.perspectiveTransform = viewProjection;
     uniform.worldTransform       = matrix_identity_float4x4;
     [encoder setRenderPipelineState:shadowPipelines_[0]];
     [encoder setVertexBytes:&uniform length:sizeof(uniform) atIndex:1];
     [encoder setVertexBuffer:verticesPlane_[pageIndex_].buffer() offset:0 atIndex:0];
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:nbPlanes_];
-    ++shadowDrawCalls_;
+    ++drawCalls;
   }
-  uniform.perspectiveTransform = simd_mul(lightViewProjection_, simd_inverse(view));
+  const auto fromView = simd_mul(viewProjection, simd_inverse(view));
   for (const auto &draw : drawModelList_)
   {
     if (!draw.visibility.castShadow || draw.visibility.background)
@@ -1486,9 +1762,31 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
     bool instanced = draw.instanceCount != 0;
     if (!instanced && draw.color.w < 1)
       continue;
-    uniform.worldTransform =
-        instanced ? view
-                  : simd_mul(view, BuildModelMatrix(draw.position, draw.rotation, draw.scale));
+    if (!shadowPlacements_.empty())
+    {
+      bool any = false;
+      if (instanced)
+        shadowInstanceMask_.resize(draw.instanceCount);
+      for (size_t i = 0; i < std::max<size_t>(1, draw.instanceCount); ++i)
+      {
+        const auto &placement = shadowPlacements_[draw.shadowOffset + i];
+        bool visible = !placement.culled && (!cull || shadowFrustum.intersects(placement.bounds));
+        if (instanced)
+          shadowInstanceMask_[i] = visible;
+        any |= visible;
+      }
+      if (!any)
+        continue;
+    }
+    // Cached point shadow maps should not pick up camera-dependent rounding.
+    uniform.perspectiveTransform = point && !instanced ? viewProjection : fromView;
+    uniform.worldTransform       = view;
+    simd_float4x4 model{};
+    if (!instanced)
+    {
+      model                  = BuildModelMatrix(draw.position, draw.rotation, draw.scale);
+      uniform.worldTransform = point ? model : simd_mul(view, model);
+    }
     uniform.modelColor = instanced ? simd_make_float4(1, 1, 1, 1) : draw.color;
     [encoder setVertexBytes:&uniform length:sizeof(uniform) atIndex:1];
     if (instanced)
@@ -1501,14 +1799,16 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
         continue;
       NSUInteger count  = instanced ? draw.instanceCount : 1;
       NSUInteger offset = draw.instanceOffset;
-      if (shadowCulling_)
+      if (cull || (instanced && !shadowPlacements_.empty()))
       {
         const auto bounds = WindBounds(part.renderBounds, draw.wind);
         if (instanced)
         {
           visibleInstances_.clear();
           for (size_t i = 0; i < draw.instanceCount; ++i)
-            if (shadowFrustum.intersects(bounds, instanceTransforms_[draw.instanceOffset + i]))
+            if ((shadowPlacements_.empty() || shadowInstanceMask_[i]) &&
+                (!cull ||
+                 shadowFrustum.intersects(bounds, instanceTransforms_[draw.instanceOffset + i])))
               visibleInstances_.push_back(draw.instanceOffset + i);
           count = visibleInstances_.size();
           if (!count)
@@ -1524,11 +1824,10 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
             instanceUsed_ += count;
           }
         }
-        else if (!shadowFrustum.intersects(
-                     bounds, BuildModelMatrix(draw.position, draw.rotation, draw.scale)))
+        else if (!shadowFrustum.intersects(bounds, model))
           continue;
       }
-      if (instanced && shadowCulling_)
+      if (instanced && (cull || !shadowPlacements_.empty()))
         [encoder setVertexBuffer:instanceBuffers_[pageIndex_].buffer()
                           offset:offset * sizeof(ModelInstanceUniforms)
                          atIndex:BufferIndexInstances];
@@ -1552,20 +1851,18 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
                             atIndex:TextureIndexColor];
       }
       [encoder setVertexBuffer:[part vertexBufferForPage:pageIndex_] offset:0 atIndex:0];
-      [encoder setVertexBuffer:[part jointMatrixBufferForPage:pageIndex_]
-                        offset:0
-                       atIndex:BufferIndexJointMatrices];
+      [part bindJointMatrices:encoder page:pageIndex_];
       [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
                           indexCount:part.indexCount
                            indexType:MTLIndexTypeUInt32
                          indexBuffer:part.indexBuffer
                    indexBufferOffset:0
                        instanceCount:count];
-      ++shadowDrawCalls_;
+      ++drawCalls;
     }
   }
   [encoder endEncoding];
-  shadowReady_ = true;
+  return true;
 }
 
 //
@@ -1794,6 +2091,43 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
     {
       [renderEncoder setCullMode:MTLCullModeNone];
       [self prepareInstances:mdlview];
+      // One view-space list per pass, shared by regular and instanced draws.
+      if (!background)
+        [self prepareLightList:camera->getEyePosition()];
+      uniform->punctualCount = background ? 0 : unsigned(lightStats_.submitted);
+      LightGridUniforms gridLayout{};
+      if (uniform->punctualCount)
+      {
+        if (modelLighting_.gridEnabled)
+        {
+          gridLayout = grid_.layout();
+          [renderEncoder setFragmentBuffer:grid_.buffer() offset:0 atIndex:9];
+        }
+        auto &buffer     = lightBuffers_[pageIndex_];
+        auto  viewLights = buffer.append(device_, 0, lights_.size());
+        for (size_t i = 0; i < lights_.size(); ++i)
+        {
+          auto &dst = viewLights[i];
+          dst       = lights_[i];
+          if (modelLighting_.lightCullDistance > 0)
+            dst.color.xyz *= lightWeights_[i];
+          dst.position.xyz  = simd_mul(mdlview, simd_make_float4(dst.position.xyz, 1.f)).xyz;
+          dst.direction.xyz = simd_mul(mdlview, simd_make_float4(dst.direction.xyz, 0.f)).xyz;
+        }
+        [renderEncoder setFragmentBuffer:buffer.buffer() offset:0 atIndex:8];
+      }
+      else
+      {
+        PunctualUniforms empty{};
+        [renderEncoder setFragmentBytes:&empty length:sizeof(empty) atIndex:8];
+      }
+      if (!gridLayout.dimensions.w)
+      {
+        uint32_t empty = 0;
+        [renderEncoder setFragmentBytes:&empty length:sizeof(empty) atIndex:9];
+      }
+      [renderEncoder setFragmentBytes:&gridLayout length:sizeof(gridLayout) atIndex:10];
+      [renderEncoder setFragmentTexture:pointCache_.texture() ?: pointFallback_ atIndex:12];
 
       SunlightMaskUniforms sunlight{};
       sunlight.viewToWorld = inverseView;
@@ -1879,9 +2213,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
           [renderEncoder setFragmentBytes:&modelUniform length:sizeof(modelUniform) atIndex:1];
         }
         [renderEncoder setVertexBuffer:[part vertexBufferForPage:pageIndex_] offset:0 atIndex:0];
-        [renderEncoder setVertexBuffer:[part jointMatrixBufferForPage:pageIndex_]
-                                offset:0
-                               atIndex:BufferIndexJointMatrices];
+        [part bindJointMatrices:renderEncoder page:pageIndex_];
         [renderEncoder setFragmentTexture:part.texture != nil ? part.texture : whiteTexture_
                                   atIndex:TextureIndexColor];
         [renderEncoder setFragmentTexture:part.normalTexture ? part.normalTexture : whiteTexture_
@@ -1899,6 +2231,9 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
                                  indexBuffer:part.indexBuffer
                            indexBufferOffset:0
                                instanceCount:instanced ? dmodel.instanceCount : 1];
+        if (!part.unlit && uniform->punctualCount && !lightStats_.used)
+          lightStats_.used =
+              modelLighting_.gridEnabled ? grid_.selectedCount() : uniform->punctualCount;
         ++modelDrawCalls_;
       };
       size_t                   usedInstances = instanceUsed_;
@@ -2075,6 +2410,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
     return;
   sceneColor_ = sceneDepth_ = nil;
 
+  lastLightStats_    = lightStats_;
   shadowReady_       = false;
   instancesPrepared_ = false;
   pageIndex_         = (pageIndex_ + 1) % 3;
@@ -2084,7 +2420,8 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
 - (void)discardFrame
 {
   // A depth prepass is GPU work even if the color encoder could not be created.
-  if (shadowReady_ || backgroundRendered_)
+  pointCache_.clear();
+  if (shadowReady_ || backgroundRendered_ || lightStats_.updatedShadowFaces)
     pageIndex_ = (pageIndex_ + 1) % 3;
   shadowReady_       = false;
   instancesPrepared_ = false;
@@ -2098,6 +2435,9 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
 // Called after the host acquires a free frame slot, before adding any draws.
 - (void)beginFrame
 {
+  lights_.clear();
+  lightsPrepared_     = false;
+  lightStats_         = {};
   backgroundRendered_ = false;
   sceneColor_ = sceneDepth_ = nil;
   shadowDrawCalls_          = 0;
@@ -2112,6 +2452,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
     verticesPlane_[pageIndex_].releaseUnused();
     textVertices_[pageIndex_].releaseUnused();
     instanceBuffers_[pageIndex_].releaseUnused();
+    lightBuffers_[pageIndex_].releaseUnused();
     releasePending_[pageIndex_] = false;
   }
 }
@@ -2136,6 +2477,13 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
     std::vector<simd_float4x4>{}.swap(instanceTransforms_);
     std::vector<size_t>{}.swap(visibleInstances_);
   }
+  if (lights_.empty())
+  {
+    std::vector<PunctualUniforms>{}.swap(lights_);
+    std::vector<float>{}.swap(lightWeights_);
+  }
+  grid_.clear();
+  pointCache_.clear();
   [fontRender_ clearRenderCache];
   [textTextureCache_ removeAllObjects];
   for (auto &pending : releasePending_)
@@ -2150,6 +2498,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
     stats.vertexBufferBytes +=
         vertices_[page].bytes() + verticesPlane_[page].bytes() + textVertices_[page].bytes();
     stats.instanceBufferBytes += instanceBuffers_[page].bytes();
+    stats.lightBufferBytes += lightBuffers_[page].bytes();
     stats.releasePending |= releasePending_[page];
     if (shadowMaps_[page])
     {
@@ -2158,6 +2507,9 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
           !shadowSettings_.enabled || shadowMaps_[page].width != shadowSettings_.resolution;
     }
   }
+  stats.lightBufferBytes += grid_.buffer().length;
+  auto point = pointCache_.texture();
+  stats.shadowMapBytes += point.width * point.height * point.arrayLength * sizeof(float);
   stats.shadowMapBytes += shadowFallback_ ? sizeof(float) : 0;
   stats.textBitmapCacheBytes  = [fontRender_ cacheBytes];
   stats.textTextureCacheBytes = [textTextureCache_ bytes];

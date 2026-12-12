@@ -19,7 +19,21 @@ NSString *Scene::initialize(MTKView *view)
   auto     library = [view.device newLibraryWithURL:url error:&error];
   if (!library)
     return error.localizedDescription;
-  draw = [[Draw3D alloc] initWithMetalKitView:view shaderlib:library];
+  draw =
+      [[Draw3D alloc] initWithMetalKitView:view
+                                 shaderlib:library
+                               colorFormat:hdr ? MTLPixelFormatRGBA16Float : view.colorPixelFormat];
+  if (hdr)
+  {
+    post = std::make_unique<alloy3d::metal::PostProcess>(view.device,
+                                                         library,
+                                                         view.colorPixelFormat,
+                                                         view.depthStencilPixelFormat,
+                                                         view.sampleCount);
+    alloy3d::PostProcessing3D settings;
+    settings.exposure = exposure;
+    post->set(settings);
+  }
   return nil;
 }
 
@@ -127,6 +141,7 @@ static NSDictionary *inspect(NSString *file, NSString **error)
   }
   warn(otherUV, @"UV 変換または TEXCOORD_0 以外を使用");
   return @{
+    @"light_definitions" : @(data->lights_count),
     @"meshes" : @(data->meshes_count),
     @"materials" : @(data->materials_count),
     @"skins" : @(data->skins_count),
@@ -233,36 +248,124 @@ bool Scene::fit()
   return true;
 }
 
+void Scene::enterRoom(size_t index)
+{
+  auto          lamps = [model lights];
+  simd_float4x4 pose;
+  eye = framing.min + (framing.max - framing.min) * .5f;
+  if (index < lamps.size() && lamps[index].type != alloy3d::PunctualType3D::Directional &&
+      [model rigTransformAtIndex:lamps[index].node transform:&pose])
+    eye = pose.columns[3].xyz - simd_make_float3(0, .8f, 0);
+  pitch = 0;
+}
+
+void Scene::drawLightGuide(simd_float3 pivot)
+{
+  auto lights = [model lights];
+  if (size_t(debugLight) >= lights.size())
+    return;
+  const auto   &lamp = lights[debugLight];
+  simd_float4x4 pose;
+  if (![model rigTransformAtIndex:lamp.node transform:&pose])
+    return;
+  auto  p     = pose.columns[3].xyz - pivot;
+  auto  color = simd_make_float4(1.f, .7f, .05f, 1.f);
+  float range = lamp.range > 0 ? lamp.range : lighting.gridEnabled ? lighting.defaultRange : 0;
+  using Type  = alloy3d::PunctualType3D;
+  for (int axis = 0; axis < 3; ++axis)
+  {
+    simd_float3 delta{};
+    delta[axis] = .12f;
+    [draw drawLine:p - delta to:p + delta color:color];
+  }
+  auto ring = [&](simd_float3 center, simd_float3 u, simd_float3 v, bool rays)
+  {
+    auto prev = center + u;
+    for (int i = 1; i <= 48; ++i)
+    {
+      float angle = float(M_PI) * i / 24;
+      auto  point = center + u * cosf(angle) + v * sinf(angle);
+      [draw drawLine:prev to:point color:color];
+      if (rays && i % 12 == 0)
+        [draw drawLine:p to:point color:color];
+      prev = point;
+    }
+  };
+  if (lamp.type == Type::Point)
+  {
+    if (range > 0)
+      for (int axis = 0; axis < 3; ++axis)
+      {
+        simd_float3 u{}, v{};
+        u[axis] = v[(axis + 1) % 3] = range;
+        ring(p, u, v, false);
+      }
+  }
+  else
+  {
+    auto d = simd_normalize(-pose.columns[2].xyz);
+    if (!std::isfinite(simd_length(d)))
+      return;
+    float length = lamp.type == Type::Spot && range > 0 ? range : 1.f;
+    [draw drawLine:p to:p + d * length color:color];
+    if (lamp.type == Type::Spot)
+    {
+      auto u = simd_normalize(
+          simd_cross(d, std::abs(d.y) < .9f ? simd_float3{0, 1, 0} : simd_float3{1, 0, 0}));
+      auto  v = simd_cross(d, u);
+      float r = length * sinf(lamp.outerCone);
+      ring(p + d * (length * cosf(lamp.outerCone)), r * u, r * v, true);
+    }
+  }
+}
+
 id<MTLCommandBuffer> Scene::encode(MTLRenderPassDescriptor *pass)
 {
   auto color                 = pass.colorAttachments[0];
   color.clearColor           = background;
   const float         aspect = float(color.texture.width) / color.texture.height;
   auto                half   = (bounds.max - bounds.min) * .5f;
-  auto                pivot  = framing.min + (framing.max - framing.min) * .5f;
+  auto                center = framing.min + (framing.max - framing.min) * .5f;
+  // Keep world-space grid boundaries aligned with a game placement at the origin.
+  auto                pivot  = lighting.gridEnabled ? simd_make_float3(0) : center;
   auto                offset = bounds.min + half - pivot;
   const float         radius = std::max(1e-5f, simd_length(framing.max - framing.min) * .5f);
   const float         span   = 1.07f * radius / std::min(1.f, aspect) / zoom;
   const simd_float3   back   = {sinf(yaw) * cosf(pitch), sinf(pitch), cosf(yaw) * cosf(pitch)};
   const simd_float3   right  = {cosf(yaw), 0, -sinf(yaw)};
   const auto          up     = simd_cross(back, right);
-  const auto          target = (right * pan.x + up * pan.y) * radius;
+  const auto          target = (right * pan.x + up * pan.y) * radius + (center - pivot);
   alloy3d::CameraData camera;
   constexpr float     fov      = .7f;
   float               distance = ortho ? 3 * radius : span / sinf(fov * .5f);
-  if (ortho)
-    camera.buildOrthographic(2 * span, aspect, .001f * radius, 10 * radius);
+  if (fixedCamera || firstPerson)
+  {
+    camera.buildPerspective(fov, aspect, .01f, simd_length(eye - center) + 8 * radius + 1.f);
+    camera.buildModelView(
+        eye - pivot, (firstPerson ? eye - back : targetPoint) - pivot, simd_make_float3(0, 1, 0));
+  }
   else
-    camera.buildPerspective(fov, aspect, .001f * radius, distance + 8 * radius);
-  camera.buildModelView(target + back * distance, target, up);
+  {
+    if (ortho)
+      camera.buildOrthographic(2 * span, aspect, .001f * radius, 10 * radius);
+    else
+      camera.buildPerspective(fov, aspect, .001f * radius, distance + 8 * radius);
+    camera.buildModelView(target + back * distance, target, up);
+  }
 
   auto commands = [queue commandBuffer];
   if (!commands)
     return nil;
   [draw beginFrame];
+  [draw setModelLighting:lighting];
   [draw setLightDirection:simd_make_float3(-sinf(light), -.8f, -cosf(light))
-                  ambient:.32f
-                  diffuse:.82f];
+                  ambient:ambient
+                  diffuse:standardLight ? .82f : 0.f];
+  if (glbLights)
+    [draw submitModelLights:model
+                   position:-pivot
+                   rotation:simd_make_float3(0)
+                      scale:simd_make_float3(1, 1, 1)];
   alloy3d::DirectionalShadow3D shadow;
   shadow.enabled     = shadows;
   simd_float3 extent = std::max(1e-5f, simd_length(half)) * 1.2f;
@@ -277,6 +380,8 @@ id<MTLCommandBuffer> Scene::encode(MTLRenderPassDescriptor *pass)
          rotation:simd_make_float3(0)
             scale:simd_make_float3(1, 1, 1)
             color:simd_make_float4(1, 1, 1, 1)];
+  if (debugLight >= 0)
+    drawLightGuide(pivot);
   if (grid)
   {
     float step = powf(10.f, floorf(log10f(radius * .5f)));
@@ -307,7 +412,9 @@ id<MTLCommandBuffer> Scene::encode(MTLRenderPassDescriptor *pass)
     }
   }
   [draw encodeShadowMap:commands camera:&camera];
-  auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
+  // Both CLI and GUI reuse a page only after its prior GPU work has completed.
+  auto scenePass = post ? post->begin(pass, postPage, &camera) : pass;
+  auto encoder   = [commands renderCommandEncoderWithDescriptor:scenePass];
   if (!encoder)
   {
     [draw discardFrame];
@@ -319,6 +426,16 @@ id<MTLCommandBuffer> Scene::encode(MTLRenderPassDescriptor *pass)
     [encoder setTriangleFillMode:MTLTriangleFillModeLines];
   [draw render:encoder camera:&camera];
   [encoder endEncoding];
+  if (post)
+  {
+    post->prepare(commands, postPage);
+    encoder = [commands renderCommandEncoderWithDescriptor:pass];
+    if (!encoder)
+      return nil;
+    post->encode(encoder, postPage);
+    postPage = (postPage + 1) % 3;
+    [encoder endEncoding];
+  }
   return commands;
 }
 } // namespace checker

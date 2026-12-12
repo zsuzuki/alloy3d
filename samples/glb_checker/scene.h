@@ -1,6 +1,8 @@
 #pragma once
 #import <alloy3d/metal/draw3d.h>
 #include <chrono>
+#include <alloy3d/metal/post_process.h>
+#include <memory>
 
 namespace checker
 {
@@ -30,9 +32,19 @@ struct Scene
   float                   yaw = .55f, pitch = .25f, zoom = 1, light = .65f;
   simd_float2             pan  = {};
   Mode                    mode = Lit;
+  bool                    standardLight = true, glbLights = false, hdr = false, fixedCamera = false;
+  float                   ambient = .32f, exposure = 1;
+  alloy3d::ModelLighting3D                     lighting;
+  NSUInteger                                   postPage = 0;
+  simd_float3                                  eye{}, targetPoint{};
+  std::unique_ptr<alloy3d::metal::PostProcess> post;
   bool ortho = false, grid = false, box = false, shadows = false, normalMap = true, detail = false;
   MTLClearColor background = MTLClearColorMake(.032, .043, .062, 1);
 
+  NSInteger            debugLight  = -1;
+  bool                 firstPerson = false;
+  void                 enterRoom(size_t lightIndex);
+  void                 drawLightGuide(simd_float3 pivot);
   NSString *initialize(MTKView *view);
   NSString *setMode(Mode value);
   void      viewpoint(NSUInteger index);
