@@ -95,11 +95,28 @@ int main(int argc, char **argv)
                         color:{1, 1, 1, .5f}];
           }
         };
+        [h.draw releaseUnusedMemory];
+        for (int page = 0; page < 3; ++page)
+          h.Run(camera, [] {});
         [h.draw setTransparentBatching:false];
         auto reference = h.Run(camera, submitStyles);
         [h.draw setTransparentBatching:true];
         Check(reference == h.Run(camera, submitStyles), "batch mixed shader parameters");
         Check([h.draw modelDrawCallCount] == 4, "incompatible styles were merged");
+        Check([h.draw memoryStats].instanceBufferBytes == 0, "singleton styles allocated a batch");
+        auto mixed = [&] {
+          for (int i : {0, 0, 1, 2, 2, 2, 3})
+          {
+            [h.draw setModelShader:shader parameters:{.2f * i, .4f, 1, 1}];
+            [h.draw drawModel:blue position:{.1f * i, 0, .4f} rotation:{}
+                        scale:{1, 1, 1} color:{1, 1, 1, .5f}];
+          }
+        };
+        [h.draw setTransparentBatching:false];
+        reference = h.Run(camera, mixed);
+        [h.draw setTransparentBatching:true];
+        Check(reference == h.Run(camera, mixed), "mixed scalar and batched runs changed pixels");
+        Check([h.draw modelDrawCallCount] == 4, "mixed runs did not preserve four styles");
         [opaque release];
         [blue release];
       }

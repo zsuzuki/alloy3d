@@ -165,8 +165,8 @@ struct DrawModel3D
 
 float WindPhase(simd_float3 position) { return position.x * .65f + position.z * .38f; }
 
-void WriteInstance(ModelInstanceUniforms &target, const alloy3d::ModelInstance &source,
-                   simd_float4x4 modelView)
+template <class Placement>
+void WriteInstance(ModelInstanceUniforms &target, const Placement &source, simd_float4x4 modelView)
 {
   target.modelView       = modelView;
   target.normalTransform = alloy3d::metal::NormalMatrix(modelView);
@@ -1974,26 +1974,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
                 transparentParts_.end(),
                 [](const auto &a, const auto &b)
                 { return a.depth == b.depth ? a.order < b.order : a.depth > b.depth; });
-      instanceUsed_     = usedInstances;
-      const auto offset = usedInstances;
-      if (transparentBatching_ && !transparentParts_.empty())
-      {
-        SimpleGuard guard(modelLock_);
-        auto        instances =
-            instanceBuffers_[pageIndex_].append(device_, offset, transparentParts_.size());
-        // Later passes on this page must not overwrite batches already encoded.
-        instanceUsed_ += transparentParts_.size();
-        for (size_t i = 0; i < transparentParts_.size(); ++i)
-        {
-          const auto &source = *transparentParts_[i].draw;
-          instances[i].modelView =
-              simd_mul(mdlview, BuildModelMatrix(source.position, source.rotation, source.scale));
-          instances[i].normalTransform = alloy3d::metal::NormalMatrix(instances[i].modelView);
-          instances[i].color           = source.color;
-          instances[i].coverage        = source.coverage;
-          instances[i].windPhase       = WindPhase(source.position);
-        }
-      }
+      instanceUsed_ = usedInstances;
       for (size_t first = 0; first < transparentParts_.size();)
       {
         const auto &part = transparentParts_[first];
@@ -2004,7 +1985,21 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
             ++end;
         if (end - first > 1)
         {
-          DrawModel3D batch(*part.draw, offset + first, end - first);
+          // Singletons use drawPart's scalar uniforms. Pack only actual runs,
+          // keeping prior passes and earlier runs on this page intact.
+          const size_t count = end - first;
+          DrawModel3D batch(*part.draw, instanceUsed_, count);
+          {
+            SimpleGuard guard(modelLock_);
+            auto instances = instanceBuffers_[pageIndex_].append(device_, instanceUsed_, count);
+            for (size_t i = 0; i < count; ++i)
+            {
+              const auto &source = *transparentParts_[first + i].draw;
+              auto model = BuildModelMatrix(source.position, source.rotation, source.scale);
+              WriteInstance(instances[i], source, simd_mul(mdlview, model));
+            }
+            instanceUsed_ += count;
+          }
           drawPart(batch, part.part, true);
         }
         else
