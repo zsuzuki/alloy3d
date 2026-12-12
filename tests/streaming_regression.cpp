@@ -129,6 +129,51 @@ int main()
       Check(*cache.Find(42) == 2, "stale load was published");
       Check(cache.Stats().discarded == 1, "stale load not accounted for");
     }
+    // Gate the worker while the owner cancels a load and reprioritizes duplicate keys.
+    started = release = false;
+    std::vector<unsigned> order;
+    {
+      Cache cache(
+          [&](unsigned key)
+          {
+            std::unique_lock lock(mutex);
+            order.push_back(key);
+            started = true;
+            cv.notify_one();
+            cv.wait(lock, [&] { return release; });
+            return std::make_shared<int>(key);
+          },
+          4);
+      std::vector<unsigned> desired{1, 2, 3, 4};
+      cache.Update(desired);
+      {
+        std::unique_lock lock(mutex);
+        cv.wait_for(lock, std::chrono::seconds(2), [&] { return started; });
+      }
+      desired = {4, 3, 4, 2};
+      cache.Update(desired);
+      {
+        std::lock_guard lock(mutex);
+        release = true;
+      }
+      cv.notify_one();
+      Until(
+          [&]
+          {
+            cache.Update(desired);
+            return cache.Stats().resident == 3;
+          });
+      Check(order == std::vector<unsigned>({1, 4, 3, 2}), "priority or duplicate handling changed");
+      Check(cache.Stats().discarded == 1, "cancelled completion not drained");
+      for (int i = 0; i < 20; ++i)
+        cache.Update(desired);
+      desired[1] = 5;
+      Until([&] {
+        cache.Update(desired);
+        return bool(cache.Find(5));
+      });
+      Check(!cache.Find(3) && cache.Stats().loaded == 4, "same-size request change missed");
+    }
     std::puts("streaming: bounded requests, sharing, eviction, failures, stale completion and "
               "shutdown passed");
     return 0;

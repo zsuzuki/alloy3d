@@ -10,7 +10,6 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace alloy3d
@@ -49,6 +48,8 @@ private:
   std::unordered_map<Key, Ptr>         resident_;
   std::unordered_map<Key, uint64_t>    pending_;
   std::unordered_map<Key, std::string> failed_;
+  std::vector<Key>                     settledKeys_;
+  bool                                 settled_ = true;
   std::mutex                           mutex_;
   std::condition_variable              wake_;
   std::deque<Job>                      jobs_;
@@ -117,7 +118,15 @@ public:
   StreamingCache &operator=(const StreamingCache &) = delete;
   void            Update(std::span<const Key> orderedDesired, size_t maxIntegrations = 1)
   {
-    std::unordered_set<Key> desired(orderedDesired.begin(), orderedDesired.end());
+    // Only the owner changes residency. With no work in flight, an unchanged
+    // request needs neither temporary hash tables nor a worker wakeup.
+    if (settled_ && std::ranges::equal(orderedDesired, settledKeys_))
+      return;
+    settled_ = false;
+    std::unordered_map<Key, size_t> desired;
+    desired.reserve(orderedDesired.size());
+    for (size_t i = 0; i < orderedDesired.size(); ++i)
+      desired.try_emplace(orderedDesired[i], i); // First occurrence has priority.
     for (auto it = resident_.begin(); it != resident_.end();)
       if (!desired.contains(it->first))
       {
@@ -128,6 +137,7 @@ public:
         ++it;
     std::erase_if(failed_, [&](const auto &entry) { return !desired.contains(entry.first); });
     std::erase_if(pending_, [&](const auto &entry) { return !desired.contains(entry.first); });
+    bool queued = false, idle = false;
     {
       std::lock_guard lock(mutex_);
       auto            current = [&](Job job)
@@ -170,17 +180,23 @@ public:
         auto ticket = ++ticket_;
         jobs_.push_back({key, ticket});
         pending_[key] = ticket;
+        queued        = true;
       }
       // Reprioritize pending work when the camera changes direction.
-      std::stable_sort(jobs_.begin(),
-                       jobs_.end(),
-                       [&](Job a, Job b)
-                       {
-                         return std::find(orderedDesired.begin(), orderedDesired.end(), a.key) <
-                                std::find(orderedDesired.begin(), orderedDesired.end(), b.key);
-                       });
+      std::sort(jobs_.begin(),
+                jobs_.end(),
+                [&](Job a, Job b) { return desired.at(a.key) < desired.at(b.key); });
+      // Cancelled jobs can still complete even after pending_ becomes empty.
+      idle = jobs_.empty() && !loading_ && completed_.empty() && pending_.empty() &&
+             resident_.size() + failed_.size() == desired.size();
     }
-    wake_.notify_one();
+    if (queued)
+      wake_.notify_one();
+    if (idle)
+    {
+      settledKeys_.assign(orderedDesired.begin(), orderedDesired.end());
+      settled_ = true;
+    }
   }
   Ptr Find(Key key) const
   {
