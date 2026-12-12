@@ -1764,8 +1764,12 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
       }
     }
 
-    nbPrimitives_ = 0;
-    nbPlanes_     = 0;
+    // The background pass draws only models. Keep foreground geometry for its pass.
+    if (!background)
+    {
+      nbPrimitives_ = 0;
+      nbPlanes_     = 0;
+    }
 
     if (!drawModelList_.empty())
     {
@@ -1951,6 +1955,8 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
         SimpleGuard guard(modelLock_);
         auto        instances =
             instanceBuffers_[pageIndex_].append(device_, offset, transparentParts_.size());
+        // Later passes on this page must not overwrite batches already encoded.
+        instanceUsed_ += transparentParts_.size();
         for (size_t i = 0; i < transparentParts_.size(); ++i)
         {
           const auto &source = *transparentParts_[i].draw;

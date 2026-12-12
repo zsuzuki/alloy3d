@@ -56,6 +56,32 @@ static void Test(Harness&h,const std::filesystem::path&root){
     bool threw=false;try{[h.draw setBackgroundProjection:bad];}catch(const std::invalid_argument&){threw=true;}Check(threw,"invalid background projection accepted");
   }
   auto bg=BackgroundFrame(h,camera,[&]{Submit(h,sky,-1800,4000,true);});
+  auto triangle = [&] {
+    [h.draw drawTriangle:{-1, -1, -3} p1:{1, -1, -3} p2:{0, 1, -3} color:{1, 0, 1, 1}];
+  };
+  auto foreground = BackgroundFrame(h, camera, triangle);
+  auto combined = BackgroundFrame(h, camera, [&] {
+    Submit(h, sky, -1800, 4000, true);
+    triangle();
+  });
+  constexpr size_t center = 128 * 256 + 128;
+  Check(foreground[center] != bg[center] && combined[center] == foreground[center],
+        "background pass consumed foreground triangle");
+
+  auto layers = [&] {
+    Submit(h, blend, -1800, 2000, true);
+    Submit(h, blend, -1600, 1600, true);
+    Submit(h, blend, -5, .4f, false);
+    Submit(h, blend, -4, .4f, false);
+  };
+  [h.draw setTransparentBatching:false];
+  auto reference = BackgroundFrame(h, camera, layers);
+  [h.draw setTransparentBatching:true];
+  auto batched = BackgroundFrame(h, camera, layers);
+  Check([h.draw modelDrawCallCount] == 2, "expected one transparent batch per pass");
+  Check(batched == reference, "foreground overwrote transparent background instances");
+  [h.draw setTransparentBatching:false];
+
   [h.draw setFog:alloy3d::Fog3D{true,{0,0,0},0,1}];
   [h.draw setHeightFog:alloy3d::HeightFog3D{true,{0,0,0},.5f,0,0,1}];
   Check(BackgroundFrame(h,camera,[&]{Submit(h,sky,-1800,4000,true);})==bg,"foreground fog changed background");
