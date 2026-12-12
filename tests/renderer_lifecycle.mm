@@ -6,7 +6,7 @@
 #include <thread>
 #include <chrono>
 
-// Exercise the actual host lifecycle, including the no-drawable submission path,
+// Exercise the actual host lifecycle, including the no-drawable path,
 // without depending on a visible window or display refresh timing.
 @interface NoDrawableView : MTKView
 @end
@@ -44,8 +44,17 @@ public:
     sprite->SetRotate(.25f);
     ctx.DrawSprite(sprite);
   }
+  bool expectNoDrawable = true;
+  bool failUpdate = false;
   void Update(alloy3d::ApplicationContext &ctx) override
   {
+    if (expectNoDrawable && ctx.GetGpuMilliseconds() != 0)
+      throw std::runtime_error("missing drawable submitted a GPU frame");
+    if (failUpdate)
+    {
+      ctx.DrawSprite(sprite);
+      throw std::logic_error("simulated update failure");
+    }
     ctx.DrawSprite(sprite);
     if (loaded)
     {
@@ -101,11 +110,41 @@ int main(int argc, char **argv)
         if (!loop.loaded || !loop.loaded->IsLoaded())
           return 1;
       }
+      if (frames == 3)
+      {
+        loop.failUpdate = true;
+        // More failures than available frame slots must not block the next update.
+        for (int attempt = 0; attempt < 4; ++attempt)
+        {
+          try
+          {
+            [renderer drawInMTKView:view];
+            throw std::runtime_error("update exception swallowed");
+          }
+          catch (const std::logic_error &)
+          {
+          }
+        }
+        loop.failUpdate = false;
+      }
       for (int frame = 0; frame < frames; ++frame)
         [renderer drawInMTKView:view];
+      // Also exercise actual in-flight work when an offscreen layer is available.
+      auto surface = [[MTKView alloc] initWithFrame:view.frame device:device];
+      surface.paused = YES;
+      surface.colorPixelFormat = view.colorPixelFormat;
+      surface.depthStencilPixelFormat = view.depthStencilPixelFormat;
+      surface.sampleCount = view.sampleCount;
+      surface.delegate = renderer;
+      loop.expectNoDrawable = false;
+      for (int frame = 0; frame < frames; ++frame)
+        [surface draw];
+      loop.expectNoDrawable = true;
+      surface.delegate = nil;
       // Do not explicitly wait: destruction must drain submissions and balance
       // the semaphore before releasing it, even if no frames were submitted.
       [renderer release];
+      [surface release];
       if (argc > 2)
       {
         std::thread load([&] { loop.loaded = loop.loader(argv[2]); });

@@ -26,6 +26,31 @@ static const NSUInteger MaxBuffersInFlight = 3;
 
 namespace
 {
+// Return unsubmitted frames immediately, including when Update throws.
+// After commit, only the GPU completion handler can return this slot.
+struct FrameSlot
+{
+  dispatch_semaphore_t semaphore;
+  Draw2D *draw2d;
+  Draw3D *draw3d;
+  bool submitted = false;
+
+  void commit(id<MTLCommandBuffer> commands)
+  {
+    [commands commit];
+    submitted = true;
+  }
+  ~FrameSlot()
+  {
+    if (!submitted)
+    {
+      [draw2d discardFrame];
+      [draw3d discardFrame];
+      dispatch_semaphore_signal(semaphore);
+    }
+  }
+};
+
 NSString *StringViewToNSString(std::string_view value)
 {
   if (value.empty())
@@ -715,6 +740,7 @@ public:
     device_          = view.device;
     renderSemaphore_ = dispatch_semaphore_create(MaxBuffersInFlight);
     commandQueue_    = [device_ newCommandQueue];
+    gpuTime_         = std::make_shared<std::atomic<double>>(0);
     if(const char *path=std::getenv("ALLOY3D_FRAME_PROFILE");path && *path)
       profiler_=std::make_shared<alloy3d::internal::FrameProfiler>(path);
 
@@ -787,19 +813,40 @@ public:
   }
   auto measure=[&](double &value){double now=profileNow();value=now-mark;mark=now;};
   dispatch_semaphore_wait(renderSemaphore_, DISPATCH_TIME_FOREVER);
+  FrameSlot slot{renderSemaphore_, draw2d_, draw3d_};
   if(row)measure(row->wait);
+
+  AppCtx appctx;
+  appctx.draw2d_ = draw2d_;
+  appctx.draw3d_ = draw3d_;
+  appctx.camera_ = &camera_;
+  appctx.device_ = device_;
+  appctx.post_   = post_.get();
+  appctx.gpuMs   = gpuTime_->load();
+  [draw2d_ beginFrame];
+  [draw3d_ beginFrame];
+  if(row)measure(row->setup);
+  appLoop_->Update(appctx);
+  if(row)measure(row->update);
+
+  // render
+  auto renderPassDescriptor = view.currentRenderPassDescriptor;
+  auto drawable             = view.currentDrawable;
+  if(row)measure(row->drawable);
+
+  if (!renderPassDescriptor || !drawable)
+  {
+    if (row)
+      profile->complete(*row);
+    return;
+  }
 
   id<MTLCommandBuffer> commandBuffer = [commandQueue_ commandBuffer];
   if (commandBuffer == nil)
-  {
-    dispatch_semaphore_signal(renderSemaphore_);
     return;
-  }
   commandBuffer.label = @"MyCommand";
 
-  __block dispatch_semaphore_t block_sema = renderSemaphore_;
-  if (!gpuTime_)
-    gpuTime_ = std::make_shared<std::atomic<double>>(0);
+  dispatch_semaphore_t block_sema = renderSemaphore_;
   auto gpuTime = gpuTime_;
   [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
     if (buffer.status == MTLCommandBufferStatusCompleted)
@@ -814,25 +861,6 @@ public:
     dispatch_semaphore_signal(block_sema);
   }];
 
-  AppCtx appctx;
-  appctx.draw2d_ = draw2d_;
-  appctx.draw3d_ = draw3d_;
-  appctx.camera_ = &camera_;
-  appctx.device_ = device_;
-  appctx.post_   = post_.get();
-  appctx.gpuMs   = gpuTime->load();
-  [draw2d_ beginFrame];
-  [draw3d_ beginFrame];
-  if(row)measure(row->setup);
-  appLoop_->Update(appctx);
-  if(row)measure(row->update);
-
-  // render
-  auto renderPassDescriptor = view.currentRenderPassDescriptor;
-  auto drawable             = view.currentDrawable;
-  if(row)measure(row->drawable);
-
-  if (renderPassDescriptor != nil && drawable != nil)
   {
     [draw3d_ encodeShadowMap:commandBuffer camera:&camera_];
     auto scenePass =
@@ -852,7 +880,7 @@ public:
       {
         [draw2d_ discardFrame];
         [draw3d_ discardFrame];
-        [commandBuffer commit];
+        slot.commit(commandBuffer);
         return;
       }
       encoder.label = @"Background";
@@ -870,7 +898,7 @@ public:
     {
       [draw2d_ discardFrame];
       [draw3d_ discardFrame];
-      [commandBuffer commit];
+      slot.commit(commandBuffer);
       return;
     }
     renderEncoder.label = @"MyRenderEncoder";
@@ -905,7 +933,7 @@ public:
       if (!renderEncoder)
       {
         [draw2d_ discardFrame];
-        [commandBuffer commit];
+        slot.commit(commandBuffer);
         postPage_ = (postPage_ + 1) % 3;
         return;
       }
@@ -924,14 +952,9 @@ public:
       row->rendered=true;row->colorDraws=[draw3d_ modelDrawCallCount];row->shadowDraws=[draw3d_ shadowDrawCallCount];
     }
   }
-  else
-  {
-    [draw2d_ discardFrame];
-    [draw3d_ discardFrame];
-  }
 
   if(row)measure(row->encode);
-  [commandBuffer commit];
+  slot.commit(commandBuffer);
 }
 
 - (void)mtkView:(nonnull MTKView *)view drawableSizeWillChange:(CGSize)size
