@@ -20,6 +20,7 @@ The forest includes AI-generated color textures with [recorded provenance](asset
 日本語ドキュメント:
 
 - [ビルドと利用方法](docs/build-ja.md)
+- [GLB Checker で描画・アニメーション・性能を確認](docs/glb-checker-ja.md)
 - [API概要](docs/api-ja.md)
 - [移行メモ](docs/migration-notes.md)
 - [5km四方のストリーミング検証サンプル](docs/open-world-ja.md)
@@ -72,6 +73,7 @@ Primary CMake targets:
 - `Alloy3D::application`: C++ application-loop API and macOS Metal host bridge
 - `Alloy3D::functions`: implementation library used by `Alloy3D::application`
 - `alloy3d_viewer`: bundled sample app, built when `ALLOY3D_BUILD_VIEWER=ON`
+- `alloy3d_glb_checker`: interactive GLB inspection, offscreen PNG captures and JSON timings. Launch with `open build/alloy3d_glb_checker.app`.
 - `alloy3d_forest`: forest atmosphere sample, built when `ALLOY3D_BUILD_FOREST=ON`
 - `alloy3d_open_world`: 5 km river-valley streaming sample with villages, bridges and a walkable mountain trail, built when `ALLOY3D_BUILD_OPEN_WORLD=ON`
 
@@ -80,8 +82,8 @@ sunlight, textured soil, bark and mossy rocks, and a flowing stream. Three proce
 tree variants use recursive branching, attached foliage, and three levels of crown detail,
 including baked billboards in the distance. Water uses a generated flowing surface texture.
 Launch it with `open build/alloy3d_forest.app`.
-`ALLOY3D_BUILD_FOREST` and `ALLOY3D_BUILD_OPEN_WORLD` initially follow
-`ALLOY3D_BUILD_VIEWER`; disable all three explicitly when reusing a previously
+`ALLOY3D_BUILD_GLB_CHECKER`, `ALLOY3D_BUILD_FOREST` and `ALLOY3D_BUILD_OPEN_WORLD` initially follow
+`ALLOY3D_BUILD_VIEWER`; disable all four explicitly when reusing a previously
 configured build for library-only work.
 
 ## Sample Assets

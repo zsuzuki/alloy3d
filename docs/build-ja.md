@@ -26,8 +26,9 @@ cmake --build build
 - `Alloy3D::application`: C++のアプリケーションループAPIとMetalホスト
 - `Alloy3D::functions`: `Alloy3D::application` が使う実装ライブラリ
 - `alloy3d_viewer`: サンプルビューア
+- `alloy3d_glb_checker`: [任意の GLB を開いて描画・アニメーション・性能を確認](glb-checker-ja.md)
 
-ビューアには既存の3モデルと、25・100・200関節のテストモデルを同梱しています。
+`alloy3d_viewer` には既存の3モデルと、25・100・200関節のテストモデルを同梱しています。
 起動時は展示全体を外側から見下ろすカメラになり、後列のテストモデルはそれぞれ
 Wave・Lift・ブレンドを自動再生します。
 

@@ -17,6 +17,7 @@ include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
 option(ALLOY3D_BUILD_VIEWER "Build the bundled Alloy3D sample viewer app" ON)
+option(ALLOY3D_BUILD_GLB_CHECKER "Build the interactive and command-line GLB checker" ${ALLOY3D_BUILD_VIEWER})
 option(ALLOY3D_BUILD_FOREST "Build the forest atmosphere sample app" ${ALLOY3D_BUILD_VIEWER})
 option(ALLOY3D_BUILD_OPEN_WORLD "Build the 5 km streaming sample" ${ALLOY3D_BUILD_VIEWER})
 option(ALLOY3D_INSTALL "Enable install rules for Alloy3D library targets and headers" ON)
@@ -132,6 +133,24 @@ if(ALLOY3D_BUILD_OPEN_WORLD)
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_BUNDLE_DIR:alloy3d_open_world>/Contents/Resources/shaders"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${OPEN_WORLD_ASSETS}" "$<TARGET_BUNDLE_DIR:alloy3d_open_world>/Contents/Resources/open-world"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_BINARY_DIR}/shaders/shaders.metallib" "$<TARGET_BUNDLE_DIR:alloy3d_open_world>/Contents/Resources/shaders/shaders.metallib")
+endif()
+
+if(ALLOY3D_BUILD_GLB_CHECKER)
+  add_executable(alloy3d_glb_checker MACOSX_BUNDLE
+    samples/glb_checker/main.mm samples/glb_checker/scene.mm samples/glb_checker/check.mm)
+  target_compile_options(alloy3d_glb_checker PRIVATE -fobjc-arc)
+  target_include_directories(alloy3d_glb_checker PRIVATE functions/internal third_party/cgltf)
+  target_link_libraries(alloy3d_glb_checker PRIVATE Alloy3D::functions ${COCOA_FRAMEWORK})
+  set_target_properties(alloy3d_glb_checker PROPERTIES
+    MACOSX_BUNDLE_GUI_IDENTIFIER org.suzukiz.alloy3d.glb-checker
+    MACOSX_BUNDLE_BUNDLE_NAME "Alloy3D GLB Checker")
+  add_dependencies(alloy3d_glb_checker shaders)
+  set_property(TARGET alloy3d_glb_checker APPEND PROPERTY LINK_DEPENDS
+    "${CMAKE_BINARY_DIR}/shaders/shaders.metallib")
+  add_custom_command(TARGET alloy3d_glb_checker POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_BUNDLE_DIR:alloy3d_glb_checker>/Contents/Resources/shaders"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_BINARY_DIR}/shaders/shaders.metallib"
+      "$<TARGET_BUNDLE_DIR:alloy3d_glb_checker>/Contents/Resources/shaders/shaders.metallib")
 endif()
 
 if(ALLOY3D_BUILD_TESTS)

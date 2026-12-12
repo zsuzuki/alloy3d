@@ -367,3 +367,11 @@ add_dependencies(alloy3d_external_texture_regression alloy3d_external_texture_fi
 add_test(NAME external_texture_regression COMMAND alloy3d_external_texture_regression
   ${CMAKE_BINARY_DIR}/shaders/shaders.metallib ${EXTERNAL_TEXTURE_FIXTURES})
 set_tests_properties(external_texture_regression PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77 TIMEOUT 90)
+
+if(TARGET alloy3d_glb_checker)
+  add_test(NAME glb_checker COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/glb_checker.py"
+    "$<TARGET_FILE:alloy3d_glb_checker>" "${CMAKE_SOURCE_DIR}/assets")
+  set_tests_properties(glb_checker PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1"
+    SKIP_RETURN_CODE 77 TIMEOUT 120)
+endif()
