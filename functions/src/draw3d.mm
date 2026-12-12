@@ -164,6 +164,17 @@ struct DrawModel3D
 };
 
 float WindPhase(simd_float3 position) { return position.x * .65f + position.z * .38f; }
+
+void WriteInstance(ModelInstanceUniforms &target, const alloy3d::ModelInstance &source,
+                   simd_float4x4 modelView)
+{
+  target.modelView       = modelView;
+  target.normalTransform = alloy3d::metal::NormalMatrix(modelView);
+  target.color           = source.color;
+  target.coverage        = source.coverage;
+  target.windPhase       = WindPhase(source.position);
+}
+
 void  SetWindUniforms(MaterialUniforms &material, const DrawModel3D &draw)
 {
   material.wind      = {draw.wind.direction.x,
@@ -316,7 +327,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
   id<MTLTexture>               shadowFallback_;
   id<MTLRenderPipelineState>   shadowPipelines_[3]; // primitive, model, instanced model
   simd_float4x4                lightViewProjection_;
-  bool                         shadowReady_, instancesPrepared_;
+  bool                         shadowReady_, instancesPrepared_, deferInstanceUniforms_;
   NSUInteger                   shadowDrawCalls_;
 
   SimpleLock textLock_;
@@ -1393,23 +1404,26 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
 {
   if (instancesPrepared_)
     return;
-  auto instances = instanceBuffers_[pageIndex_].append(device_, 0, modelInstances_.size());
+  // A shadow pass or multiple parts can reuse the same uniforms. For single-part
+  // color batches, only write uniforms for placements that survive culling.
+  deferInstanceUniforms_ = frustumCulling_ && !shadowSettings_.enabled && !modelInstances_.empty() &&
+      std::none_of(drawModelList_.begin(), drawModelList_.end(), [](const auto &draw) {
+        return draw.instanceCount && draw.model.parts.count > 1;
+      });
+  const size_t count = deferInstanceUniforms_ ? 0 : modelInstances_.size();
+  auto instances = instanceBuffers_[pageIndex_].append(device_, 0, count);
   if (frustumCulling_ || shadowCulling_)
     instanceTransforms_.resize(modelInstances_.size());
   for (NSUInteger i = 0; i < modelInstances_.size(); ++i)
   {
     const auto &source = modelInstances_[i];
-    auto       &target = instances[i];
-    const auto  transform = BuildModelMatrix(source.position, source.rotation, source.scale);
+    const auto transform = BuildModelMatrix(source.position, source.rotation, source.scale);
     if (frustumCulling_ || shadowCulling_)
       instanceTransforms_[i] = transform;
-    target.modelView       = simd_mul(view, transform);
-    target.normalTransform = alloy3d::metal::NormalMatrix(target.modelView);
-    target.color           = source.color;
-    target.coverage        = source.coverage;
-    target.windPhase       = WindPhase(source.position);
+    if (!deferInstanceUniforms_)
+      WriteInstance(instances[i], source, simd_mul(view, transform));
   }
-  instanceUsed_      = modelInstances_.size();
+  instanceUsed_      = count;
   instancesPrepared_ = true;
 }
 
@@ -1909,15 +1923,27 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
               }
               if (visible.empty())
                 continue;
-              if (visible.size() != dmodel.instanceCount)
+              if (deferInstanceUniforms_ || visible.size() != dmodel.instanceCount)
               {
                 SimpleGuard guard(modelLock_);
                 auto        target =
                     instanceBuffers_[pageIndex_].append(device_, usedInstances, visible.size());
-                auto original = static_cast<const ModelInstanceUniforms *>(
-                    instanceBuffers_[pageIndex_].buffer().contents);
-                for (size_t i = 0; i < visible.size(); ++i)
-                  target[i] = original[visible[i]];
+                if (deferInstanceUniforms_)
+                {
+                  for (size_t i = 0; i < visible.size(); ++i)
+                  {
+                    const size_t index = visible[i];
+                    WriteInstance(target[i], modelInstances_[index],
+                                  simd_mul(mdlview, instanceTransforms_[index]));
+                  }
+                }
+                else
+                {
+                  auto original = static_cast<const ModelInstanceUniforms *>(
+                      instanceBuffers_[pageIndex_].buffer().contents);
+                  for (size_t i = 0; i < visible.size(); ++i)
+                    target[i] = original[visible[i]];
+                }
                 DrawModel3D culled(dmodel, usedInstances, visible.size());
                 usedInstances += visible.size();
                 drawPart(culled, part, false);

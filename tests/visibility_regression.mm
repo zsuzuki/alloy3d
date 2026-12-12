@@ -23,6 +23,31 @@ int main(int argc, char **argv)
       {
         Harness                      h(device, argv[1]);
         auto                         root = std::filesystem::path(argv[2]);
+        // With no shadow pass, culled placements should never consume a GPU page.
+        auto opaque = h.Load(root / "opaque_alpha.glb");
+        std::vector<Instance> outside(4096);
+        for (auto &i : outside)
+          i.position.x = 200;
+        [h.draw setFrustumCulling:true];
+        h.Run(camera, [&] { [h.draw drawModelInstances:opaque instances:outside]; });
+        Check([h.draw memoryStats].instanceBufferBytes == 0, "offscreen batch allocated uniforms");
+        outside[100].position = {-.7f, 0, 0};
+        outside[100].color = {1, .3f, .3f, 1};
+        Instance right{{.7f, 0, 0}, {}, {-1, 1, 1}, {.3f, 1, .3f, 1}};
+        auto sparse = h.Run(camera, [&] {
+          [h.draw drawModelInstances:opaque instances:outside];
+          [h.draw drawModelInstances:opaque instances:std::span(&right, 1)];
+        });
+        Check([h.draw modelDrawCallCount] == 2 && [h.draw memoryStats].instanceBufferBytes < 65536,
+              "sparse batches did not compact visible placements");
+        [h.draw setFrustumCulling:false];
+        auto expected = h.Run(camera, [&] {
+          [h.draw drawModelInstances:opaque instances:std::span(&outside[100], 1)];
+          [h.draw drawModelInstances:opaque instances:std::span(&right, 1)];
+        });
+        Check(sparse == expected, "compacting mixed batches changed visible pixels");
+        [opaque release];
+
         alloy3d::DirectionalShadow3D shadow;
         shadow.enabled = true;
         [h.draw setDirectionalShadow:shadow];
