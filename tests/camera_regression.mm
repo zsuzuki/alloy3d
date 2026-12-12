@@ -70,6 +70,18 @@ static void CPU()
     for (int r = 0; r < 4; ++r)
       Near(identity.columns[c][r], c == r ? 1 : 0, "default identity changed");
   Near(camera.getFieldOfView(), std::numbers::pi_v<float> / 4, "FOV must be radians");
+  camera.buildPerspective(camera.getFieldOfView(), 1, .1f, 1000);
+  Check(camera.getProjectionMode() == ProjectionMode::Perspective, "identity reused as perspective");
+  const auto perspective = camera;
+  camera.buildPerspective(camera.getFieldOfView(), 1, .1f, 1000);
+  Same(camera, perspective);
+  camera.buildOrthographic(2, 1, .1f, 1000);
+  Check(camera.getProjectionMode() == ProjectionMode::Orthographic, "projection switch skipped");
+  const auto orthoCamera = camera;
+  camera.buildOrthographic(2, 1, .1f, 1000);
+  Same(camera, orthoCamera);
+  camera.buildPerspective(camera.getFieldOfView(), 1, .1f, 1000);
+  Same(camera, perspective);
   for (bool ortho : {false, true})
   {
     if (ortho)

@@ -48,6 +48,11 @@ alloy3d::CameraData::~CameraData() = default;
 
 void alloy3d::CameraData::buildPerspective(float fovy, float aspect, float znear, float zfar)
 {
+  // Only a previously validated projection can match. The default identity
+  // camera carries valid perspective parameters but has no projection yet.
+  if (projectionMode_ == ProjectionMode::Perspective && aspect == aspect_ && fovy == fovy_ &&
+      znear == znear_ && zfar == zfar_)
+    return;
   CheckProjection(fovy, aspect, znear, zfar, true);
   const double ys         = 1 / std::tan(double(fovy) / 2);
   const double range      = double(zfar) - znear;
@@ -69,6 +74,9 @@ void alloy3d::CameraData::buildPerspective(float fovy, float aspect, float znear
 
 void alloy3d::CameraData::buildOrthographic(float height, float aspect, float znear, float zfar)
 {
+  if (projectionMode_ == ProjectionMode::Orthographic && aspect == aspect_ &&
+      height == orthographicHeight_ && znear == znear_ && zfar == zfar_)
+    return;
   CheckProjection(height, aspect, znear, zfar, false);
   const double range = double(zfar) - znear;
   const auto   projection =
