@@ -48,6 +48,9 @@ static void TestCache()
   [cache setObject:@"zero" forKey:@"zero" cost:0];
   Check([cache count] == 0, "zero budget did not disable cache");
   [cache setLimit:1024];
+  [cache setObject:@"old" forKey:@"replace" cost:1];
+  [cache setObject:@"too large" forKey:@"replace" cost:1025];
+  Check([cache objectForKey:@"replace"] == nil && ![cache bytes], "stale oversized replacement");
   for (int i = 0; i < 600; ++i)
     [cache setObject:@"small" forKey:[NSString stringWithFormat:@"%d", i] cost:0];
   Check([cache count] == 512, "entry-count backstop failed");
@@ -194,6 +197,12 @@ int main(int argc, char **argv)
                 lineHeight:.4
                      align:DrawText3DAlignLeftBottom
                      color:white];
+            if (phase == 2 && page == 2)
+            {
+              // The last page already has both text and geometry queued.
+              [d2 releaseUnusedMemory];
+              [d3 releaseUnusedMemory];
+            }
             auto pass                            = [MTLRenderPassDescriptor renderPassDescriptor];
             pass.colorAttachments[0].texture     = colors[page];
             pass.colorAttachments[0].loadAction  = MTLLoadActionClear;

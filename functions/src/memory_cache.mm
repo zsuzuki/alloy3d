@@ -77,6 +77,8 @@
   MemoryCacheEntry *entry = [entries_ objectForKey:key];
   if (!entry)
     return nil;
+  if (entry == newest_)
+    return entry->value;
   [self unlink:entry];
   [self append:entry];
   return entry->value;
@@ -84,20 +86,23 @@
 
 - (void)setObject:(id)object forKey:(NSString *)key cost:(NSUInteger)cost
 {
-  if (!object || !key)
+  if (!object || !key || !limit_)
     return;
+  MemoryCacheEntry *old = [entries_ objectForKey:key];
+  if (cost > limit_)
+  {
+    // An uncacheable replacement still invalidates the old value.
+    if (old)
+      [self evict:old];
+    return;
+  }
   // Retain before eviction: callers may replace a cache-owned value with itself.
   auto entry   = [[MemoryCacheEntry alloc] init];
   entry->value = [object retain];
   entry->key   = [key copy];
   entry->cost  = cost;
-  if (MemoryCacheEntry *old = [entries_ objectForKey:key])
+  if (old)
     [self evict:old];
-  if (limit_ == 0 || cost > limit_)
-  {
-    [entry release];
-    return;
-  }
   while (oldest_ && (bytes_ > limit_ - cost || entries_.count >= 512))
     [self evict:oldest_];
   [entries_ setObject:entry forKey:entry->key];

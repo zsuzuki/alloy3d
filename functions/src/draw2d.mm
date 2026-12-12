@@ -779,7 +779,12 @@ std::vector<simd_float2> roundRectPoints(simd_float2 from, simd_float2 to, float
 
 - (void)releaseUnusedMemory
 {
-  drawStringListBack.clear();
+  std::vector<DrawString>{}.swap(drawStringListBack);
+  if (drawStringList.empty())
+    std::vector<DrawString>{}.swap(drawStringList);
+  if (commands_.empty())
+    std::vector<DrawCommand>{}.swap(commands_);
+  std::vector<id<MTLTexture>>{}.swap(quadTextures_);
   [fontRender_ clearRenderCache];
   [textTextureCache_ removeAllObjects];
   for (auto &pending : releasePending_) pending = true;

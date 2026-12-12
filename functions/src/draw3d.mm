@@ -2124,10 +2124,15 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
 
 - (void)releaseUnusedMemory
 {
+  if (drawTextList_.empty())
+    std::vector<DrawText3D>{}.swap(drawTextList_);
+  if (drawModelList_.empty())
+    std::vector<DrawModel3D>{}.swap(drawModelList_);
   if (transparentParts_.empty())
     std::vector<TransparentPart>{}.swap(transparentParts_);
   if (modelInstances_.empty())
   {
+    std::vector<alloy3d::ModelInstance>{}.swap(modelInstances_);
     std::vector<simd_float4x4>{}.swap(instanceTransforms_);
     std::vector<size_t>{}.swap(visibleInstances_);
   }
