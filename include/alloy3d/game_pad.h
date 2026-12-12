@@ -20,7 +20,7 @@ public:
   {
     bool press_;
     bool prev_;
-    bool repeat_;
+    bool repeat_ = false;
 
   public:
     Button() : press_(false), prev_(false) {}
@@ -31,14 +31,14 @@ public:
 
     Button &operator=(const Button &other)
     {
-      prev_  = press_;
-      press_ = other.press_;
-      return *this;
+      return *this = other.press_;
     }
     Button &operator=(Button &&) = delete;
     Button &operator=(bool val)
     {
-      press_ = val;
+      prev_   = press_;
+      press_  = val;
+      repeat_ = false;
       return *this;
     }
 

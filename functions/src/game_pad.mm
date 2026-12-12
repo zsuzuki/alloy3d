@@ -160,9 +160,10 @@ void setupPad(GCController *controller)
     return;
   }
 
-  auto     hashNum = static_cast<uint64_t>(controller.hash);
-  PadState newState{hashNum};
-  padList.push_back(newState);
+  const auto hashNum = static_cast<uint64_t>(controller.hash);
+  if (searchPad(hashNum) != padList.end())
+    return;
+  padList.emplace_back(hashNum);
 
   if (connectHandler)
   {
@@ -212,6 +213,8 @@ void erasePad(GCController *controller)
   auto padit   = searchPad(hashNum);
   if (padit != padList.end())
   {
+    controller.extendedGamepad.valueChangedHandler = nil;
+    controller.motion.valueChangedHandler = nil;
     padList.erase(padit);
     if (disconnectHandler)
     {
@@ -233,19 +236,21 @@ bool InitGamePad(GamePadUpdateHandler &&handler, GamePadConnectHandler &&connect
   connectHandler    = std::move(connect);
   disconnectHandler = std::move(disconnect);
 
-  auto notificationCenter = [NSNotificationCenter defaultCenter];
-  [notificationCenter addObserverForName:GCControllerDidConnectNotification
-                                  object:nil
-                                   queue:nil
-                              usingBlock:^(NSNotification *note) {
-                                setupPad(note.object);
-                              }];
-  [notificationCenter addObserverForName:GCControllerDidDisconnectNotification
-                                  object:nil
-                                   queue:nil
-                              usingBlock:^(NSNotification *note) {
-                                erasePad(note.object);
-                              }];
+  // Reinitialization replaces the callbacks, not the notification observers.
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    auto center = [NSNotificationCenter defaultCenter];
+    [center addObserverForName:GCControllerDidConnectNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(NSNotification *note) { setupPad(note.object); }];
+    [center addObserverForName:GCControllerDidDisconnectNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(NSNotification *note) { erasePad(note.object); }];
+  });
+  for (GCController *controller in GCController.controllers)
+    setupPad(controller);
 
   return true;
 }
@@ -255,17 +260,15 @@ bool InitGamePad(GamePadUpdateHandler &&handler, GamePadConnectHandler &&connect
 //
 bool GetPadState(int idx, PadState &state)
 {
-  GCExtendedGamepad *input  = Nil;
-  GCMotion          *motion = Nil;
-
   for (GCController *controller in GCController.controllers)
   {
-    if (controller.extendedGamepad)
+    auto input = controller.extendedGamepad;
+    if (input)
     {
       if (idx == 0)
       {
-        PadState baseState{};
-        convertState(baseState, controller.extendedGamepad);
+        PadState baseState{static_cast<uint64_t>(controller.hash)};
+        convertState(baseState, input);
         auto motion = [controller motion];
         if (motion.sensorsRequireManualActivation)
         {
@@ -282,7 +285,8 @@ bool GetPadState(int idx, PadState &state)
     }
   }
 
-  state.enabled = false;
+  // A neutral sample clears analog and motion data and emits release once.
+  PadState{}.fetch(state);
   return false;
 }
 

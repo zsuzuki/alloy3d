@@ -3,6 +3,11 @@ target_link_libraries(alloy3d_streaming_regression PRIVATE Alloy3D::application)
 add_test(NAME streaming_regression COMMAND alloy3d_streaming_regression)
 set_tests_properties(streaming_regression PROPERTIES TIMEOUT 15)
 
+add_executable(alloy3d_gamepad_regression gamepad_regression.mm)
+target_link_libraries(alloy3d_gamepad_regression PRIVATE Alloy3D::application)
+add_test(NAME gamepad_regression COMMAND alloy3d_gamepad_regression)
+set_tests_properties(gamepad_regression PROPERTIES TIMEOUT 15)
+
 add_executable(alloy3d_culling_probe ../tools/culling_probe.mm)
 target_include_directories(alloy3d_culling_probe PRIVATE ../functions/internal)
 target_link_libraries(alloy3d_culling_probe PRIVATE Alloy3D::application)

@@ -185,8 +185,11 @@ LINEARの回転キーは最短経路で球面線形補間し、小さな角度�
 `alloy3d/keyboard.h` と `alloy3d/game_pad.h` は現在公開ヘッダに含まれています。
 
 - `alloy3d::keyboard::Fetch(callback)`: キー状態を取得します。
-- `alloy3d::gamepad::InitGamePad(...)`: ゲームパッド更新コールバックを設定します。
-- `alloy3d::gamepad::GetPadState(index, state)`: 毎フレームポーリング向けに状態を取得します。
+- `alloy3d::gamepad::InitGamePad(...)` は接続済みのゲームパッドと新しい接続を監視します。
+  再度呼び出すとコールバックを置き換えます。
+- `alloy3d::gamepad::GetPadState(index, state)` は毎フレームのポーリングに使います。
+  該当するパッドがない場合は `false` を返し、ボタン・軸・モーションを初期状態に戻します。
+  同じ `state` を使い続けると、直前に押していたボタンの `Release()` が1回だけ成立します。
 
 これらは便利なヘルパーですが、今後ライブラリ本体の公開APIとして固定するか、
 サンプル支援APIとして分離するかは検討対象です。
