@@ -9,13 +9,22 @@
 #import <CoreText/CoreText.h>
 #import <Foundation/Foundation.h>
 #include <cinttypes>
+#import <alloy3d/metal/texture.h>
+#include <memory>
+
+@class MemoryCache;
+
+// A queued draw owns its texture even if the cache evicts it before encoding.
+struct ReleaseTextTexture
+{
+  void operator()(Texture *_Nonnull texture) const { [texture release]; }
+};
+using TextTexturePtr = std::unique_ptr<Texture, ReleaseTextTexture>;
 
 //
 //
 //
 @interface FontRender : NSObject
-
-typedef void (^RenderCallback)(CGContextRef _Nonnull ctx, CGRect rect);
 
 - (void)SetFont:(const char *_Nonnull)fontName;
 - (void)SetSize:(float)fontSize;
@@ -27,6 +36,9 @@ typedef void (^RenderCallback)(CGContextRef _Nonnull ctx, CGRect rect);
 - (NSUInteger)cacheBytes;
 - (NSUInteger)cacheCount;
 - (nonnull NSString *)CacheKey:(nonnull NSString *)message;
-- (void)Render:(nonnull NSString *)message callback:(nonnull RenderCallback)callback;
+- (nonnull Texture *)newTextureForMessage:(nonnull NSString *)message
+                                   device:(nonnull id<MTLDevice>)device
+                                    cache:(nonnull MemoryCache *)cache
+                                     rect:(nonnull CGRect *)rect;
 
 @end

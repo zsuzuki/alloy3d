@@ -20,7 +20,6 @@
 #include <arm_neon.h>
 #include <array>
 #include <cmath>
-#include <list>
 #include <memory>
 #include <simd/simd.h>
 #include <utility>
@@ -42,13 +41,10 @@ MTLCullMode ModelCullMode(ModelPart *part, bool instanced, simd_float3 scale)
 
 struct DrawText3D
 {
-  Texture    *texture;
-  simd_float3 pos[4];
-  simd_float4 color;
-
-  ~DrawText3D() { [texture release]; }
+  TextTexturePtr texture;
+  simd_float3    pos[4];
+  simd_float4    color;
 };
-using DrawText3DPtr = std::shared_ptr<DrawText3D>;
 
 struct MetalModelShader final : alloy3d::ModelShader
 {
@@ -293,7 +289,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
   FontRender                                         *fontRender_;
   MemoryCache                                        *textTextureCache_;
   bool                                                releasePending_[3];
-  std::list<DrawText3DPtr>                            drawTextList_;
+  std::vector<DrawText3D>                            drawTextList_;
   std::vector<DrawModel3D>                            drawModelList_;
   std::vector<alloy3d::ModelInstance>                 modelInstances_;
   std::vector<simd_float4x4>                          instanceTransforms_;
@@ -1118,58 +1114,44 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
     return;
   }
 
-  NSString *cacheKey = [fontRender_ CacheKey:message];
-  [fontRender_ Render:message
-             callback:^(CGContextRef ctx, CGRect rect) {
-               auto bitmapWidth  = static_cast<float>(std::max<CGFloat>(1.0f, rect.size.width));
-               auto bitmapHeight = static_cast<float>(std::max<CGFloat>(1.0f, rect.size.height));
-               auto textWidth    = lineHeight * bitmapWidth / bitmapHeight;
+  CGRect     rect;
+  DrawText3D dtext;
+  dtext.texture.reset([fontRender_ newTextureForMessage:message
+                                                 device:device_
+                                                  cache:textTextureCache_
+                                                   rect:&rect]);
+  auto bitmapWidth  = static_cast<float>(std::max<CGFloat>(1.0f, rect.size.width));
+  auto bitmapHeight = static_cast<float>(std::max<CGFloat>(1.0f, rect.size.height));
+  auto textWidth    = lineHeight * bitmapWidth / bitmapHeight;
 
-               Texture *texture = [textTextureCache_ objectForKey:cacheKey];
-               if (texture == nil)
-               {
-                 texture = [[Texture alloc] initWithMemory:ctx device:device_];
-                 [textTextureCache_ setObject:texture
-                                       forKey:cacheKey
-                                         cost:texture.object.allocatedSize];
-               }
-               else
-               {
-                 [texture retain];
-               }
+  simd_float3 axisX;
+  simd_float3 axisY;
+  simd_float3 axisZ;
+  BuildEulerBasis(rotation, axisX, axisY, axisZ);
 
-               simd_float3 axisX;
-               simd_float3 axisY;
-               simd_float3 axisZ;
-               BuildEulerBasis(rotation, axisX, axisY, axisZ);
+  float anchorX = 0.0f;
+  if (align == DrawText3DAlignCenterBottom)
+  {
+    anchorX = -textWidth * 0.5f;
+  }
+  else if (align == DrawText3DAlignRightBottom)
+  {
+    anchorX = -textWidth;
+  }
 
-               float anchorX = 0.0f;
-               if (align == DrawText3DAlignCenterBottom)
-               {
-                 anchorX = -textWidth * 0.5f;
-               }
-               else if (align == DrawText3DAlignRightBottom)
-               {
-                 anchorX = -textWidth;
-               }
+  auto p0 = position + axisX * (anchorX + textWidth);
+  auto p1 = position + axisX * anchorX;
+  auto p2 = p0 + axisY * lineHeight;
+  auto p3 = p1 + axisY * lineHeight;
 
-               auto p0 = position + axisX * (anchorX + textWidth);
-               auto p1 = position + axisX * anchorX;
-               auto p2 = p0 + axisY * lineHeight;
-               auto p3 = p1 + axisY * lineHeight;
+  dtext.color  = color;
+  dtext.pos[0] = p0;
+  dtext.pos[1] = p1;
+  dtext.pos[2] = p2;
+  dtext.pos[3] = p3;
 
-               auto dtext     = std::make_shared<DrawText3D>();
-               dtext->texture = texture;
-               dtext->color   = color;
-               dtext->pos[0]  = p0;
-               dtext->pos[1]  = p1;
-               dtext->pos[2]  = p2;
-               dtext->pos[3]  = p3;
-
-               textLock_.lock();
-               drawTextList_.push_back(dtext);
-               textLock_.unlock();
-             }];
+  SimpleGuard guard(textLock_);
+  drawTextList_.push_back(std::move(dtext));
 }
 
 //
@@ -2046,24 +2028,24 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
       textVertices_[pageIndex_].append(device_, 0, drawTextList_.size() * 4);
       auto               textVtx  = textVertices_[pageIndex_].buffer();
       __block NSUInteger vtxCount = 0;
-      for (auto dtext : drawTextList_)
+      for (const auto &dtext : drawTextList_)
       {
         auto *vtx3d = (VertexData3D *)textVtx.contents + vtxCount;
-        auto  col16 = vcvt_f16_f32(dtext->color);
+        auto  col16 = vcvt_f16_f32(dtext.color);
 
-        vtx3d[0].position = dtext->pos[0];
+        vtx3d[0].position = dtext.pos[0];
         vtx3d[0].normal   = simd_make_float3(0.0f, 0.0f, 0.0f);
         vtx3d[0].texcoord = simd_make_float2(1.0f, 1.0f);
         vtx3d[0].color    = col16;
-        vtx3d[1].position = dtext->pos[1];
+        vtx3d[1].position = dtext.pos[1];
         vtx3d[1].normal   = simd_make_float3(0.0f, 0.0f, 0.0f);
         vtx3d[1].texcoord = simd_make_float2(0.0f, 1.0f);
         vtx3d[1].color    = col16;
-        vtx3d[2].position = dtext->pos[2];
+        vtx3d[2].position = dtext.pos[2];
         vtx3d[2].normal   = simd_make_float3(0.0f, 0.0f, 0.0f);
         vtx3d[2].texcoord = simd_make_float2(1.0f, 0.0f);
         vtx3d[2].color    = col16;
-        vtx3d[3].position = dtext->pos[3];
+        vtx3d[3].position = dtext.pos[3];
         vtx3d[3].normal   = simd_make_float3(0.0f, 0.0f, 0.0f);
         vtx3d[3].texcoord = simd_make_float2(0.0f, 0.0f);
         vtx3d[3].color    = col16;
@@ -2077,9 +2059,9 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
       [renderEncoder setFragmentBuffer:uniformBuff offset:0 atIndex:1];
 
       vtxCount = 0;
-      for (auto dtext : drawTextList_)
+      for (const auto &dtext : drawTextList_)
       {
-        [renderEncoder setFragmentTexture:dtext->texture.object atIndex:TextureIndexColor];
+        [renderEncoder setFragmentTexture:dtext.texture.get().object atIndex:TextureIndexColor];
         [renderEncoder drawPrimitives:MTLPrimitiveTypeTriangleStrip
                           vertexStart:vtxCount
                           vertexCount:4];

@@ -13,7 +13,6 @@
 #include <arm_neon.h>
 #include <algorithm>
 #include <cmath>
-#include <list>
 #include <memory>
 #include <simd/simd.h>
 #include <vector>
@@ -25,14 +24,11 @@ const int        RoundRectCornerSegments    = 8;
 // 文字列管理
 struct DrawString
 {
-  Texture    *stringTex_;
-  simd_float2 pos_[4];
-  simd_float4 color_;
-  BOOL        keep_;
-
-  ~DrawString() { [stringTex_ release]; }
+  TextTexturePtr stringTex_;
+  simd_float2    pos_[4];
+  simd_float4    color_;
+  BOOL           keep_;
 };
-using DrawStringPtr = std::shared_ptr<DrawString>;
 
 enum class DrawKind { Fill, Line, Sprite, Text };
 struct DrawCommand
@@ -123,8 +119,8 @@ std::vector<simd_float2> roundRectPoints(simd_float2 from, simd_float2 to, float
   alloy3d::metal::VertexBuffer<VertexDataPrim2D> textVtx_[3];
   simd_float4                textColor_;
   BOOL                       requestClearText_;
-  std::list<DrawStringPtr>   drawStringList;
-  std::list<DrawStringPtr>   drawStringListBack;
+  std::vector<DrawString>   drawStringList;
+  std::vector<DrawString>   drawStringListBack;
 
   // primitive
   id<MTLRenderPipelineState> pipelineStatePrim_;
@@ -404,36 +400,24 @@ std::vector<simd_float2> roundRectPoints(simd_float2 from, simd_float2 to, float
 // テキスト描画
 - (void)print:(nonnull NSString *)message x:(CGFloat)x y:(CGFloat)y keep:(BOOL)keep
 {
-  NSString *cacheKey = [fontRender_ CacheKey:message];
-  [fontRender_ Render:message
-             callback:^(CGContextRef ctx, CGRect rect) {
-               Texture *texture = [textTextureCache_ objectForKey:cacheKey];
-               if (texture == nil)
-               {
-                 texture = [[Texture alloc] initWithMemory:ctx device:device_];
-                 [textTextureCache_ setObject:texture forKey:cacheKey
-                                         cost:texture.object.allocatedSize];
-               }
-               else
-               {
-                 [texture retain];
-               }
-
-               auto dstr        = std::make_shared<DrawString>();
-               dstr->stringTex_ = texture;
-               dstr->color_     = textColor_;
-               dstr->keep_      = keep;
-               const CGFloat x1 = [self P:x + rect.origin.x];
-               const CGFloat y1 = [self P:y + rect.origin.y];
-               const CGFloat x2 = x1 + [self P:rect.size.width];
-               const CGFloat y2 = y1 + [self P:rect.size.height];
-               dstr->pos_[0]    = simd_make_float2(x2, y1);
-               dstr->pos_[1]    = simd_make_float2(x1, y1);
-               dstr->pos_[2]    = simd_make_float2(x2, y2);
-               dstr->pos_[3]    = simd_make_float2(x1, y2);
-               [self recordDraw:DrawKind::Text start:drawStringList.size() count:4];
-               drawStringList.push_back(dstr);
-             }];
+  CGRect     rect;
+  DrawString dstr;
+  dstr.stringTex_.reset([fontRender_ newTextureForMessage:message
+                                                   device:device_
+                                                    cache:textTextureCache_
+                                                     rect:&rect]);
+  dstr.color_      = textColor_;
+  dstr.keep_       = keep;
+  const CGFloat x1 = [self P:x + rect.origin.x];
+  const CGFloat y1 = [self P:y + rect.origin.y];
+  const CGFloat x2 = x1 + [self P:rect.size.width];
+  const CGFloat y2 = y1 + [self P:rect.size.height];
+  dstr.pos_[0]     = simd_make_float2(x2, y1);
+  dstr.pos_[1]     = simd_make_float2(x1, y1);
+  dstr.pos_[2]     = simd_make_float2(x2, y2);
+  dstr.pos_[3]     = simd_make_float2(x1, y2);
+  [self recordDraw:DrawKind::Text start:drawStringList.size() count:4];
+  drawStringList.push_back(std::move(dstr));
 }
 
 - (void)print:(nonnull NSString *)message x:(CGFloat)x y:(CGFloat)y
@@ -572,23 +556,25 @@ std::vector<simd_float2> roundRectPoints(simd_float2 from, simd_float2 to, float
   [spriteList
       enumerateObjectsUsingBlock:^(MetalSprite *_Nonnull obj, NSUInteger idx, BOOL *_Nonnull stop) {
         quadTextures_.push_back(obj.texObj);
-        auto  poslist = [obj update];
-        auto *sprvtx  = (VertexDataPrim2D *)textVtx.contents + vtxCount;
+        const auto &poslist = [obj update];
+        const auto  color   = vcvt_f16_f32(obj.color);
+        auto       *sprvtx  = (VertexDataPrim2D *)textVtx.contents + vtxCount;
         for (int i = 0; i < 4; i++)
         {
           sprvtx[i].position = poslist[i];
-          sprvtx[i].color    = vcvt_f16_f32(obj.color);
+          sprvtx[i].color    = color;
         }
         vtxCount += 4;
       }];
-  for (auto dstr : drawStringList)
+  for (const auto &dstr : drawStringList)
   {
-    quadTextures_.push_back(dstr->stringTex_.object);
-    auto *vtx2d = (VertexDataPrim2D *)textVtx.contents + vtxCount;
+    quadTextures_.push_back(dstr.stringTex_.get().object);
+    const auto color = vcvt_f16_f32(dstr.color_);
+    auto      *vtx2d = (VertexDataPrim2D *)textVtx.contents + vtxCount;
     for (int i = 0; i < 4; i++)
     {
-      vtx2d[i].position = dstr->pos_[i];
-      vtx2d[i].color    = vcvt_f16_f32(dstr->color_);
+      vtx2d[i].position = dstr.pos_[i];
+      vtx2d[i].color    = color;
     }
     vtxCount += 4;
   }
@@ -606,9 +592,9 @@ std::vector<simd_float2> roundRectPoints(simd_float2 from, simd_float2 to, float
                           vertexCount:4];
         vtxCount += 4;
       }];
-  for (auto dstr : drawStringList)
+  for (const auto &dstr : drawStringList)
   {
-    [renderEncoder setFragmentTexture:dstr->stringTex_.object atIndex:TextureIndexColor];
+    [renderEncoder setFragmentTexture:dstr.stringTex_.get().object atIndex:TextureIndexColor];
     [renderEncoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:vtxCount vertexCount:4];
     vtxCount += 4;
   }

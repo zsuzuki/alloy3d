@@ -48,6 +48,15 @@ struct Fixture {
 static void Test(Fixture &f){
   auto solid=f.Frame([&]{f.Green();});auto visible=f.Frame([&]{f.Green();f.Text();});
   Check(solid!=visible,"text reference missing");
+  // Keep the GPU texture while evicting its CPU bitmap. The cached layout must
+  // still be enough to place the text without invoking CoreText again.
+  [f.draw setTextBitmapLimit:0 textureLimit:1024*1024];
+  [f.draw setTextBitmapLimit:1024*1024 textureLimit:1024*1024];
+  Check(f.Frame([&]{f.Green();f.Text();})==visible,"cached text lost its original layout");
+  Check([f.draw memoryStats].textBitmapCacheBytes==0,"texture hit rebuilt the text bitmap");
+  Check(f.Frame([&]{f.Green();f.Text();[f.draw setTextBitmapLimit:0 textureLimit:0];})==visible,
+        "eviction released queued text");
+  [f.draw setTextBitmapLimit:1024*1024 textureLimit:1024*1024];
   Check(f.Frame([&]{f.Text();f.Green();})==visible,"legacy text-last order changed");
   Check(f.Frame([&]{[f.draw setDrawPriority:0];f.Text();f.Green();})==solid,"same-priority rear text escaped opaque panel");
   Check(f.Frame([&]{[f.draw setDrawPriority:0];f.Green();f.Text();})==visible,"same-priority foreground text missing");

@@ -16,6 +16,12 @@
 //
 //
 //
+@interface AlloyTextTexture : Texture
+@property CGRect layoutRect;
+@end
+@implementation AlloyTextTexture
+@end
+
 @interface FontRenderCacheEntry : NSObject
 {
   CGContextRef context_;
@@ -208,14 +214,15 @@
 //
 //
 //
-- (void)Render:(nonnull NSString *)message callback:(nonnull RenderCallback)callback
+- (CGContextRef)newBitmapForMessage:(NSString *)message
+                                key:(NSString *)cacheKey
+                               rect:(CGRect *)outRect
 {
-  NSString *cacheKey    = [self CacheKey:message];
-  auto      cachedEntry = (FontRenderCacheEntry *)[renderCache_ objectForKey:cacheKey];
+  auto cachedEntry = (FontRenderCacheEntry *)[renderCache_ objectForKey:cacheKey];
   if (cachedEntry != nil)
   {
-    callback([cachedEntry context], [cachedEntry rect]);
-    return;
+    *outRect = [cachedEntry rect];
+    return CGContextRetain([cachedEntry context]);
   }
 
   // フォント情報がなければ生成
@@ -266,11 +273,31 @@
                       cost:CGBitmapContextGetBytesPerRow(ctx) * CGBitmapContextGetHeight(ctx)];
   [cacheEntry release];
 
-  callback(ctx, bbox);
-
   [attrStr release];
   CFRelease(line);
-  CFRelease(ctx);
+  *outRect = bbox;
+  return ctx;
+}
+
+- (Texture *)newTextureForMessage:(NSString *)message
+                           device:(id<MTLDevice>)device
+                            cache:(MemoryCache *)cache
+                             rect:(CGRect *)rect
+{
+  NSString         *key     = [self CacheKey:message];
+  AlloyTextTexture *texture = [cache objectForKey:key];
+  if (texture)
+  {
+    *rect = texture.layoutRect;
+    return [texture retain];
+  }
+
+  CGContextRef ctx = [self newBitmapForMessage:message key:key rect:rect];
+  texture          = [[AlloyTextTexture alloc] initWithMemory:ctx device:device];
+  CGContextRelease(ctx);
+  texture.layoutRect = *rect;
+  [cache setObject:texture forKey:key cost:texture.object.allocatedSize];
+  return texture;
 }
 
 - (void)setCacheLimit:(NSUInteger)limit { [renderCache_ setLimit:limit]; }
