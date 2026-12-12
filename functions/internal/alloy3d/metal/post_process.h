@@ -35,6 +35,10 @@ class PostProcess
   id<MTLRenderPipelineState>  aoComposite_ = nil;
   VolumeUniforms              volumeUniforms_{};
   id<MTLTexture>              volumeShadow_ = nil;
+  bool volumeEnabled() const
+  {
+    return settings_.volumetric.strength > 0 && settings_.volumetric.density > 0;
+  }
   void beginOcclusion(Page &, MTLRenderPassDescriptor *, MTLPixelFormat, const CameraData &);
   void                        prepareVolume(id<MTLCommandBuffer>, NSUInteger);
   std::array<Page, 3>         pages_{};

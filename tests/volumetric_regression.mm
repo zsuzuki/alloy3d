@@ -35,7 +35,11 @@ int main(int argc, char **argv)
         };
         auto off            = h.Run(camera, [&] { submit(0); });
         auto baseBytes      = h.post->bytes();
-        settings.volumetric = {.5f, 1, 0, 0, 1, 0, 64};
+        settings.volumetric = {.5f, 0, 0, 0, 1, 0, 64};
+        h.post->set(settings);
+        Check(h.Run(camera, [&] { submit(0); }) == off, "zero density changed frame");
+        Check(h.post->bytes() == baseBytes, "zero density allocated volume target");
+        settings.volumetric.density = 1;
         h.post->set(settings);
         auto clear = h.Run(camera, [&] { submit(0); }), blocked = h.Run(camera, [&] { submit(1); }),
              shadow   = h.Run(camera, [&] { submit(2); });
@@ -48,6 +52,10 @@ int main(int argc, char **argv)
               "shadow-only blocker did not occlude volumetric light");
         Check((clear[center] >> 24) == (off[center] >> 24), "volume changed scene alpha");
         Check(h.post->bytes() > baseBytes, "volume allocation missing from memory stats");
+        settings.volumetric.density = 0;
+        h.post->set(settings);
+        Check(h.Run(camera, [&] { submit(0); }) == off, "stale scattering at zero density");
+        settings.volumetric.density = 1;
         settings.volumetric.strength = 0;
         h.post->set(settings);
         Check(h.Run(camera, [&] { submit(0); }) == off, "volume off failed to restore frame");

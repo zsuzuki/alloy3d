@@ -279,6 +279,9 @@ void PostProcess::captureScene(id<MTLCommandBuffer> commands, NSUInteger index,
   } uniforms{simd_inverse(camera.getProjectionMatrix()),
              {camera.getProjectionMode() == ProjectionMode::Identity ? 1.f : -1.f, 0, 0, 0}};
   auto encoder = [commands computeCommandEncoder];
+  // The volume pass reconstructs rays with the same projection as scene depth.
+  if (volumeEnabled())
+    volumeUniforms_.inverseProjection = uniforms.inverseProjection;
   [encoder setComputePipelineState:depthPipeline_];
   [encoder setTexture:page.depth atIndex:0];
   [encoder setTexture:page.sceneDepth atIndex:1];
@@ -371,7 +374,7 @@ void PostProcess::encode(id<MTLRenderCommandEncoder> encoder, NSUInteger page)
   simd_float4 parameters = {settings_.exposure,
                             float(settings_.toneMapping),
                             settings_.bloom.strength,
-                            settings_.volumetric.strength > 0 ? 1.f : 0.f};
+                            volumeEnabled() ? 1.f : 0.f};
   [encoder setRenderPipelineState:settings_.ssao ? aoComposite_ : pipeline_];
   if (settings_.ssao)
   {
@@ -398,7 +401,11 @@ void PostProcess::encode(id<MTLRenderCommandEncoder> encoder, NSUInteger page)
 void PostProcess::setVolumeScene(const CameraData &camera, simd_float3 direction, simd_float3 color,
                                  simd_float4x4 shadow, simd_float4 parameters, id<MTLTexture> map)
 {
-  volumeUniforms_.inverseProjection = simd_inverse(camera.getProjectionMatrix());
+  if (!volumeEnabled())
+  {
+    volumeShadow_ = nil;
+    return;
+  }
   volumeUniforms_.inverseView       = simd_inverse(camera.getModelViewMatrix());
   volumeUniforms_.shadowTransform   = shadow;
   volumeUniforms_.shadowParameters  = parameters;
@@ -415,7 +422,7 @@ void PostProcess::setVolumeScene(const CameraData &camera, simd_float3 direction
 }
 void PostProcess::prepareVolume(id<MTLCommandBuffer> commands, NSUInteger index)
 {
-  if (settings_.volumetric.strength <= 0)
+  if (!volumeEnabled())
     return;
   if (!volumeShadow_)
     throw std::logic_error("Volumetric scene lighting was not configured");

@@ -1,6 +1,6 @@
 # 深度と影を使う光芒
 
-`PostProcessing3D.volumetric` に `VolumetricLight3D` を指定する。既定の `strength=0` は無効で、光芒用テクスチャや計算パイプラインを作成しない。有効化には `RenderOptions.hdr` と `sceneEffects` が必要。
+`PostProcessing3D.volumetric` に `VolumetricLight3D` を指定する。既定の `strength=0` または `density=0` では光の散乱を計算せず、光芒用テクスチャや計算パイプラインを作成しない。有効化には `RenderOptions.hdr` と `sceneEffects` が必要。
 
 カメラから不透明深度までの経路を半解像度で積分し、方向光の影マップで各地点を遮蔽する。高度に応じた指数密度、Beer–Lambert減衰、方向依存の散乱を使う。3D描画後に加算し、トーンマップの前に合成する。2Dには影響しない。
 

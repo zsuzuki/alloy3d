@@ -1707,7 +1707,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
     const bool ibl = iblSettings_.enabled && bool(iblTextures_);
     uniform->iblParameters = {float(ibl), iblSettings_.intensity, iblSettings_.rotation,
                               ibl ? float(iblTextures_->mipCount - 1) : 0.f};
-    auto inverseView = simd_inverse(mdlview);
+    const auto inverseView = simd_inverse(mdlview);
     uniform->iblViewToWorld = simd_matrix(inverseView.columns[0].xyz, inverseView.columns[1].xyz, inverseView.columns[2].xyz);
     [renderEncoder setFragmentTexture:ibl ? iblTextures_->specular : iblFallback_ atIndex:9];
     [renderEncoder setFragmentTexture:ibl ? iblTextures_->diffuse : iblFallback_ atIndex:10];
@@ -1726,7 +1726,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
         camera->getProjectionMode() == alloy3d::ProjectionMode::Identity ? 1.f : -1.f};
     [renderEncoder setFragmentTexture:sceneColor_ ? sceneColor_ : whiteTexture_ atIndex:5];
     [renderEncoder setFragmentTexture:sceneDepth_ ? sceneDepth_ : whiteTexture_ atIndex:6];
-    uniform->shadowTransform  = shadowReady_ ? simd_mul(lightViewProjection_, simd_inverse(mdlview))
+    uniform->shadowTransform  = shadowReady_ ? simd_mul(lightViewProjection_, inverseView)
                                              : matrix_identity_float4x4;
     uniform->shadowParameters = simd_make_float4(shadowReady_ && !background ? 1 : 0,
                                                  shadowSettings_.depthBias,
@@ -1744,7 +1744,6 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
     uniform->heightFogWorldUp = {0, 1, 0, 0};
     if (uniform->heightFogColorDensity.w > 0)
     {
-      auto inverseView          = simd_inverse(mdlview);
       uniform->heightFogWorldUp = {inverseView.columns[0].y,
                                    inverseView.columns[1].y,
                                    inverseView.columns[2].y,
@@ -1797,7 +1796,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
       [self prepareInstances:mdlview];
 
       SunlightMaskUniforms sunlight{};
-      sunlight.viewToWorld = simd_inverse(mdlview);
+      sunlight.viewToWorld = inverseView;
       const auto &tile = sunlightSettings_;
       sunlight.rect = {tile.rect.x,tile.rect.y,1.f/tile.rect.z,1.f/tile.rect.w};
       sunlight.transition = {tile.dynamicCenter.x,tile.dynamicCenter.y,tile.dynamicInner,tile.dynamicOuter};
