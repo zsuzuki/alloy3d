@@ -61,28 +61,25 @@ DrawText3DAlign ToDrawText3DAlign(alloy3d::TextAlign3D align)
 //
 class SpriteImpl : public alloy3d::Sprite
 {
-  NSArray<MetalSprite *> *sprPtr_;
+  MetalSprite *sprite_;
 
 public:
-  SpriteImpl(NSArray<MetalSprite *> *sprl) : sprPtr_(sprl) {}
-  ~SpriteImpl() override
-  {
-    [sprPtr_[0] release];
-    [sprPtr_ release];
-  }
+  SpriteImpl(NSURL *url, id<MTLDevice> device)
+      : sprite_([[MetalSprite alloc] initWithURL:url device:device]) {}
+  ~SpriteImpl() override { [sprite_ release]; }
 
-  bool IsLoaded() const override { return [sprPtr_ count] > 0 && sprPtr_[0]; }
+  bool IsLoaded() const override { return sprite_.texObj != nil; }
 
-  void SetAlign(Align align) override { sprPtr_[0].align = (SpriteAlign)align; }
-  void SetScale(float scale) override { sprPtr_[0].scale = scale; }
-  void SetRotate(float rotate) override { sprPtr_[0].rotate = rotate; }
-  void SetPosition(float x, float y) override { sprPtr_[0].position = simd_make_float2(x, y); }
+  void SetAlign(Align align) override { sprite_.align = (SpriteAlign)align; }
+  void SetScale(float scale) override { sprite_.scale = scale; }
+  void SetRotate(float rotate) override { sprite_.rotate = rotate; }
+  void SetPosition(float x, float y) override { sprite_.position = simd_make_float2(x, y); }
   void SetFaceColor(float red, float green, float blue, float alpha) override
   {
-    sprPtr_[0].color = simd_make_float4(red, green, blue, alpha);
+    sprite_.color = simd_make_float4(red, green, blue, alpha);
   }
 
-  MetalSprite *GetSprite() { return sprPtr_[0]; }
+  MetalSprite *GetSprite() { return sprite_; }
 };
 
 //
@@ -645,13 +642,12 @@ public:
   {
     auto fnstr = [NSString stringWithUTF8String:fname.c_str()];
 
-    NSArray<NSString *> *fnarr = @[ fnstr ];
-
-    if (auto sprList = [draw2d_ createSprites:fnarr])
-    {
-      return std::make_shared<SpriteImpl>(sprList);
-    }
-    return {};
+    if (!fnstr || !fnstr.length)
+      return {};
+    auto url = [[NSBundle mainBundle] URLForResource:fnstr withExtension:nil];
+    if (!url)
+      return {};
+    return std::make_shared<SpriteImpl>(url, device_);
   }
   void DrawSprite(SpritePtr spr) override
   {

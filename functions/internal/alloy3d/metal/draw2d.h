@@ -43,7 +43,6 @@
              rotate:(float)rot
            numSides:(int)sides
               color:(simd_float4)color;
-- (nonnull NSArray<MetalSprite *> *)createSprites:(nonnull NSArray<NSString *> *)fileList;
 - (nonnull NSArray<MetalSprite *> *)createSpritesByImage:(nonnull NSArray<NSString *> *)fileList;
 - (void)drawSprite:(nonnull MetalSprite *)sprite;
 

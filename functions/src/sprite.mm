@@ -8,6 +8,10 @@
 #include <cmath>
 #include <simd/simd.h>
 
+@interface MetalSprite ()
+@property(atomic, retain, readwrite) _Nullable id<MTLTexture> texObj;
+@end
+
 @implementation MetalSprite
 {
   CIImage        *image_;
@@ -37,6 +41,25 @@
 }
 
 //
+- (instancetype)initWithURL:(NSURL *)url device:(id<MTLDevice>)device
+{
+  self = [self initWithTexture:nil];
+  if (self)
+  {
+    // The copied block keeps the sprite alive. Publish only the texture on
+    // completion so transforms set by the caller during loading are preserved.
+    auto loader = [[MTKTextureLoader alloc] initWithDevice:device];
+    [loader newTextureWithContentsOfURL:url
+                               options:nil
+                     completionHandler:^(id<MTLTexture> texture, NSError *error) {
+                       if (texture)
+                         self.texObj = texture;
+                     }];
+    [loader release];
+  }
+  return self;
+}
+
 - (nonnull instancetype)initWithImage:(nonnull CIImage *)image
                               texture:(nullable id<MTLTexture>)texture
 {
@@ -117,7 +140,8 @@
 - (const SprPosList &)update
 {
   simd_float2 center;
-  simd_float2 size = simd_make_float2(texObj.width, texObj.height) * scale;
+  auto texture = self.texObj;
+  simd_float2 size = simd_make_float2(texture.width, texture.height) * scale;
   int         line = 0;
   if (align <= SpriteAlignRightBottom)
   {

@@ -22,13 +22,14 @@ typedef NS_ENUM(NSUInteger, SpriteAlign) {
   SpriteAlignCenterBottom,
 };
 
-@property(readonly) _Nullable id<MTLTexture> texObj;
+@property(atomic, retain, readonly) _Nullable id<MTLTexture> texObj;
 @property simd_float4                        color;
 @property float                              rotate;
 @property float                              scale;
 @property SpriteAlign                        align;
 @property simd_float2                        position;
 
+- (nonnull instancetype)initWithURL:(nonnull NSURL *)url device:(nonnull id<MTLDevice>)device;
 - (nonnull instancetype)initWithTexture:(nullable id<MTLTexture>)texture;
 - (nonnull instancetype)initWithImage:(nonnull CIImage *)image
                               texture:(nullable id<MTLTexture>)texture;

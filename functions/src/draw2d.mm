@@ -715,34 +715,6 @@ std::vector<simd_float2> roundRectPoints(simd_float2 from, simd_float2 to, float
 }
 
 //
-- (nonnull NSArray<MetalSprite *> *)createSprites:(nonnull NSArray<NSString *> *)fileList
-{
-  auto texloader = [[MTKTextureLoader alloc] initWithDevice:device_];
-
-  NSMutableArray<NSURL *> *urlList = [[NSMutableArray alloc] init];
-  [fileList
-      enumerateObjectsUsingBlock:^(NSString *_Nonnull obj, NSUInteger idx, BOOL *_Nonnull stop) {
-        NSURL *fURL = [[NSBundle mainBundle] URLForResource:obj withExtension:nil];
-        [urlList addObject:fURL];
-      }];
-
-  NSMutableArray<MetalSprite *> *sprList = [[NSMutableArray alloc] init];
-  [texloader newTexturesWithContentsOfURLs:urlList
-                                   options:nil
-                         completionHandler:^(NSArray<id<MTLTexture>> *_Nonnull textures,
-                                             NSError *_Nullable error) {
-                           [textures enumerateObjectsUsingBlock:^(id<MTLTexture> _Nonnull obj,
-                                                                  NSUInteger idx,
-                                                                  BOOL *_Nonnull stop) {
-                             auto spr = [[MetalSprite alloc] initWithTexture:obj];
-                             [sprList addObject:spr];
-                           }];
-                         }];
-  [urlList release];
-  return sprList;
-}
-
-//
 - (nonnull NSArray<MetalSprite *> *)createSpritesByImage:(NSArray<NSString *> *)fileList
 {
   NSMutableArray<MetalSprite *> *sprList = [[NSMutableArray alloc] init];

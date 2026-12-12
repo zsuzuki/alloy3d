@@ -4,6 +4,7 @@
 #include <array>
 #include <stdexcept>
 #include <thread>
+#include <chrono>
 
 // Exercise the actual host lifecycle, including the no-drawable submission path,
 // without depending on a visible window or display refresh timing.
@@ -25,9 +26,27 @@ class LifecycleLoop final : public alloy3d::ApplicationLoop
 public:
   alloy3d::ApplicationContext::ModelLoader loader;
   alloy3d::ApplicationContext::ModelPtr    loaded;
-  void Start(alloy3d::ApplicationContext &ctx) override { loader = ctx.CreateModelLoader(); }
+  alloy3d::ApplicationContext::SpritePtr sprite;
+  void Start(alloy3d::ApplicationContext &ctx) override
+  {
+    loader = ctx.CreateModelLoader();
+    if (ctx.CreateSprite("missing-sprite.png"))
+      throw std::runtime_error("missing sprite accepted");
+    // Release one request immediately, and configure a second before it loads.
+    ctx.CreateSprite("crown_1_0.png").reset();
+    sprite = ctx.CreateSprite("crown_1_0.png");
+    if (!sprite)
+      throw std::runtime_error("sprite resource missing");
+    sprite->SetScale(.5f);
+    sprite->SetPosition(5, 8);
+    sprite->SetAlign(alloy3d::Sprite::Align::Center);
+    sprite->SetFaceColor(1, 1, 1, 1);
+    sprite->SetRotate(.25f);
+    ctx.DrawSprite(sprite);
+  }
   void Update(alloy3d::ApplicationContext &ctx) override
   {
+    ctx.DrawSprite(sprite);
     if (loaded)
     {
       std::array single{loaded};
@@ -69,6 +88,11 @@ int main(int argc, char **argv)
                                    uint32_t(view.sampleCount), iteration > 0, iteration > 0})];
       [renderer setApplicationLoop:&loop];
       [renderer startApplicationLoop];
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      while (!loop.sprite->IsLoaded() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      if (!loop.sprite->IsLoaded())
+        throw std::runtime_error("sprite failed to load");
       if (argc > 2)
       {
         // Start's stack-allocated context no longer exists here.
