@@ -2,6 +2,7 @@
 #include <alloy3d/camera.h>
 #import <alloy3d/metal/draw3d.h>
 #import <alloy3d/metal/model.h>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -319,6 +320,83 @@ static void RenderPoses(MetalModel *model, id<MTLDevice> device, id<MTLLibrary> 
   [view release];
 }
 
+static void VerifyOverrides(MetalModel *model, int count, bool requireNoAlloc)
+{
+  using Override = alloy3d::RigPoseOverride;
+  // Fixture joints form chains of five, numbered in reverse node order.
+  const size_t parent = count + 1, child = parent - 1, grandchild = child - 1;
+  auto read = [](MetalModel *instance, size_t index) {
+    simd_float4x4 matrix;
+    Check([instance rigTransformAtIndex:index transform:&matrix], "missing override node");
+    return matrix;
+  };
+  auto childSkin = [model]() {
+    auto buffer = [model.parts[0] jointMatrixBufferForPage:0];
+    Check(buffer.length >= 2 * sizeof(simd_float4x4), "missing child skin matrix");
+    return static_cast<const simd_float4x4 *>(buffer.contents)[1];
+  };
+  const Request blend{0, 1, .55f, .71f, .3f, true};
+  Apply(model, blend);
+  const auto baseParent = read(model, parent), baseChild = read(model, child);
+  const auto baseGrandchild = read(model, grandchild), baseSkin = childSkin();
+  const auto dx = Translation(simd_make_float3(.25f, 0, 0));
+  const auto dy = Translation(simd_make_float3(0, .1f, 0));
+  std::array<Override, 2> batch{Override{parent, simd_mul(dx, baseParent)},
+                                Override{child, simd_mul(dy, baseChild)}};
+  Check([model applyRigPoseOverrides:std::span(batch).first(1)], "parent override rejected");
+  MatrixEqual(read(model, child), simd_mul(dx, baseChild));
+  MatrixEqual(childSkin(), simd_mul(dx, baseSkin));
+  for (int order = 0; order < 2; ++order)
+  {
+    Check([model applyRigPoseOverrides:batch], "parent and child overrides rejected");
+    MatrixEqual(read(model, parent), simd_mul(dx, baseParent));
+    MatrixEqual(read(model, child), simd_mul(dy, baseChild));
+    MatrixEqual(read(model, grandchild), simd_mul(dy, baseGrandchild));
+    std::swap(batch[0], batch[1]);
+  }
+
+  auto reject = [&](Override invalid) {
+    std::array<Override, 2> bad{Override{parent, baseParent}, invalid};
+    Check(![model applyRigPoseOverrides:bad], "invalid override accepted");
+    MatrixEqual(read(model, parent), batch[0].transform);
+    MatrixEqual(read(model, child), batch[1].transform);
+    MatrixEqual(childSkin(), simd_mul(dy, baseSkin));
+  };
+  reject(batch[0]);
+  reject({[model rigCount], baseChild});
+  for (float invalid : {NAN, INFINITY})
+  {
+    auto value = batch[1];
+    value.transform.columns[1].x = invalid;
+    reject(value);
+  }
+  auto projective = batch[1];
+  projective.transform.columns[1].w = 1;
+  reject(projective);
+  auto copy = [model newInstance];
+  Check([model applyRigPoseOverrides:{}], "empty batch rejected");
+  MatrixEqual(read(model, child), baseChild);
+  MatrixEqual(childSkin(), baseSkin);
+  MatrixEqual(read(copy, child), batch[1].transform);
+  Check([copy applyRigPoseOverrides:std::span(batch).first(1)], "instance override rejected");
+  MatrixEqual(read(copy, child), simd_mul(dx, baseChild));
+  MatrixEqual(read(model, child), baseChild);
+  [copy release];
+
+  std::vector<Override> dense;
+  for (size_t i = 0; i < [model rigCount]; ++i)
+    dense.push_back({i, simd_mul(dx, read(model, i))});
+  allocations      = 0;
+  countAllocations = true;
+  bool accepted    = [model applyRigPoseOverrides:dense];
+  countAllocations = false;
+  Check(accepted && (!requireNoAlloc || allocations == 0), "dense override failed or allocated");
+  MatrixEqual(read(model, child), simd_mul(dx, baseChild));
+  Apply(model, blend);
+  MatrixEqual(read(model, child), baseChild);
+  MatrixEqual(childSkin(), baseSkin);
+}
+
 static void Benchmark(MetalModel *model, int count, bool blend, bool requireNoAlloc)
 {
   [model setAnimationIndex:0];
@@ -451,14 +529,15 @@ int main(int argc, char **argv)
             Check(capture == expected, "CPU/joint matrices or GPU pixels differ from baseline");
           }
         }
+        VerifyOverrides(model, count, requireNoAlloc);
         Benchmark(model, count, false, requireNoAlloc);
         Benchmark(model, count, true, requireNoAlloc);
         [model release];
       }
       [library release];
       [device release];
-      std::puts("PASS: analytic poses, clip changes, blend/loop/seek, static nodes, skin matrices "
-                "and animated GPU pixels");
+      std::puts("PASS: analytic poses, clip changes, blend/loop/seek, static nodes, skin matrices, "
+                "rig overrides and animated GPU pixels");
     }
     catch (const std::exception &error)
     {

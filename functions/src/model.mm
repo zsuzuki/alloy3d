@@ -1223,6 +1223,7 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
   std::vector<PoseData>                 poseScratch_[2];
   std::vector<simd_float4x4>            localMatrices_;
   std::vector<simd_float4x4>            currentWorldMatrices_;
+  std::vector<uint8_t>                  overridden_;
 
   NSUInteger animationIndex_;
   float      currentTime_;
@@ -1275,6 +1276,7 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
         pose.resize(asset_->nodes.size());
       localMatrices_.resize(asset_->nodes.size());
       currentWorldMatrices_.resize(asset_->nodes.size());
+      overridden_.resize(asset_->nodes.size());
       asset->skins      = BuildSkins(data);
       asset->animations = BuildAnimations(data);
 
@@ -1506,6 +1508,7 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
     // Preserve blended poses exactly, not just the selected clip and time.
     instance->currentWorldMatrices_ = currentWorldMatrices_;
     instance->localMatrices_        = localMatrices_;
+    instance->overridden_.resize(asset_->nodes.size());
     for (int i = 0; i < 2; ++i)
       instance->poseScratch_[i] = asset_->bindPose;
     parts = [[NSMutableArray alloc] initWithCapacity:parts_.count];
@@ -1782,14 +1785,15 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
 {
   if (!loaded_ || overrides.size() > asset_->nodes.size())
     return NO;
-  for (size_t i = 0; i < overrides.size(); ++i)
+  // Validate the entire batch before writing any world or skin matrices.
+  // Empty batches ignore the scratch flags, including after a rejected batch.
+  if (!overrides.empty())
+    std::fill(overridden_.begin(), overridden_.end(), 0);
+  for (const auto &entry : overrides)
   {
-    const auto &entry = overrides[i];
-    if (entry.index >= asset_->nodes.size())
+    if (entry.index >= overridden_.size() || overridden_[entry.index])
       return NO;
-    for (size_t j = 0; j < i; ++j)
-      if (overrides[j].index == entry.index)
-        return NO;
+    overridden_[entry.index] = 1;
     for (const auto &column : entry.transform.columns)
       for (int k = 0; k < 4; ++k)
         if (!std::isfinite(column[k]))
@@ -1805,21 +1809,13 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
 - (void)rebuildWorldPose:(std::span<const alloy3d::RigPoseOverride>)overrides
 {
   const auto &localMatrices = localMatrices_;
-
-  auto &worldMatrices = currentWorldMatrices_;
+  auto       &worldMatrices = currentWorldMatrices_;
+  for (const auto &entry : overrides)
+    worldMatrices[entry.index] = entry.transform;
   for (int index : asset_->transformOrder)
   {
-    if (!overrides.empty())
-    {
-      auto entry = std::find_if(overrides.begin(), overrides.end(), [index](const auto &item) {
-        return item.index == static_cast<size_t>(index);
-      });
-      if (entry != overrides.end())
-      {
-        worldMatrices[index] = entry->transform;
-        continue;
-      }
-    }
+    if (!overrides.empty() && overridden_[index])
+      continue;
     int parent = asset_->nodes[index].parent;
     worldMatrices[index] = parent == NoIndex ? localMatrices[index]
                                              : simd_mul(worldMatrices[parent], localMatrices[index]);
