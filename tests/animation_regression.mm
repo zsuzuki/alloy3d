@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <new>
 #include <stdexcept>
 #include <vector>
@@ -373,6 +374,24 @@ int main(int argc, char **argv)
         [model setAnimationIndex:99];
         [model rigTransformAtIndex:2 transform:&after];
         MatrixEqual(before, after);
+        [model setAnimationTime:.5f];
+        [model rigTransformAtIndex:2 transform:&before];
+        for (float invalid : {std::numeric_limits<float>::quiet_NaN(),
+                              std::numeric_limits<float>::infinity(),
+                              -std::numeric_limits<float>::infinity()})
+        {
+          [model setAnimationTime:invalid];
+          [model setAnimationBlendFrom:0 timeA:invalid to:1 timeB:1 weight:1];
+          [model setAnimationBlendFrom:1 timeA:1 to:0 timeB:invalid weight:0];
+          [model setAnimationBlendFrom:0 timeA:0 to:1 timeB:1 weight:invalid];
+          Check([model currentAnimationIndex] == 0, "invalid blend changed clip");
+          [model rigTransformAtIndex:2 transform:&after];
+          MatrixEqual(before, after);
+          [model setAnimationIndex:0]; // Re-evaluate the stored time as well.
+          [model rigTransformAtIndex:2 transform:&after];
+          MatrixEqual(before, after);
+        }
+        [model setAnimationTime:0];
         Check(![model rigTransformAtIndex:count + 4 transform:&after], "invalid rig accepted");
         RenderPoses(model,
                     device,

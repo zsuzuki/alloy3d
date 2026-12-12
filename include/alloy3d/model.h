@@ -39,6 +39,7 @@ public:
   virtual float CurrentAnimationDuration() const = 0;
   virtual void SetAnimation(std::size_t index) = 0;
   virtual bool SetAnimation(std::string_view name) = 0;
+  // Non-finite times or blend weights leave the selected clip, time and pose unchanged.
   virtual void SetAnimationTime(float seconds) = 0;
   virtual void SetAnimationBlend(std::size_t animationA,
                                  float timeASeconds,

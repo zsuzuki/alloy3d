@@ -1584,6 +1584,8 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
 
 - (void)setAnimationTime:(float)seconds
 {
+  if (!std::isfinite(seconds))
+    return;
   currentTime_ = seconds;
   [self updatePoseAtTime:seconds];
 }
@@ -1598,7 +1600,8 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
   {
     return;
   }
-  if (animationA >= asset_->animations.size() || animationB >= asset_->animations.size())
+  if (animationA >= asset_->animations.size() || animationB >= asset_->animations.size() ||
+      !std::isfinite(timeASeconds) || !std::isfinite(timeBSeconds) || !std::isfinite(weight))
   {
     return;
   }
