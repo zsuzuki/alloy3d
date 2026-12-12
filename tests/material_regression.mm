@@ -128,6 +128,8 @@ static void Test(Harness &h, const std::filesystem::path &root)
   for (const char *name : {"single_sided.glb", "mirrored_node.glb", "mirrored_skin.glb"})
   {
     auto model = h.Load(root / name);
+    Check(model.parts[0].hasIdentityTransform == (std::string(name) == "single_sided.glb"),
+          "identity vertex path must exclude transformed nodes and skins");
     for (float sign : {1.f, -1.f})
       Color(Center(h.Run(camera,
                          [&]
@@ -182,6 +184,7 @@ static void Test(Harness &h, const std::filesystem::path &root)
   auto animated = h.Load(root / "animated_blend.glb");
   [animated setAnimationIndex:0];
   [animated setAnimationTime:0];
+  Check(!animated.parts[0].hasIdentityTransform, "skinned model bypassed joint transforms");
   auto clone = [animated newInstance];
   Color(Center(h.Run(camera,
                      [&]

@@ -974,6 +974,12 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
   return resources;
 }
 
+- (bool)hasIdentityTransform
+{
+  return skinIndex_ == NoIndex && jointMatrices_.size() == 1 &&
+         simd_equal(jointMatrices_[0], matrix_identity_float4x4);
+}
+
 - (NSInteger)hardwareCullParity
 {
   // A blended skin can change local orientation, even with positive joint determinants.

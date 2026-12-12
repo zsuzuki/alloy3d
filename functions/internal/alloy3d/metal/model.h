@@ -21,6 +21,7 @@
 @property(readonly) _Nullable id<MTLTexture> emissiveTexture;
 // Static node parity; zero requires per-fragment winding (skinned/degenerate).
 @property(readonly) NSInteger                hardwareCullParity;
+@property(readonly) bool                     hasIdentityTransform;
 @property(readonly) float                    occlusionStrength;
 @property(readonly) NSUInteger               indexCount;
 @property(readonly) simd_float4              baseColor;

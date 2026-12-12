@@ -70,8 +70,17 @@ float3 TransformModelNormal(float4x4 matrix, float3 normal)
 
 void SkinVertex(const device VertexDataModel3D &vd, const device float4x4 *jointMatrices,
                 thread float4 &position, thread float3 &normal, thread float &orientation,
-                thread float3 &tangent)
+                thread float3 &tangent, bool identityNode)
 {
+  // Unskinned geometry in model space still receives placement and wind below.
+  if (identityNode)
+  {
+    position    = float4(vd.position, 1);
+    normal      = vd.normal;
+    orientation = 1;
+    tangent     = vd.tangent.w != 0 ? vd.tangent.xyz : float3(0);
+    return;
+  }
   float4   weights = vd.weights;
   float    sum     = weights.x + weights.y + weights.z + weights.w;
   float4x4 transform;
@@ -125,7 +134,7 @@ vertex v2f modelVert3d(device const VertexDataModel3D *vertexData [[buffer(0)]],
   float3                          normal;
   float                           orientation;
   float3                          tangent;
-  SkinVertex(vd, jointMatrices, position, normal, orientation, tangent);
+  SkinVertex(vd, jointMatrices, position, normal, orientation, tangent, material.highlight.w != 0);
   BendModelWind(position, normal, tangent, material, material.windShape.z);
   o.position = cameraData.perspectiveTransform * cameraData.worldTransform * position;
   o.viewDepth =
@@ -169,7 +178,7 @@ vertex v2f modelInstanceVert3d(device const VertexDataModel3D     *vertexData [[
   float3                              normal;
   float                               orientation;
   float3                              tangent;
-  SkinVertex(vd, jointMatrices, position, normal, orientation, tangent);
+  SkinVertex(vd, jointMatrices, position, normal, orientation, tangent, material.highlight.w != 0);
   BendModelWind(position, normal, tangent, material, instance.windPhase);
   o.position  = cameraData.perspectiveTransform * instance.modelView * position;
   o.viewDepth = cameraData.fogColorAndEnabled.w != 0 ? -(instance.modelView * position).z : 0;

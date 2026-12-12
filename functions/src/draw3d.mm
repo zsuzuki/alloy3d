@@ -1546,6 +1546,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
           simd_make_float4(draw.textureTransform.scale, draw.textureTransform.offset)};
       material.coverage = draw.coverage;
       SetWindUniforms(material, draw);
+      material.highlight.w = float(part.hasIdentityTransform);
       [encoder setVertexBytes:&material length:sizeof(material) atIndex:BufferIndexMaterial];
       [encoder setFragmentBytes:&material length:sizeof(material) atIndex:BufferIndexMaterial];
       [encoder setVertexBuffer:[part vertexBufferForPage:pageIndex_] offset:0 atIndex:0];
@@ -1824,7 +1825,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
             {dmodel.highlight.strength,
              dmodel.highlight.shininess,
              float(camera->getProjectionMode() == alloy3d::ProjectionMode::Perspective),
-             0},
+             float(part.hasIdentityTransform)},
             simd_make_float4(dmodel.textureTransform.scale, dmodel.textureTransform.offset)};
         material.normalMapping = {part.normalTexture && dmodel.normalStrength > 0 ? 1.f : 0.f,
                                   part.normalScale * dmodel.normalStrength,
