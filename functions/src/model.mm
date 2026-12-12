@@ -108,9 +108,8 @@ struct PoseData
 
 struct NodeData
 {
-  std::string      name;
-  int              parent = NoIndex;
-  std::vector<int> children;
+  std::string name;
+  int         parent = NoIndex;
 };
 
 struct SkinData
@@ -152,6 +151,7 @@ struct AnimationClipData
 struct ModelAssetData
 {
   std::vector<NodeData>          nodes;
+  std::vector<int>               transformOrder;
   std::vector<PoseData>          bindPose;
   std::vector<SkinData>          skins;
   std::vector<AnimationClipData> animations;
@@ -605,16 +605,30 @@ std::vector<NodeData> BuildNodes(const cgltf_data *data, std::vector<PoseData> &
       pose.matrix    = MatrixFromCgltf(src.matrix);
       pose.hasMatrix = true;
     }
-    for (cgltf_size childIndex = 0; childIndex < src.children_count; childIndex++)
-    {
-      auto index = NodeIndex(data, src.children[childIndex]);
-      if (index != NoIndex)
-      {
-        dst.children.push_back(index);
-      }
-    }
   }
   return nodes;
+}
+
+std::vector<int> BuildTransformOrder(const std::vector<NodeData> &nodes)
+{
+  // cgltf_validate has checked for cycles. Preserve rig indices and order only
+  // the computation, including nodes outside the active scene.
+  std::vector<int> order;
+  order.reserve(nodes.size());
+  std::vector<bool> scheduled(nodes.size());
+  for (size_t i = 0; i < nodes.size(); ++i)
+  {
+    if (scheduled[i])
+      continue;
+    const auto begin = order.size();
+    for (int node = static_cast<int>(i); node != NoIndex && !scheduled[node]; node = nodes[node].parent)
+    {
+      scheduled[node] = true;
+      order.push_back(node);
+    }
+    std::reverse(order.begin() + begin, order.end());
+  }
+  return order;
 }
 
 std::vector<SkinData> BuildSkins(const cgltf_data *data)
@@ -1208,7 +1222,6 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
   std::shared_ptr<const ModelAssetData> asset_;
   std::vector<PoseData>                 poseScratch_[2];
   std::vector<simd_float4x4>            localMatrices_;
-  std::vector<bool>                     visited_;
   std::vector<simd_float4x4>            currentWorldMatrices_;
 
   NSUInteger animationIndex_;
@@ -1255,13 +1268,13 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
     if (result == cgltf_result_success)
     {
       TextureSources textureSources(path);
-      asset->nodes = BuildNodes(data, asset->bindPose);
+      asset->nodes          = BuildNodes(data, asset->bindPose);
+      asset->transformOrder = BuildTransformOrder(asset->nodes);
       // Allocate both blend poses and matrix workspace once at model load.
       for (auto &pose : poseScratch_)
         pose.resize(asset_->nodes.size());
       localMatrices_.resize(asset_->nodes.size());
       currentWorldMatrices_.resize(asset_->nodes.size());
-      visited_.resize(asset_->nodes.size());
       asset->skins      = BuildSkins(data);
       asset->animations = BuildAnimations(data);
 
@@ -1493,7 +1506,6 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
     // Preserve blended poses exactly, not just the selected clip and time.
     instance->currentWorldMatrices_ = currentWorldMatrices_;
     instance->localMatrices_        = localMatrices_;
-    instance->visited_              = visited_;
     for (int i = 0; i < 2; ++i)
       instance->poseScratch_[i] = asset_->bindPose;
     parts = [[NSMutableArray alloc] initWithCapacity:parts_.count];
@@ -1702,44 +1714,6 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
   return YES;
 }
 
-- (void)computeWorldMatricesFromLocal:(const std::vector<simd_float4x4> &)localMatrices
-                                index:(int)index
-                                world:(std::vector<simd_float4x4> &)worldMatrices
-                              visited:(std::vector<bool> &)visited
-                            overrides:(std::span<const alloy3d::RigPoseOverride>)overrides
-{
-  if (index < 0 || index >= asset_->nodes.size() || visited[index])
-  {
-    return;
-  }
-
-  for (const auto &override : overrides)
-  {
-    if (override.index == static_cast<size_t>(index))
-    {
-      worldMatrices[index] = override.transform;
-      visited[index] = true;
-      return;
-    }
-  }
-
-  auto parent = asset_->nodes[index].parent;
-  if (parent != NoIndex)
-  {
-    [self computeWorldMatricesFromLocal:localMatrices
-                                  index:parent
-                                  world:worldMatrices
-                                visited:visited
-                              overrides:overrides];
-    worldMatrices[index] = simd_mul(worldMatrices[parent], localMatrices[index]);
-  }
-  else
-  {
-    worldMatrices[index] = localMatrices[index];
-  }
-  visited[index] = true;
-}
-
 - (void)samplePoseForAnimation:(NSUInteger)index
                           time:(float)seconds
                           into:(std::vector<PoseData> &)pose
@@ -1833,16 +1807,22 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
   const auto &localMatrices = localMatrices_;
 
   auto &worldMatrices = currentWorldMatrices_;
-  auto &visited       = visited_;
-  std::fill(worldMatrices.begin(), worldMatrices.end(), matrix_identity_float4x4);
-  std::fill(visited.begin(), visited.end(), false);
-  for (size_t i = 0; i < localMatrices.size(); i++)
+  for (int index : asset_->transformOrder)
   {
-    [self computeWorldMatricesFromLocal:localMatrices
-                                  index:static_cast<int>(i)
-                                  world:worldMatrices
-                                visited:visited
-                              overrides:overrides];
+    if (!overrides.empty())
+    {
+      auto entry = std::find_if(overrides.begin(), overrides.end(), [index](const auto &item) {
+        return item.index == static_cast<size_t>(index);
+      });
+      if (entry != overrides.end())
+      {
+        worldMatrices[index] = entry->transform;
+        continue;
+      }
+    }
+    int parent = asset_->nodes[index].parent;
+    worldMatrices[index] = parent == NoIndex ? localMatrices[index]
+                                             : simd_mul(worldMatrices[parent], localMatrices[index]);
   }
 
   for (ModelPart *part in parts_)
