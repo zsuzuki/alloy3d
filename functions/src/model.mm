@@ -191,6 +191,27 @@ simd_float4 LerpQuat(simd_float4 a, simd_float4 b, float t)
   return NormalizeQuat(a + (b - a) * t);
 }
 
+// glTF LINEAR rotation keys use the shortest arc. Clip blending retains its
+// independent normalized linear interpolation.
+simd_float4 SlerpQuat(simd_float4 a, simd_float4 b, float t)
+{
+  float cosine = simd_dot(a, b);
+  if (cosine < 0)
+  {
+    b = -b;
+    cosine = -cosine;
+  }
+  if (cosine > .995f)
+  {
+    // First-order expansion of sin(t*A)/(sin(t*A)+sin((1-t)*A)) in 1-cos(A).
+    // Avoid trig for small rotations while correcting normalized lerp's speed.
+    t += t * (1 - t) * (1 - 2 * t) * ((1 - cosine) / 3);
+    return NormalizeQuat(a + (b - a) * t);
+  }
+  const float angle = std::acos(cosine);
+  return NormalizeQuat(a * std::sin((1 - t) * angle) + b * std::sin(t * angle));
+}
+
 simd_float4x4 MatrixFromCgltf(const cgltf_float *m)
 {
   return simd_matrix(simd_make_float4(m[0], m[1], m[2], m[3]),
@@ -550,7 +571,7 @@ simd_float4 SampleChannel(const AnimationSamplerData &sampler, float time)
                   (3 * t2 - 2 * t3) * b + ((t3 - t2) * dt) * values[3 * i1]);
   }
   if constexpr (Rotation)
-    return LerpQuat(values[i0], values[i1], t);
+    return SlerpQuat(values[i0], values[i1], t);
   return values[i0] + (values[i1] - values[i0]) * t;
 }
 
@@ -670,7 +691,12 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
         {
           cgltf_float values[4] = {};
           cgltf_accessor_read_float(srcSampler.output, i, values, 4);
-          dstSampler.values[i] = simd_make_float4(values[0], values[1], values[2], values[3]);
+          auto value = simd_make_float4(values[0], values[1], values[2], values[3]);
+          // Only rotations use VEC4. Normalize once, even for shared samplers.
+          if (srcSampler.output->type == cgltf_type_vec4 &&
+              dstSampler.interpolation == cgltf_interpolation_type_linear)
+            value = NormalizeQuat(value);
+          dstSampler.values[i] = value;
         }
       }
     }

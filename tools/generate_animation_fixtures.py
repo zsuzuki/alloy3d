@@ -119,6 +119,13 @@ def generate(count, *, curves=False):
                                    for v in (0, 0, 0, x, 1, 1, 0, 0, 0)])
         clips.append({"name": "Cubic", "samplers": samplers, "channels": channels})
 
+        # Sign-reversed endpoint represents +150 degrees, followed by the
+        # opposite quaternion for the very same orientation.
+        samplers, channels = [], []
+        z, w = math.sin(math.radians(75)), math.cos(math.radians(75))
+        track("rotation", [0, 1, 2], [0, 0, 0, 1, 0, 0, -z, -w, 0, 0, z, w], "LINEAR")
+        clips.append({"name": "Turn", "samplers": samplers, "channels": channels})
+
     doc = {"asset": {"version": "2.0", "generator": "Alloy3D generate_animation_fixtures.py"},
            "scene": 0, "scenes": [{"nodes": [0]}], "nodes": nodes,
            "skins": [{"name": f"Rig{count}", "skeleton": 0,

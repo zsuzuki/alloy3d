@@ -11,6 +11,7 @@
 #include <fstream>
 #include <limits>
 #include <new>
+#include <numbers>
 #include <stdexcept>
 #include <vector>
 
@@ -76,8 +77,7 @@ struct Transform
   float       angle;
 };
 
-// Independent analytic oracle for the generated planar strands, including the
-// library's existing normalized quaternion interpolation (not a new interpolator).
+// The generated LINEAR rotation keys move at constant angular speed.
 static Transform Pose(int joint, int count, NSUInteger clip, float seconds)
 {
   int       strand = joint / 5, segment = joint % 5;
@@ -93,7 +93,7 @@ static Transform Pose(int joint, int count, NSUInteger clip, float seconds)
   {
     float f      = t < 1 ? t : 2 - t;
     float angle  = joint % 2 == 0 ? .18f : -.18f;
-    result.angle = 2 * std::atan2(f * std::sin(angle / 2), 1 + f * (std::cos(angle / 2) - 1));
+    result.angle = f * angle;
   }
   else
   {
@@ -153,6 +153,13 @@ static void VerifyCurves(id<MTLDevice> device, const std::filesystem::path &root
   Check(std::abs(pose(1).columns[3].x - 2.06875f) < .00001f, "cubic tangent scaling changed");
   Check(std::abs(pose(2.75f).columns[3].x - 3.1f) < .00001f, "cubic last key not held");
   MatrixEqual(pose(4.5f), mid);
+
+  Check([model setAnimationName:@"Turn"], "missing rotation test clip");
+  for (float time : {0.f, .25f, .5f, .75f, 1.f, 1.5f})
+  {
+    const float angle = std::min(time, 1.f) * (150.f * std::numbers::pi_v<float> / 180.f);
+    MatrixEqual(pose(time), simd_mul(rootMatrix, Local({{}, {1, 1, 1}, angle})));
+  }
   [model release];
 }
 
