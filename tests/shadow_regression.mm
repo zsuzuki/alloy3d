@@ -131,6 +131,22 @@ static void Test(Harness &h, const std::filesystem::path &root)
                           });
   Check([h.draw modelDrawCallCount] == 0 && Red(At(shadowOnly, .5)) < 60,
         "hidden proxy did not cast a shadow");
+  auto twoSided = h.Load(root / "double_sided.glb");
+  auto proxy = [&](simd_float2 coverage) {
+    Instance instance{{-.3f, 0, 1}, {}, {-.6f, .6f, .6f}, {1, 1, 1, 1}, coverage};
+    return h.Run(camera, [&] {
+      Quad(h.draw, 0, 0);
+      [h.draw setModelVisibility:(alloy3d::ModelVisibility3D{false, true})];
+      [h.draw drawModelInstances:twoSided instances:std::span(&instance, 1)];
+      [h.draw setModelVisibility:alloy3d::ModelVisibility3D{}];
+    });
+  };
+  Check(proxy(simd_float2{0, 1}) == shadowOnly, "opaque double-sided instance changed shadow");
+  auto emptyShadow = proxy(simd_float2{0, 0});
+  auto partial = proxy(simd_float2{0, .5f});
+  Check(Red(At(emptyShadow, .5)) > 180 && partial != emptyShadow && partial != shadowOnly,
+        "opaque shadow pipeline ignored instance coverage");
+  [twoSided release];
   auto noCast = h.Run(camera,
                       [&]
                       {

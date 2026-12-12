@@ -84,6 +84,7 @@ struct DrawModel3D
   alloy3d::ModelTextureTransform3D  textureTransform;
   uint32_t                          maxAnisotropy   = 1;
   bool                              alphaToCoverage = false;
+  bool                              fullInstanceCoverage = false;
   float                             normalStrength  = 1;
   bool                              materialDetail  = false;
   alloy3d::ModelTransmission3D      transmission;
@@ -112,7 +113,8 @@ struct DrawModel3D
         scale(other.scale), color(other.color), shader(std::move(other.shader)),
         parameters(other.parameters), highlight(other.highlight),
         textureTransform(other.textureTransform), maxAnisotropy(other.maxAnisotropy),
-        alphaToCoverage(other.alphaToCoverage), normalStrength(other.normalStrength),
+        alphaToCoverage(other.alphaToCoverage), fullInstanceCoverage(other.fullInstanceCoverage),
+        normalStrength(other.normalStrength),
         materialDetail(other.materialDetail), transmission(other.transmission),
         coverage(other.coverage), wind(other.wind), visibility(other.visibility),
         softDistance(other.softDistance), sunlightReceiver(other.sunlightReceiver), screenSpace(other.screenSpace),
@@ -129,6 +131,7 @@ struct DrawModel3D
     textureTransform = source.textureTransform;
     maxAnisotropy    = source.maxAnisotropy;
     alphaToCoverage  = source.alphaToCoverage;
+    fullInstanceCoverage = source.fullInstanceCoverage;
     normalStrength   = source.normalStrength;
     materialDetail   = source.materialDetail;
     transmission     = source.transmission;
@@ -325,6 +328,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
   float                        fogInverseRange_;
   id<MTLTexture>               shadowMaps_[3];
   id<MTLTexture>               shadowFallback_;
+  id<MTLRenderPipelineState>   opaqueInstanceShadow_;
   id<MTLRenderPipelineState>   shadowPipelines_[3]; // primitive, model, instanced model
   simd_float4x4                lightViewProjection_;
   bool                         shadowReady_, instancesPrepared_, deferInstanceUniforms_;
@@ -439,8 +443,16 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
     [shadowDesc.fragmentFunction release];
     if (!shadowPipelines_[i])
       throw std::runtime_error("Alloy3D shadow pipeline creation failed");
+    if (i == 2)
+    {
+      // Fully covered, double-sided opaque batches never discard a shadow fragment.
+      shadowDesc.fragmentFunction = nil;
+      opaqueInstanceShadow_ = [device_ newRenderPipelineStateWithDescriptor:shadowDesc error:&error];
+    }
   }
   [shadowDesc release];
+  if (!opaqueInstanceShadow_)
+    throw std::runtime_error("Alloy3D depth-only shadow pipeline creation failed");
   auto depthDesc =
       [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
                                                          width:1
@@ -704,6 +716,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
     [shadowMaps_[i] release];
     [shadowPipelines_[i] release];
   }
+  [opaqueInstanceShadow_ release];
   [fontRender_ release];
   [textTextureCache_ release];
   [pipelineState_ release];
@@ -1495,7 +1508,6 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
         instanced ? view
                   : simd_mul(view, BuildModelMatrix(draw.position, draw.rotation, draw.scale));
     uniform.modelColor = instanced ? simd_make_float4(1, 1, 1, 1) : draw.color;
-    [encoder setRenderPipelineState:shadowPipelines_[instanced ? 2 : 1]];
     [encoder setVertexBytes:&uniform length:sizeof(uniform) atIndex:1];
     if (instanced)
       [encoder setVertexBuffer:instanceBuffers_[pageIndex_].buffer()
@@ -1539,7 +1551,9 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
                           offset:offset * sizeof(ModelInstanceUniforms)
                          atIndex:BufferIndexInstances];
       [encoder setCullMode:ModelCullMode(part, instanced, draw.scale)];
-      [encoder setFragmentSamplerState:[self modelSampler:draw.maxAnisotropy] atIndex:0];
+      const bool depthOnly = draw.fullInstanceCoverage && part.alphaMode == 0 && part.doubleSided;
+      [encoder setRenderPipelineState:depthOnly ? opaqueInstanceShadow_
+                                                : shadowPipelines_[instanced ? 2 : 1]];
       MaterialUniforms material{
           {float(part.alphaMode), part.alphaCutoff, float(part.doubleSided), float(part.unlit)},
           {},
@@ -1548,13 +1562,17 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
       SetWindUniforms(material, draw);
       material.highlight.w = float(part.hasIdentityTransform);
       [encoder setVertexBytes:&material length:sizeof(material) atIndex:BufferIndexMaterial];
-      [encoder setFragmentBytes:&material length:sizeof(material) atIndex:BufferIndexMaterial];
+      if (!depthOnly)
+      {
+        [encoder setFragmentSamplerState:[self modelSampler:draw.maxAnisotropy] atIndex:0];
+        [encoder setFragmentBytes:&material length:sizeof(material) atIndex:BufferIndexMaterial];
+        [encoder setFragmentTexture:part.texture ? part.texture : whiteTexture_
+                            atIndex:TextureIndexColor];
+      }
       [encoder setVertexBuffer:[part vertexBufferForPage:pageIndex_] offset:0 atIndex:0];
       [encoder setVertexBuffer:[part jointMatrixBufferForPage:pageIndex_]
                         offset:0
                        atIndex:BufferIndexJointMatrices];
-      [encoder setFragmentTexture:part.texture ? part.texture : whiteTexture_
-                          atIndex:TextureIndexColor];
       [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
                           indexCount:part.indexCount
                            indexType:MTLIndexTypeUInt32
@@ -1604,17 +1622,21 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
 {
   if (model == nil || !model.loaded || instances.empty())
     return;
+  bool opaque = true, fullCoverage = true;
   for (const auto &i : instances)
+  {
+    opaque &= i.color.w >= 1.f;
+    fullCoverage &= i.coverage.x == 0 && i.coverage.y == 1;
     if (!simd_all(i.coverage >= 0) || !simd_all(i.coverage <= 1) || i.coverage.x > i.coverage.y)
       throw std::invalid_argument("Alloy3D instance coverage requires 0 <= start <= end <= 1");
+  }
   const NSUInteger limit = device_.maxBufferLength / sizeof(ModelInstanceUniforms);
   if (instances.size() > limit || modelInstances_.size() > limit - instances.size())
     throw std::length_error("Alloy3D instances exceed device capacity");
 
   // Blended parts must be sorted together with other models/parts. Only batches
   // with depth-writing parts and fully opaque placement colors can remain instanced.
-  bool batch = std::all_of(
-      instances.begin(), instances.end(), [](const auto &i) { return i.color.w >= 1.0f; });
+  bool batch = opaque;
   for (ModelPart *part in model.parts)
     batch &= part.alphaMode != 2;
   SimpleGuard guard(modelLock_);
@@ -1647,6 +1669,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
   try
   {
     drawModelList_.emplace_back(model, offset, instances.size());
+    drawModelList_.back().fullInstanceCoverage = fullCoverage;
     drawModelList_.back().shader           = modelShader_;
     drawModelList_.back().parameters       = shaderParameters_;
     drawModelList_.back().highlight        = modelHighlight_;
