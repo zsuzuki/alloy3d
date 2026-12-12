@@ -48,6 +48,20 @@ struct TextureCache {
       initWithKeyOptions:NSPointerFunctionsStrongMemory
             valueOptions:NSPointerFunctionsWeakMemory capacity:0];
   std::unordered_map<std::string, std::shared_ptr<TextureLoad>> loading;
+  // Keep only the latest device's queue. Concurrent loads own their reference
+  // until the blit completes, even if a different device replaces the queue.
+  id<MTLCommandQueue> mipQueue = nil;
+  id<MTLCommandQueue> retainMipQueue(id<MTLDevice> device)
+  {
+    std::lock_guard lock(mutex);
+    if (mipQueue.device != device)
+    {
+      [mipQueue release];
+      mipQueue = [device newCommandQueue];
+    }
+    return [mipQueue retain];
+  }
+
   TextureCache() { textures.totalCostLimit = 512ull * 1024 * 1024; }
 };
 
@@ -264,6 +278,9 @@ simd_float4 MaterialBaseColor(const cgltf_material *material)
 struct TextureSources {
   std::filesystem::path directory, root;
   std::unordered_map<const cgltf_image *, NSData *> images;
+  // These references live only for this GLB load, which uses a single device.
+  std::unordered_map<const cgltf_image *, std::array<id<MTLTexture>, 2>> decoded;
+  MTKTextureLoader *loader = nil;
   explicit TextureSources(const std::filesystem::path &modelPath) {
     std::error_code error;
     auto actual = std::filesystem::canonical(modelPath, error);
@@ -274,7 +291,13 @@ struct TextureSources {
       if (p == p.parent_path()) break;
     }
   }
-  ~TextureSources() { for (auto &[image, bytes] : images) [bytes release]; }
+  ~TextureSources()
+  {
+    for (auto &[image, bytes] : images) [bytes release];
+    for (auto &[image, variants] : decoded)
+      for (auto texture : variants) [texture release];
+    [loader release];
+  }
   NSData *external(const cgltf_image *image) {
     if (auto found = images.find(image); found != images.end()) return found->second;
     NSData *bytes = nil;
@@ -367,11 +390,9 @@ CGImageRef ExpandOpaqueIndexedImage(NSData *data)
   return result;
 }
 
-id<MTLTexture> LoadModelTexture(cgltf_texture *texture, id<MTLDevice> device, bool srgb,
-                               TextureSources &sources)
+id<MTLTexture> LoadImage(const cgltf_image *image, id<MTLDevice> device, bool srgb,
+                         TextureSources &sources)
 {
-  if (texture == nullptr || texture->image == nullptr) return nil;
-  auto *image = texture->image;
   const uint8_t *bufferData = nullptr;
   NSUInteger byteCount = 0;
   if (auto *view = image->buffer_view) {
@@ -414,13 +435,14 @@ id<MTLTexture> LoadModelTexture(cgltf_texture *texture, id<MTLDevice> device, bo
   }
 
   NSData       *data    = [NSData dataWithBytesNoCopy:const_cast<uint8_t *>(bufferData) length:byteCount freeWhenDone:NO];
-  auto          loader  = [[MTKTextureLoader alloc] initWithDevice:device];
+  if (!sources.loader)
+    sources.loader = [[MTKTextureLoader alloc] initWithDevice:device];
   NSError      *error   = nil;
   NSDictionary *options = @{
     MTKTextureLoaderOptionSRGB : @(srgb),
     MTKTextureLoaderOptionAllocateMipmaps : @YES,
   };
-  id<MTLTexture> tex = [loader newTextureWithData:data options:options error:&error];
+  id<MTLTexture> tex = [sources.loader newTextureWithData:data options:options error:&error];
   if (!tex) {
     auto expanded = ExpandOpaqueIndexedImage(data);
     if (expanded) {
@@ -451,7 +473,7 @@ id<MTLTexture> LoadModelTexture(cgltf_texture *texture, id<MTLDevice> device, bo
   // This synchronous load completes generation before any render queue uses it.
   if (tex.mipmapLevelCount > 1)
   {
-    auto queue    = [device newCommandQueue];
+    auto queue    = cache.retainMipQueue(device);
     auto commands = [queue commandBuffer];
     auto blit     = [commands blitCommandEncoder];
     [blit generateMipmapsForTexture:tex];
@@ -466,7 +488,6 @@ id<MTLTexture> LoadModelTexture(cgltf_texture *texture, id<MTLDevice> device, bo
     }
     [queue release];
   }
-  [loader release];
   {
     std::lock_guard lock(cache.mutex);
     pending->texture = [tex retain];
@@ -484,6 +505,18 @@ id<MTLTexture> LoadModelTexture(cgltf_texture *texture, id<MTLDevice> device, bo
   }
   pending->ready.notify_all();
   return tex;
+}
+
+id<MTLTexture> LoadModelTexture(cgltf_texture *texture, id<MTLDevice> device, bool srgb,
+                               TextureSources &sources)
+{
+  if (!texture || !texture->image)
+    return nil;
+  // Repeated materials can skip hashing the same bytes and locking the global cache.
+  auto &cached = sources.decoded[texture->image][srgb];
+  if (!cached)
+    cached = LoadImage(texture->image, device, srgb, sources);
+  return [cached retain];
 }
 
 simd_float4 SampleChannel(const AnimationSamplerData &sampler, float time)
