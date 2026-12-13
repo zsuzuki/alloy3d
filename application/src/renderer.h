@@ -12,6 +12,8 @@
 - (nonnull instancetype)initWithMetalKitView:(nonnull MTKView *)view;
 - (void)mtkView:(nonnull MTKView *)view drawableSizeWillChange:(CGSize)size;
 - (void)drawInMTKView:(nonnull MTKView *)view;
+// Synchronously render the same application loop to a caller-owned offscreen pass.
+- (BOOL)drawInMTKView:(nonnull MTKView *)view offscreen:(nullable MTLRenderPassDescriptor *)pass;
 - (void)writeFrameProfile;
 
 - (void)setApplicationLoop:(nonnull alloy3d::ApplicationLoop *)appLoop;

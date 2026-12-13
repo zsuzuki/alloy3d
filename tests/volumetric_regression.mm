@@ -80,7 +80,6 @@ int main(int argc, char **argv)
       {
         Harness h(device, argv[1], 129, samples, true, false);
         alloy3d::CameraData camera;
-        camera.buildPerspective(1.f, 1.f, .09f, 100.f);
         camera.buildModelView({0, 0, 1}, {0, 0, 0}, {0, 1, 0});
         auto model = h.Load(std::filesystem::path(argv[2]) / "unlit.glb");
         auto submit = [&](int mode)
@@ -100,23 +99,25 @@ int main(int argc, char **argv)
         alloy3d::PostProcessing3D settings{1, alloy3d::ToneMapping3D::None};
         auto draw = [&](int mode) { return h.Run(camera, [&] { submit(mode); }); };
         size_t center = 64 * 129 + 64;
-        for (bool ao : {false, true})
-        {
-          settings.ssao = settings.multiScaleSsao = ao;
-          settings.volumetric = {};
-          h.post->set(settings);
-          auto off = draw(0);
-          settings.volumetric = {.5f, 1, 0, 0, 1, 0, 32};
-          h.post->set(settings);
-          auto clear = draw(0);
-          Check(std::abs(int(clear[center] & 255) - 81) <= 2, "perspective volume integral");
-          Check(draw(0) == clear, "static volume flicker");
-          Check(std::abs(int(draw(1)[center] & 255) - 33) <= 2, "perspective depth cutoff");
-          Check((draw(2)[center] & 255) < 3, "shadow leaked into perspective volume");
-          settings.volumetric.strength = 0;
-          h.post->set(settings);
-          Check(draw(0) == off, "perspective volume persisted after disable");
-        }
+        for (auto depth : {alloy3d::DepthMode::Forward, alloy3d::DepthMode::Reversed})
+          for (bool ao : {false, true})
+          {
+            camera.buildPerspective(1.f, 1.f, .09f, 100.f, depth);
+            settings.ssao = settings.multiScaleSsao = ao;
+            settings.volumetric                     = {};
+            h.post->set(settings);
+            auto off            = draw(0);
+            settings.volumetric = {.5f, 1, 0, 0, 1, 0, 32};
+            h.post->set(settings);
+            auto clear = draw(0);
+            Check(std::abs(int(clear[center] & 255) - 81) <= 2, "perspective volume integral");
+            Check(draw(0) == clear, "static volume flicker");
+            Check(std::abs(int(draw(1)[center] & 255) - 33) <= 2, "perspective depth cutoff");
+            Check((draw(2)[center] & 255) < 3, "shadow leaked into perspective volume");
+            settings.volumetric.strength = 0;
+            h.post->set(settings);
+            Check(draw(0) == off, "perspective volume persisted after disable");
+          }
         [model release];
       }
       [device release];

@@ -249,11 +249,11 @@ kernel void bloomBlur(texture2d<half, access::sample> input [[texture(0)]],
 struct SceneDepthUniforms
 {
   float4x4 inverseProjection;
-  float4   parameters;
+  float4   parameters; // view-space depth sign, camera clear depth, unused, unused
 };
 inline float LinearSceneDepth(float depth, uint2 p, uint2 size, constant SceneDepthUniforms &u)
 {
-  if (depth >= 1)
+  if (depth == u.parameters.y)
     return 1e6f;
   float2 uv   = (float2(p) + .5f) / float2(size);
   float4 view = u.inverseProjection * float4(uv.x * 2 - 1, 1 - uv.y * 2, depth, 1);
@@ -277,21 +277,26 @@ kernel void resolveSceneDepthMS(depth2d_ms<float, access::read> source [[texture
   uint2 size(target.get_width(), target.get_height());
   if (any(p >= size))
     return;
-  float d = 1;
+  // Select the nearest covered sample before reconstructing linear depth.
+  float d = u.parameters.y;
   for (uint i = 0; i < source.get_num_samples(); ++i)
-    d = min(d, source.read(p, i));
+  {
+    float z = source.read(p, i);
+    d = u.parameters.y == 0 ? max(d, z) : min(d, z);
+  }
   target.write(float4(LinearSceneDepth(d, p, size, u)), p);
 }
 
 struct VolumeUniforms
 {
   float4x4 inverseProjection, inverseView, shadowTransform;
-  float4   lightDirection, lightColor, shadowParameters, densityParameters, marchParameters;
+  float4   lightDirection; // xyz light direction, w camera clear depth (far plane)
+  float4   lightColor, shadowParameters, densityParameters, marchParameters;
 };
 inline half4 integrateLight(float2 uv, float endDepth, float offset, depth2d<float> shadow,
                             constant VolumeUniforms &u)
 {
-  float4            farPoint = u.inverseProjection * float4(uv.x * 2 - 1, 1 - uv.y * 2, 1, 1);
+  float4 farPoint = u.inverseProjection * float4(uv.x * 2 - 1, 1 - uv.y * 2, u.lightDirection.w, 1);
   float3            farView  = farPoint.xyz / farPoint.w;
   float3            origin   = u.marchParameters.w > 0 ? float3(0) : float3(farView.xy, 0);
   float3 ray = u.marchParameters.w > 0 ? normalize(farView) : float3(0, 0, u.marchParameters.z);
@@ -349,7 +354,8 @@ kernel void volumeLightPerspective(depth2d<float, access::read> depth [[texture(
   float4 v = u.inverseProjection * float4(uv.x * 2 - 1, 1 - uv.y * 2, d, 1);
   // Compare only the portion of depth that can contribute. A clear pixel
   // and a distant building both traverse the entire scattering interval.
-  float endDepth = d >= 1 ? u.marchParameters.x : min(-v.z / v.w, u.marchParameters.x);
+  float endDepth = d == u.lightDirection.w ? u.marchParameters.x
+                                            : min(-v.z / v.w, u.marchParameters.x);
   float offset = fract(52.982f * fract(dot(float2(p), float2(.06711f, .00584f))));
   output.write(integrateLight(uv, endDepth, offset, shadow, u), p);
 }

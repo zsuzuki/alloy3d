@@ -29,5 +29,6 @@ struct RenderMemoryStats
   bool        releasePending   = false;
   std::size_t postProcessBytes = 0; // Optional HDR targets across all frame pages.
   std::size_t lightBufferBytes = 0; // Per-frame light data and cached cell lists.
+  std::size_t planarReflectionBytes = 0; // Color, depth and MSAA targets across all frame pages.
 };
 } // namespace alloy3d

@@ -15,6 +15,13 @@ enum class ProjectionMode
   Orthographic
 };
 
+// Depth buffer mapping for the camera. Shadow maps use their own projection.
+enum class DepthMode
+{
+  Forward, // near = 0, far = 1
+  Reversed // near = 1, far = 0
+};
+
 class CameraData final
 {
   matrix_float4x4 projection_;
@@ -28,6 +35,7 @@ class CameraData final
   float           zfar_;
   float           orthographicHeight_;
   ProjectionMode  projectionMode_;
+  DepthMode       depthMode_ = DepthMode::Forward;
 
 public:
   CameraData();
@@ -37,9 +45,11 @@ public:
   // Invalid/non-finite parameters throw std::invalid_argument without changing state.
   // Default projection/view remain identity for low-level drawing compatibility.
   // fovy is the vertical field of view in radians.
-  void buildPerspective(float fovy, float aspect, float znear, float zfar);
+  void buildPerspective(float fovy, float aspect, float znear, float zfar,
+                        DepthMode depth = DepthMode::Forward);
   // Centered orthographic projection. Height is the visible vertical world extent.
-  void buildOrthographic(float height, float aspect, float znear, float zfar);
+  void buildOrthographic(float height, float aspect, float znear, float zfar,
+                         DepthMode depth = DepthMode::Forward);
   // Preserve projection mode, FOV/orthographic height and clipping planes.
   void setAspectRatio(float aspect);
   // A zero/parallel up vector uses a stable perpendicular axis. eye == look is invalid.
@@ -59,6 +69,11 @@ public:
   [[nodiscard]] float           getFarPlane() const { return zfar_; }
   [[nodiscard]] float           getOrthographicHeight() const { return orthographicHeight_; }
   [[nodiscard]] ProjectionMode  getProjectionMode() const { return projectionMode_; }
+  [[nodiscard]] DepthMode       getDepthMode() const { return depthMode_; }
+  [[nodiscard]] float           getClearDepth() const
+  {
+    return depthMode_ == DepthMode::Reversed ? 0.f : 1.f;
+  }
 };
 
 } // namespace alloy3d

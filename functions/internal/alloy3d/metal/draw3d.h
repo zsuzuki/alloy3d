@@ -32,7 +32,8 @@ enum class ScenePhase
   All,
   Opaque,
   Transparent,
-  Background
+  Background,
+  Reflection
 };
 
 @interface Draw3D : NSObject
@@ -40,6 +41,10 @@ enum class ScenePhase
                                          diagnostics:(std::string &)diagnostics;
 - (void)configurePostProcess:(alloy3d::metal::PostProcess *_Nonnull)post
                       camera:(const alloy3d::CameraData &)camera;
+- (void)setPlanarReflection:(const alloy3d::PlanarReflection3D &)settings;
+- (void)encodePlanarReflection:(nonnull id<MTLCommandBuffer>)commands
+                        camera:(nonnull alloy3d::CameraData *)camera
+                        target:(nonnull id<MTLTexture>)target;
 - (void)setModelScreenSpace:(const alloy3d::ModelScreenSpace3D &)settings;
 - (void)setModelSoftParticles:(float)distance;
 - (void)setSceneColor:(nullable id<MTLTexture>)color depth:(nullable id<MTLTexture>)depth;
@@ -137,6 +142,8 @@ enum class ScenePhase
             color:(simd_float4)color;
 - (alloy3d::ModelShaderPtr)createModelShader:(std::string_view)source
                                  diagnostics:(std::string &)diagnostics;
+- (alloy3d::ModelShaderPtr)createModelShaderSet:(std::span<const alloy3d::ModelMaterialStyle3D>)styles
+                                        fallback:(alloy3d::ModelShaderPtr)fallback;
 - (bool)setModelShader:(alloy3d::ModelShaderPtr)shader parameters:(simd_float4)parameters;
 - (void)setModelTextureTransform:(const alloy3d::ModelTextureTransform3D &)transform;
 - (void)setModelHighlight:(const alloy3d::ModelHighlight3D &)highlight;

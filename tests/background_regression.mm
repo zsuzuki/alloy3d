@@ -12,7 +12,7 @@ static Pixels BackgroundFrame(Harness &h, alloy3d::CameraData &camera,
   pass.colorAttachments[0].storeAction=h.multisampleColor?MTLStoreActionMultisampleResolve:MTLStoreActionStore;
   pass.depthAttachment.texture=pass.stencilAttachment.texture=h.depth;
   pass.depthAttachment.loadAction=pass.stencilAttachment.loadAction=MTLLoadActionClear;
-  pass.depthAttachment.clearDepth=1;
+  pass.depthAttachment.clearDepth=camera.getClearDepth();
   h.commands[0]=[[h.queue commandBuffer] retain];
   [h.draw encodeShadowMap:h.commands[0] camera:&camera];
   auto scenePass=h.post?h.post->begin(pass,0):pass;
@@ -27,7 +27,6 @@ static Pixels BackgroundFrame(Harness &h, alloy3d::CameraData &camera,
     [encoder endEncoding];
     scenePass.colorAttachments[0].loadAction=MTLLoadActionLoad;
     scenePass.depthAttachment.loadAction=scenePass.stencilAttachment.loadAction=MTLLoadActionClear;
-    scenePass.depthAttachment.clearDepth=1;
   }
   auto encoder=[h.commands[0] renderCommandEncoderWithDescriptor:scenePass];
   const bool split=h.post&&h.post->sceneEffects();
@@ -109,6 +108,13 @@ static void Test(Harness&h,const std::filesystem::path&root){
     Check(BackgroundFrame(h,camera,[&]{Submit(h,sky,-1800,4000,true);Submit(h,red,-10,20,false);})==both,"repeated background page reuse changed pixels");
     Check(BackgroundFrame(h,camera,[&]{Submit(h,red,-10,20,false);})==baseline,"background draws leaked into subsequent frame");
   }
+  camera.buildPerspective(.9, 1, .01, 850, alloy3d::DepthMode::Reversed);
+  auto reversed = BackgroundFrame(h, camera, [&] {
+    Submit(h, sky, -1800, 4000, true);
+    Submit(h, red, -10, 20, false);
+  });
+  Check(reversed == both, "reversed background changed foreground visibility");
+  Check(BackgroundFrame(h, camera, layers) == reference, "reversed transparent layers");
   [red release];[sky release];[blend release];
 }
 int main(int argc,char**argv){@autoreleasepool{auto device=MTLCreateSystemDefaultDevice();if(!device)return 77;try{

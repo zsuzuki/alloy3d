@@ -30,7 +30,8 @@ public:
 
   virtual bool IsLoaded() const = 0;
   // Model-space AABB of the current pose, before DrawModel3D placement.
-  // On-demand O(index count) CPU query; no extra vertex copy or GPU readback.
+  // On-demand CPU query. Active morphs use temporary mesh-space vertices.
+  // Does not read back the rendered image or mutate in-flight frame buffers.
   // False (and unchanged output) when unavailable, including custom implementations.
   virtual bool        GetBounds(Bounds3D &bounds) const { return false; }
   virtual std::span<const ModelLight3D>       Lights() const { return {}; }

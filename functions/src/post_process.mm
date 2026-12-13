@@ -282,7 +282,8 @@ void PostProcess::captureScene(id<MTLCommandBuffer> commands, NSUInteger index,
     simd_float4x4 inverseProjection;
     simd_float4   parameters;
   } uniforms{simd_inverse(camera.getProjectionMatrix()),
-             {camera.getProjectionMode() == ProjectionMode::Identity ? 1.f : -1.f, 0, 0, 0}};
+             {camera.getProjectionMode() == ProjectionMode::Identity ? 1.f : -1.f,
+              camera.getClearDepth(), 0, 0}};
   auto encoder = [commands computeCommandEncoder];
   [encoder setComputePipelineState:depthPipeline_];
   [encoder setTexture:page.depth atIndex:0];
@@ -415,7 +416,7 @@ void PostProcess::setVolumeScene(const CameraData &camera, simd_float3 direction
   volumeUniforms_.inverseView       = simd_inverse(camera.getModelViewMatrix());
   volumeUniforms_.shadowTransform   = shadow;
   volumeUniforms_.shadowParameters  = parameters;
-  volumeUniforms_.lightDirection    = simd_make_float4(direction, 0);
+  volumeUniforms_.lightDirection    = simd_make_float4(direction, camera.getClearDepth());
   volumeUniforms_.lightColor        = simd_make_float4(color, settings_.volumetric.strength);
   auto &s                           = settings_.volumetric;
   volumeUniforms_.densityParameters = {s.density, s.baseHeight, s.falloff, s.anisotropy};

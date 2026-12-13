@@ -38,6 +38,7 @@ The forest includes AI-generated color textures with [recorded provenance](asset
 - [モデルのカスタムシェーダー](docs/custom-shaders-ja.md)
 - [森林向け描画機能の導入記録](docs/forest-rendering-upgrades-ja.md)
 - [雨上がりの森林サンプル](docs/forest-sample-ja.md)
+- [Rain Street で確認する平面反射・モーフ・材質別シェーダー](docs/rain-street-ja.md)
 
 ## Status
 
@@ -75,6 +76,7 @@ Primary CMake targets:
 - `alloy3d_viewer`: bundled sample app, built when `ALLOY3D_BUILD_VIEWER=ON`
 - `alloy3d_glb_checker`: interactive GLB inspection, offscreen PNG captures and JSON timings. Launch with `open build/alloy3d_glb_checker.app`.
 - `alloy3d_forest`: forest atmosphere sample, built when `ALLOY3D_BUILD_FOREST=ON`
+- `alloy3d_rain_street`: optional rain and character demo with user-provided GLBs ([setup](docs/rain-street-ja.md))
 - `alloy3d_open_world`: 5 km river-valley streaming sample with villages, bridges and a walkable mountain trail, built when `ALLOY3D_BUILD_OPEN_WORLD=ON`
 
 The forest sample combines swaying grass, ferns and foliage, mist, warm shafts of

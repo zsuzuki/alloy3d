@@ -1,7 +1,7 @@
 # カメラとモデルの全体表示
 
 `CameraData` は小さな行列・設定クラスです。周回操作や追従制御はアプリ側で組み立てます。
-今回、透視投影の奥行きをMetalの `[0, 1]` に修正し、正射影と全体表示を追加しました。
+透視投影と正射影に対応し、Metalの深度範囲は `[0, 1]` です。
 
 ## 投影と視点
 
@@ -15,7 +15,7 @@ camera.buildModelView({8, 5, 12}, {0, 1, 0}, {0, 1, 0});
 camera.buildOrthographic(10.0f, aspect, 0.1f, 100.0f);
 ```
 
-- ビュー空間は右手系で、前方は `-Z`。nearは深度0、farは深度1に対応します。
+- ビュー空間は右手系で、前方は `-Z`。既定ではnearは深度0、farは深度1に対応します。
 - 透視投影は `0 < fovy < π`、`aspect > 0`、`0 < near < far`。
 - 正射影は `height > 0`、`aspect > 0`、`0 <= near < far`。
 - 入力は有限値で、生成される行列もfloatで表現できる必要があります。
@@ -31,6 +31,21 @@ camera.buildOrthographic(10.0f, aspect, 0.1f, 100.0f);
 `ProjectionMode::Identity` です。メタデータは画角π/4、aspect 1、near 0.1、far 1000で初期化します。
 ホストは起動時に一度だけ透視投影を設定します。`getProjectionMode()`、`getFieldOfView()`、
 `getOrthographicHeight()`、`getNearPlane()`、`getFarPlane()`、`getAspect()` で設定を取得できます。
+
+## Reversed-Z
+
+遠くの看板と背板のように、わずかな間隔で並ぶ面がちらつく場合は、次のように指定します。
+
+```cpp
+camera.buildPerspective(0.7f, aspect, 0.10f, 180.0f, alloy3d::DepthMode::Reversed);
+```
+
+浮動小数点の深度バッファで、near を 1、far を 0 に割り当てます。透視投影では遠方の面を区別しやすくなります。near と far には引き続き小さい距離、大きい距離の順に指定します。完全に同じ位置の面は区別できません。
+
+- `buildPerspective` と `buildOrthographic` で第5引数を省略すると `DepthMode::Forward` になります。毎フレーム投影を作る場合はその都度モードを渡してください。
+- `setAspectRatio` と `fitBounds` は深度モードを維持します。`getDepthMode()` で現在のモードを取得できます。
+- `ApplicationLoop` を使う場合は、背景、通常の描画、平面反射で深度のクリア値と比較方法が連動します。シャドウマップには独立した投影を使います。
+- 独自の Metal 描画パスで `Draw3D` を使う場合は、エンコーダー作成前に `pass.depthAttachment.clearDepth = camera.getClearDepth()` を設定します。独自の深度テストでは通常は `Less`、Reversed-Z では `Greater` を使います。
 
 ## モデルを画面に収める
 
@@ -85,6 +100,7 @@ Fは通常の展示とインスタンスデモの両方に対応します。グ�
 境界変換、縦長・横長での全体表示を検証します。
 `camera_gpu` はMetal上の近遠クリッピング、正射影の奥行きによらない大きさ、
 静的・スキニングモデルの境界と全体表示、共有モデルの姿勢の独立性を検証します。
+Reversed-Z では 80 m 先で 4 mm 離れた2面を描画し、投入順を変えても手前の面が見えることを確認します。
 既存の描画・アニメーション・メモリ・インスタンス回帰テストも併用します。
 既存のテストGLBを利用するため、追加のモデルファイルは不要です。
 

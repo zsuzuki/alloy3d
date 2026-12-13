@@ -1,9 +1,11 @@
 #include "render_harness.h"
+#include <alloy3d/visibility.h>
 #include <limits>
 #include <numbers>
 
 using alloy3d::Bounds3D;
 using alloy3d::CameraData;
+using alloy3d::DepthMode;
 using alloy3d::ProjectionMode;
 static void Near(float actual, float expected, const char *message)
 {
@@ -28,6 +30,7 @@ static void Same(const CameraData &a, const CameraData &b)
             a.getNearPlane() == b.getNearPlane() && a.getFarPlane() == b.getFarPlane() &&
             a.getOrthographicHeight() == b.getOrthographicHeight() &&
             a.getProjectionMode() == b.getProjectionMode() &&
+            a.getDepthMode() == b.getDepthMode() &&
             simd_length(a.getEyePosition() - b.getEyePosition()) == 0 &&
             simd_length(a.getLookAt() - b.getLookAt()) == 0 &&
             simd_length(a.getUpDirection() - b.getUpDirection()) == 0,
@@ -65,13 +68,16 @@ static void CPU()
 {
   CameraData camera;
   Check(camera.getProjectionMode() == ProjectionMode::Identity, "default mode changed");
+  Check(camera.getDepthMode() == DepthMode::Forward && camera.getClearDepth() == 1,
+        "default depth changed");
   auto identity = camera.getProjectionMatrix();
   for (int c = 0; c < 4; ++c)
     for (int r = 0; r < 4; ++r)
       Near(identity.columns[c][r], c == r ? 1 : 0, "default identity changed");
   Near(camera.getFieldOfView(), std::numbers::pi_v<float> / 4, "FOV must be radians");
   camera.buildPerspective(camera.getFieldOfView(), 1, .1f, 1000);
-  Check(camera.getProjectionMode() == ProjectionMode::Perspective, "identity reused as perspective");
+  Check(camera.getProjectionMode() == ProjectionMode::Perspective,
+        "identity reused as perspective");
   const auto perspective = camera;
   camera.buildPerspective(camera.getFieldOfView(), 1, .1f, 1000);
   Same(camera, perspective);
@@ -109,6 +115,42 @@ static void CPU()
          "resize did not change horizontal extent");
     Near(Project(camera, simd_make_float3(4, 2, -2)).y, 1, "resize changed vertical extent");
   }
+  for (bool ortho : {false, true})
+  {
+    auto build = [&](DepthMode mode)
+    {
+      if (ortho)
+        camera.buildOrthographic(4, 1, .01f, 180, mode);
+      else
+        camera.buildPerspective(.9f, 1, .01f, 180, mode);
+    };
+    build(DepthMode::Forward);
+    const auto forward = camera;
+    build(DepthMode::Reversed); // Only depth changes, so the cache must include it.
+    Check(camera.getClearDepth() == 0, "reversed depth must clear to zero");
+    Near(Project(camera, simd_float3{0, 0, -.01f}).z, 1, "reversed near");
+    Near(Project(camera, simd_float3{0, 0, -180}).z, 0, "reversed far");
+    if (!ortho)
+      Check(Project(camera, simd_float3{0, 0, -80}).z >
+                Project(camera, simd_float3{0, 0, -80.004f}).z,
+            "4 mm sign gap lost at 80 m");
+    const alloy3d::Frustum3D frustum(camera);
+    Check(frustum.intersects({{0, 0, -2}, {1, 1, -1}}) &&
+              !frustum.intersects({{0, 0, -210}, {1, 1, -200}}) &&
+              !frustum.intersects({{0, 0, -.005f}, {1, 1, 0}}),
+          "reversed frustum clipped the wrong side");
+    Rejected(camera, [&] { camera.buildPerspective(.9f, 1, 2, 2, DepthMode::Forward); });
+    build(DepthMode::Forward);
+    Same(camera, forward);
+    build(DepthMode::Reversed);
+    camera.setAspectRatio(.7f);
+    Check(camera.getDepthMode() == DepthMode::Reversed, "resize reset reversed depth");
+    Bounds3D box{{-1, -1, -2}, {1, 1, -1}};
+    camera.fitBounds(box);
+    Fits(camera, box);
+    Check(camera.getDepthMode() == DepthMode::Reversed, "fit reset reversed depth");
+    camera = forward;
+  }
   for (float bad : {0.f, -1.f, INFINITY, NAN})
   {
     Rejected(camera, [&] { camera.setAspectRatio(bad); });
@@ -116,6 +158,7 @@ static void CPU()
     Rejected(camera, [&] { camera.buildOrthographic(bad, 1, .1, 100); });
     Rejected(camera, [&] { camera.buildPerspective(1, 1, bad, 100); });
   }
+  Rejected(camera, [&] { camera.buildPerspective(.9f, 1, .1, 100, static_cast<DepthMode>(5)); });
   Rejected(camera, [&] { camera.buildPerspective(4, 1, .1, 100); });
   Rejected(camera, [&] { camera.buildPerspective(1, 1, 1, 1); });
   Rejected(camera, [&] { camera.buildOrthographic(1, 1, -1, 100); });
@@ -202,6 +245,29 @@ static void GPU(Harness &h, const std::filesystem::path &root, const char *rig)
   camera.buildOrthographic(.2, 1, .1, 10);
   Check(triangle(.2) == triangle(2), "orthographic size changes with depth");
   Check(triangle(.05) == 0 && triangle(11) == 0, "orthographic clipping failed");
+  camera.buildOrthographic(.2, 1, .1, 10, DepthMode::Reversed);
+  Check(triangle(.2) > 0 && triangle(.05) == 0 && triangle(11) == 0, "reversed ortho clipping");
+  camera.buildPerspective(.9f, 1, .01f, 180, DepthMode::Reversed);
+  // A red sign 4 mm in front of a blue wall must win in either submission order.
+  for (bool signFirst : {false, true})
+  {
+    auto pixels = h.Run(camera,
+                        [&]
+                        {
+                          for (bool sign : {signFirst, !signFirst})
+                          {
+                            const float z = sign ? -80.f : -80.004f;
+                            const auto  color =
+                                sign ? simd_make_float4(1, 0, 0, 1) : simd_make_float4(0, 0, 1, 1);
+                            [h.draw drawTriangle:{-20, -20, z}
+                                              p1:{20, -20, z}
+                                              p2:{0, 20, z}
+                                           color:color];
+                          }
+                        });
+    auto center = pixels[128 * 256 + 128];
+    Check((center & 0xff0000) && !(center & 0xff), "reversed depth lost the foreground sign");
+  }
   for (const char *name : {"normals.glb", "skinned_normals.glb"})
   {
     auto     model = h.Load(root / name);

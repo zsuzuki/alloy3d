@@ -32,7 +32,6 @@ struct Harness
   id<MTLTexture>                               colors[3];
   id<MTLTexture>                               depth;
   id<MTLTexture>                               multisampleColor = nil;
-  id<MTLDepthStencilState>                     depthState;
   id<MTLCommandBuffer>                         commands[3] = {nil, nil, nil};
   double                                       submitMs = 0, encodeMs = 0, gpuMs = 0;
   NSUInteger                                   size;
@@ -79,11 +78,6 @@ struct Harness
     desc.pixelFormat        = view.depthStencilPixelFormat;
     desc.storageMode        = MTLStorageModePrivate;
     depth                   = [d newTextureWithDescriptor:desc];
-    auto ds                 = [[MTLDepthStencilDescriptor alloc] init];
-    ds.depthCompareFunction = MTLCompareFunctionLess;
-    ds.depthWriteEnabled    = YES;
-    depthState              = [d newDepthStencilStateWithDescriptor:ds];
-    [ds release];
   }
   ~Harness()
   {
@@ -101,7 +95,6 @@ struct Harness
     [queue release];
     [depth release];
     [multisampleColor release];
-    [depthState release];
     for (auto color : colors)
       [color release];
   }
@@ -139,14 +132,14 @@ struct Harness
     }
     pass.depthAttachment.texture      = depth;
     pass.depthAttachment.loadAction   = MTLLoadActionClear;
-    pass.depthAttachment.clearDepth   = 1;
+    pass.depthAttachment.clearDepth   = camera.getClearDepth();
     pass.stencilAttachment.texture    = depth;
     pass.stencilAttachment.loadAction = MTLLoadActionClear;
     commands[slot]                    = [[queue commandBuffer] retain];
     [draw encodeShadowMap:commands[slot] camera:&camera];
+    [draw encodePlanarReflection:commands[slot] camera:&camera target:pass.colorAttachments[0].texture];
     auto scenePass = post ? post->begin(pass, slot, &camera) : pass;
     auto encoder   = [commands[slot] renderCommandEncoderWithDescriptor:scenePass];
-    [encoder setDepthStencilState:depthState];
     const bool split = post && post->sceneEffects();
     if (post && post->volumeEnabled())
       [draw configurePostProcess:post.get() camera:camera];

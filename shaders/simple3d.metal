@@ -122,6 +122,17 @@ void BendModelWind(thread float4 &position, thread float3 &normal, thread float3
   tangent.xz += slope * tangent.y;
 }
 
+inline void ExpandOutline(thread v2f &out, const device Uniforms &cameraData, float pixels)
+{
+  if (pixels <= 0)
+    return;
+  float2 dir = out.normal.xy;
+  float2 aspect = float2(cameraData.perspectiveTransform[0].x /
+                         cameraData.perspectiveTransform[1].y, 1);
+  out.position.xy += aspect * dir * rsqrt(max(dot(dir, dir), .1f)) *
+                     (pixels / 360.f) * out.position.w;
+}
+
 vertex v2f modelVert3d(device const VertexDataModel3D *vertexData [[buffer(0)]],
                        device const Uniforms          &cameraData [[buffer(1)]],
                        device const float4x4          *jointMatrices [[buffer(3)]],
@@ -141,7 +152,7 @@ vertex v2f modelVert3d(device const VertexDataModel3D *vertexData [[buffer(0)]],
       cameraData.fogColorAndEnabled.w != 0 ? -(cameraData.worldTransform * position).z : 0;
   // Custom surfaces need view position even with highlights disabled or unlit materials.
 #ifndef ALLOY3D_CUSTOM_SURFACE
-  if (cameraData.volumeLightingEnabled || cameraData.punctualCount > 0 ||
+  if (cameraData.planar.x != 0 || cameraData.volumeLightingEnabled || cameraData.punctualCount > 0 ||
       (material.highlight.x > 0 && material.highlight.z != 0 && material.parameters.w == 0) ||
       (material.surfaceDetail.x != 0 && material.pbr.x > 0) ||
       material.normalMapping.x != 0 || material.transmission.w > 0 || material.softDistance > 0 ||
@@ -150,6 +161,7 @@ vertex v2f modelVert3d(device const VertexDataModel3D *vertexData [[buffer(0)]],
 #endif
     o.viewPosition = (cameraData.worldTransform * position).xyz;
   o.normal         = UnitModelNormal(cameraData.worldNormalTransform * normal);
+  ExpandOutline(o, cameraData, material.outline.w);
   o.texcoord       = vd.texcoord * material.textureTransform.xy + material.textureTransform.zw;
   o.meshTexcoord   = vd.texcoord;
   o.color          = vd.color;
@@ -185,7 +197,7 @@ vertex v2f modelInstanceVert3d(device const VertexDataModel3D     *vertexData [[
   o.viewDepth = cameraData.fogColorAndEnabled.w != 0 ? -(instance.modelView * position).z : 0;
   // Custom surfaces need view position even with highlights disabled or unlit materials.
 #ifndef ALLOY3D_CUSTOM_SURFACE
-  if (cameraData.volumeLightingEnabled || cameraData.punctualCount > 0 ||
+  if (cameraData.planar.x != 0 || cameraData.volumeLightingEnabled || cameraData.punctualCount > 0 ||
       (material.highlight.x > 0 && material.highlight.z != 0 && material.parameters.w == 0) ||
       (material.surfaceDetail.x != 0 && material.pbr.x > 0) ||
       material.normalMapping.x != 0 || material.transmission.w > 0 || material.softDistance > 0 ||
@@ -194,6 +206,7 @@ vertex v2f modelInstanceVert3d(device const VertexDataModel3D     *vertexData [[
 #endif
     o.viewPosition = (instance.modelView * position).xyz;
   o.normal         = UnitModelNormal(instance.normalTransform * normal);
+  ExpandOutline(o, cameraData, material.outline.w);
   o.texcoord       = vd.texcoord * material.textureTransform.xy + material.textureTransform.zw;
   o.meshTexcoord   = vd.texcoord;
   o.color          = vd.color;
@@ -294,6 +307,23 @@ inline half3 SceneSurfaceColor(half3 color, float2 pixel, float3 position, float
   return color;
 }
 
+// Dedicated back-face pass. Keep the normal material path and its facing
+// correction independent, including on MSAA targets and mirrored placements.
+fragment half4 modelOutline3d(v2f in [[stage_in]], bool frontFacing [[front_facing]],
+                              device const Uniforms &cameraData [[buffer(1)]],
+                              constant MaterialUniforms &material [[buffer(5)]],
+                              texture2d<half> tex [[texture(0)]],
+                              sampler colorSampler [[sampler(0)]])
+{
+  ApplyModelCoverage(in.position.xy, in.coverage);
+  if (frontFacing != bool(in.mirrored))
+    discard_fragment();
+  if (material.parameters.x == 1 &&
+      float(in.color.a * tex.sample(colorSampler, in.texcoord).a) < material.parameters.y)
+    discard_fragment();
+  return ApplyFog(half4(half3(material.outline.rgb), 1.h), in.viewDepth, in.viewPosition, cameraData);
+}
+
 // Same +/-X, +/-Y, +/-Z order and camera up axes as PointShadowCache.
 inline float PointVisibility(float3 delta, float4 shadow, depth2d_array<float> maps)
 {
@@ -339,6 +369,7 @@ fragment half4 modelFrag3d(
     texture3d<half> skyVisibility [[texture(13)]],
     constant SkyVisibilityUniforms &sky [[buffer(11)]],
     texture3d<half> probes [[texture(14)]],
+    texture2d<half> reflectedScene [[texture(15)]],
     constant SkyVisibilityUniforms &field [[buffer(12)]],
     constant SunlightMaskUniforms &sunlight [[buffer(7)]]
 #ifdef ALLOY3D_CUSTOM_SURFACE
@@ -348,6 +379,9 @@ fragment half4 modelFrag3d(
 )
 {
   ApplyModelCoverage(in.position.xy, in.coverage);
+  if (cameraData.planar.x < 0 &&
+      (sunlight.viewToWorld * float4(in.viewPosition, 1)).y <= cameraData.planar.y + .01f)
+    discard_fragment();
   // Fragment culling allows mixed mirrored placements in one instance batch.
   const bool front = frontFacing != bool(in.mirrored);
   if (!front && material.parameters.z == 0)
@@ -381,7 +415,8 @@ fragment half4 modelFrag3d(
   float normalLength = length(in.normal);
   bool  unlit        = material.parameters.w != 0 || normalLength < 0.001;
 #ifndef ALLOY3D_CUSTOM_SURFACE
-  if (material.parameters.w != 0 && material.screenSurface.x == 0 && material.screenSurface.z == 0)
+  if (material.parameters.w != 0 && material.screenSurface.x == 0 && material.screenSurface.z == 0 &&
+      cameraData.planar.x >= 0)
     return ApplyFog(baseColor, in.viewDepth, in.viewPosition, cameraData);
 #endif
   float3 n = normalLength >= 0.001 ? in.normal / normalLength : float3(0);
@@ -660,7 +695,9 @@ fragment half4 modelFrag3d(
                        occlusion,
                        float3(transmissionColor),
                        metallic,
-                       float3(emissive)};
+                       float3(emissive),
+                       (sunlight.viewToWorld * float4(in.viewPosition, 1)).xyz,
+                       (sunlight.viewToWorld * float4(n, 0)).xyz};
   litColor = half3(alloy3dShade(surface, parameters));
 #endif
   half4 output = ApplyFog(half4(litColor, baseColor.a), in.viewDepth, in.viewPosition, cameraData);
@@ -674,6 +711,40 @@ fragment half4 modelFrag3d(
                                    cameraData,
                                    sceneColor,
                                    sceneDepth);
+  if (cameraData.planar.x < 0)
+  {
+    float far = cameraData.planar.w;
+    return output * half(1.f - smoothstep(far*.82f, far, -in.viewPosition.z));
+  }
+  if (cameraData.planar.x > 0 && material.sunlightReceiver.y > 0 && !unlit)
+  {
+    float3 world = (sunlight.viewToWorld * float4(in.viewPosition, 1)).xyz;
+    float3 normal = (sunlight.viewToWorld * float4(in.normal, 0)).xyz;
+    if (abs(world.y - cameraData.planar.y) <= .01f && normal.y > .85f)
+    {
+      // Mirroring the up vector keeps the camera right-handed and reverses screen X.
+      float4 clip = cameraData.perspectiveTransform * float4(in.viewPosition, 1);
+      float2 uv = .5f - .5f * clip.xy / clip.w;
+      float r = cameraData.planar.z;
+      float2 p = world.xz;
+      float t = cameraData.planar.w;
+      float pool = smoothstep(-.7f, .9f, sin(3.1f*p.x + 2.3f*p.y) + .63f*sin(5.7f*p.y - 4.2f*p.x)
+                               + .34f*sin(20.f*p.y + 11.f*p.x));
+      float rough = r * (1.f - .64f*pool);
+      float fade = 1.f - smoothstep(6.f, 21.f, length(in.viewPosition));
+      float2 wave = sin(p * float2(61, 92) + sin(p.yx * 36.f) * 2.f + t * 1.6f);
+      uv += rough * wave * float2(.008f, .028f) * fade;
+      float2 stepUV = float2(.0022f * wave.x, .014f) * rough;
+      constexpr sampler linearClamp(coord::normalized, address::clamp_to_edge, filter::linear);
+      half4 c = reflectedScene.sample(linearClamp, uv) * .4h;
+      for (int i = 1; i <= 2; ++i)
+        c += (reflectedScene.sample(linearClamp, uv + i*stepUV) +
+              reflectedScene.sample(linearClamp, uv - i*stepUV)) * (i == 1 ? .2h : .1h);
+      float grazing = 1.f - saturate(abs(dot(n, normalize(in.viewPosition))));
+      float k = cameraData.planar.x * (.27f + .73f * grazing * grazing) * (1.f - .8f * rough);
+      output.rgb = output.rgb * (1.h - c.a * half(k)) + c.rgb * half(k);
+    }
+  }
   return output;
 }
 

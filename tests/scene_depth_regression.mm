@@ -16,10 +16,13 @@ int main(int argc, char **argv)
         h.post->set({1, alloy3d::ToneMapping3D::None});
         plain.post->set({1, alloy3d::ToneMapping3D::None});
         alloy3d::CameraData camera;
-        auto                red = h.Load(std::filesystem::path(argv[2]) / "blend_red.glb");
-        auto                bg  = h.Load(std::filesystem::path(argv[2]) / "unlit.glb");
-        auto                render =
-            [&](Harness &target, float distance, bool background = true, bool particles = true)
+        auto                red    = h.Load(std::filesystem::path(argv[2]) / "blend_red.glb");
+        auto                bg     = h.Load(std::filesystem::path(argv[2]) / "unlit.glb");
+        auto                render = [&](Harness &target,
+                                         float    distance,
+                                         bool     background  = true,
+                                         bool     particles   = true,
+                                         float    backgroundZ = .6f)
         {
           return target.Run(camera,
                             [&]
@@ -28,7 +31,7 @@ int main(int argc, char **argv)
                               [target.draw setModelSoftParticles:distance];
                               if (background)
                                 [target.draw drawModel:bg
-                                              position:{0, 0, .6f}
+                                              position:{0, 0, backgroundZ}
                                               rotation:{}
                                                  scale:{1, 1, 1}
                                                  color:{0, 0, 1, 1}];
@@ -92,6 +95,22 @@ int main(int argc, char **argv)
           invalid = true;
         }
         Check(invalid, "invalid soft distance accepted");
+        // Opaque surface 10 cm behind a particle. Compare both depth resolves,
+        // including MSAA edge pixels where the remaining samples are clear.
+        camera.buildModelView({0, 0, 1}, {0, 0, 0}, {0, 1, 0});
+        camera.buildPerspective(1.2f, 1, .01f, 180.f);
+        auto forward = render(h, .2f, true, true, .4f);
+        camera.buildPerspective(1.2f, 1, .01f, 180.f, alloy3d::DepthMode::Reversed);
+        auto reversed   = render(h, .2f, true, true, .4f);
+        auto noFade     = render(h, 0, true, true, .4f);
+        int  redChannel = (noFade[center] >> 16) & 255;
+        Check(redChannel > 20 &&
+                  std::abs(int((reversed[center] >> 16) & 255) * 2 - redChannel) <= 2,
+              "reversed depth did not halve particle contribution");
+        for (size_t i = 0; i < forward.size(); ++i)
+          Check(std::abs(int((forward[i] >> 16) & 255) - int((reversed[i] >> 16) & 255)) <= 1,
+                "reversed scene depth changed particle coverage");
+        Check(render(h, .2f, false) == render(h, 0, false), "reversed clear faded particles");
         [red release];
         [bg release];
       }

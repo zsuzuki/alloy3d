@@ -103,6 +103,13 @@ public:
     diagnostics = "Model material shaders are unsupported by this context";
     return {};
   }
+  // Create once. Unmatched materials use fallback and the SetModelShader parameters.
+  // Empty names, duplicate keys, nested sets and foreign shaders are rejected.
+  virtual ModelShaderPtr CreateModelShaderSet(std::span<const ModelMaterialStyle3D> styles,
+                                              ModelShaderPtr fallback = {})
+  {
+    return {};
+  }
   // Persistent model draw state; handle and parameters are copied at submission.
   // Null restores built-in shading. Returns false for foreign/unsupported shaders
   // or non-finite parameters, leaving the previous state intact.
@@ -118,8 +125,10 @@ public:
   // Per-draw dither interval, default [0,1]. Instances provide their own interval.
   // Available when RenderOptions.hdr was enabled at launch.
   virtual bool SetPostProcessing3D(const PostProcessing3D &settings) { return false; }
-  // Fade BLEND surfaces near opaque geometry; world-space distance, 0 disables.
+  // One horizontal plane. Requires HDR. A zero strength disables the extra pass.
+  virtual bool SetPlanarReflection3D(const PlanarReflection3D &settings) { return false; }
   virtual bool SetModelScreenSpace3D(const ModelScreenSpace3D &settings) { return false; }
+  // Fade BLEND surfaces near opaque geometry; world-space distance, 0 disables.
   virtual bool SetModelSoftParticles3D(float distance) { return false; }
   virtual bool SetModelVisibility3D(const ModelVisibility3D &visibility) { return false; }
   // Frame-level background projection. Finite positive near < far; invalid settings throw.

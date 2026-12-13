@@ -3,6 +3,7 @@
 //
 #include "dsemaphore.h"
 #include "ibl.h"
+#include "planar_reflection.h"
 #include "model_shader_source.h"
 #include "point_shadow_cache.h"
 #include "shader_def.h"
@@ -50,6 +51,14 @@ struct DrawText3D
 struct MetalModelShader final : alloy3d::ModelShader
 {
   std::shared_ptr<const int> owner;
+  struct Style
+  {
+    std::string name;
+    std::shared_ptr<MetalModelShader> shader;
+    simd_float4 parameters, outline;
+  };
+  std::vector<Style> styles; // Empty for individual shader handles.
+  std::shared_ptr<MetalModelShader> fallback;
   id<MTLRenderPipelineState> pipelines[6] =
       {}; // opaque, blend, instances, blend instances, coverage, coverage instances
   ~MetalModelShader() override
@@ -148,6 +157,8 @@ struct DrawModel3D
            screenSpace.maxDistance == other.screenSpace.maxDistance &&
            screenSpace.thickness == other.screenSpace.thickness &&
            softDistance == other.softDistance && visibility.visible == other.visibility.visible &&
+           visibility.planarReceiver == other.visibility.planarReceiver &&
+           visibility.reflectInPlane == other.visibility.reflectInPlane &&
            visibility.castShadow == other.visibility.castShadow && shader == other.shader &&
            simd_all(parameters == other.parameters) &&
            highlight.strength == other.highlight.strength &&
@@ -317,6 +328,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   id<MTLRenderPipelineState>                          pipelineState_;
   id<MTLRenderPipelineState>                          pipelineStateText_;
   id<MTLRenderPipelineState>                          pipelineStateModel_[3];
+  id<MTLRenderPipelineState>                          outlinePipeline_[2];
   id<MTLRenderPipelineState>                          pipelineStateModelInstances_[3];
   bool                                                transparentBatching_;
   bool                                                frustumCulling_;
@@ -330,9 +342,13 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   alloy3d::ModelScreenSpace3D                         screenSpace_;
   id<MTLTexture>                                      sceneColor_, sceneDepth_;
   size_t                                              instanceUsed_;
-  id<MTLDepthStencilState>                            modelDepth_[2];
+  id<MTLDepthStencilState>                            modelDepth_[2][2]; // [reversed][blend]
   std::vector<TransparentPart>                        transparentParts_;
-  id<MTLBuffer>                                       uniformBuffer_[3][3];
+  id<MTLBuffer>                                       uniformBuffer_[3][4];
+  alloy3d::PlanarReflection3D                         planar_;
+  alloy3d::metal::ReflectionTargets                   reflection_[3];
+  alloy3d::metal::VertexBuffer<PunctualUniforms>      reflectedLights_[3];
+  bool                                               reflected_;
   alloy3d::metal::VertexBuffer<VertexDataPrim3D>      vertices_[3];
   alloy3d::metal::VertexBuffer<VertexDataPrim3D>      verticesPlane_[3];
   alloy3d::metal::VertexBuffer<VertexData3D>          textVertices_[3];
@@ -474,10 +490,14 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
     if (mode < 2)
     {
       auto depth                 = [[MTLDepthStencilDescriptor alloc] init];
-      depth.depthCompareFunction = MTLCompareFunctionLess;
       depth.depthWriteEnabled    = !blend;
-      modelDepth_[mode]          = [device_ newDepthStencilStateWithDescriptor:depth];
+      depth.depthCompareFunction = MTLCompareFunctionLess;
+      modelDepth_[0][mode]       = [device_ newDepthStencilStateWithDescriptor:depth];
+      depth.depthCompareFunction = MTLCompareFunctionGreater;
+      modelDepth_[1][mode]       = [device_ newDepthStencilStateWithDescriptor:depth];
       [depth release];
+      if (!modelDepth_[0][mode] || !modelDepth_[1][mode])
+        throw std::runtime_error("Alloy3D depth state creation failed");
     }
   }
   [vertexFunction release];
@@ -498,6 +518,17 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   [fragmentFunction release];
   [coverageFragment release];
 
+  pipelineDesc.label = @"Model outline";
+  pipelineDesc.alphaToCoverageEnabled = pipelineDesc.alphaToOneEnabled = NO;
+  pipelineDesc.fragmentFunction = [[library newFunctionWithName:@"modelOutline3d"] autorelease];
+  for (int i = 0; i < 2; ++i)
+  {
+    pipelineDesc.vertexFunction =
+        [[library newFunctionWithName:i ? @"modelInstanceVert3d" : @"modelVert3d"] autorelease];
+    outlinePipeline_[i] = [device_ newRenderPipelineStateWithDescriptor:pipelineDesc error:&error];
+    if (!outlinePipeline_[i])
+      throw std::runtime_error("Alloy3D outline pipeline creation failed");
+  }
   [pipelineDesc release];
   auto shadowDesc                          = [[MTLRenderPipelineDescriptor alloc] init];
   shadowDesc.depthAttachmentPixelFormat    = MTLPixelFormatDepth32Float;
@@ -627,6 +658,35 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
     }
     return shader;
   }
+}
+
+- (alloy3d::ModelShaderPtr)createModelShaderSet:(std::span<const alloy3d::ModelMaterialStyle3D>)styles
+                                        fallback:(alloy3d::ModelShaderPtr)fallback
+{
+  auto valid = [&](const alloy3d::ModelShaderPtr &shader) {
+    if (!shader)
+      return true;
+    auto p = dynamic_cast<MetalModelShader *>(shader.get());
+    return p && p->owner == shaderOwner_ && p->styles.empty();
+  };
+  if (styles.empty() || !valid(fallback))
+    return {};
+  auto result = std::make_shared<MetalModelShader>();
+  result->owner = shaderOwner_;
+  result->fallback = std::static_pointer_cast<MetalModelShader>(fallback);
+  for (const auto &style : styles)
+  {
+    if (style.name.empty() || !valid(style.shader) || style.outline.w < 0 ||
+        style.outline.w > 16 || std::any_of(result->styles.begin(), result->styles.end(),
+            [&](const auto &entry) { return entry.name == style.name; }))
+      return {};
+    for (int i = 0; i < 4; ++i)
+      if (!std::isfinite(style.parameters[i]) || !std::isfinite(style.outline[i]))
+        return {};
+    result->styles.push_back({style.name, std::static_pointer_cast<MetalModelShader>(style.shader),
+                              style.parameters, style.outline});
+  }
+  return result;
 }
 
 - (bool)setModelShader:(alloy3d::ModelShaderPtr)shader parameters:(simd_float4)parameters
@@ -772,7 +832,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
 
   for (int i = 0; i < 3; i++)
   {
-    for (int phase = 0; phase < 3; ++phase)
+    for (int phase = 0; phase < 4; ++phase)
       uniformBuffer_[i][phase] = [device_ newBufferWithLength:sizeof(Uniforms)
                                                       options:MTLResourceStorageModeShared];
   }
@@ -806,8 +866,11 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   {
     [pipelineStateModel_[blend] release];
     if (blend < 2)
-      [modelDepth_[blend] release];
+      for (auto &states : modelDepth_)
+        [states[blend] release];
   }
+  for (auto pipeline : outlinePipeline_)
+    [pipeline release];
   for (auto pipeline : pipelineStateModelInstances_)
     [pipeline release];
   [skyTexture_ release];
@@ -1461,6 +1524,68 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
                        simd_float4{shadowReady_ ? 1.f : 0.f, shadowSettings_.depthBias, 0, 0},
                        shadowReady_ ? shadowMaps_[pageIndex_] : shadowFallback_);
 }
+- (void)setPlanarReflection:(const alloy3d::PlanarReflection3D &)s
+{
+  planar_ = {};
+  if (std::isfinite(s.strength) && std::isfinite(s.height) && std::isfinite(s.time) &&
+      std::isfinite(s.resolutionScale) && std::isfinite(s.roughness) && std::isfinite(s.maxDistance))
+  {
+    planar_ = s;
+    planar_.strength = std::clamp(s.strength, 0.f, 1.f);
+    planar_.roughness = std::clamp(s.roughness, 0.f, 1.f);
+    planar_.resolutionScale = std::clamp(s.resolutionScale, .125f, 1.f);
+  }
+}
+
+- (void)encodePlanarReflection:(id<MTLCommandBuffer>)commands
+                        camera:(alloy3d::CameraData *)camera target:(id<MTLTexture>)target
+{
+  auto &targets = reflection_[pageIndex_];
+  if (planar_.strength == 0)
+  {
+    targets.clear();
+    return;
+  }
+  if (camera->getProjectionMode() == alloy3d::ProjectionMode::Identity)
+    return;
+  auto eye = camera->getEyePosition(), look = camera->getLookAt(), up = camera->getUpDirection();
+  if (eye.y <= planar_.height || simd_length_squared(eye - look) < 1e-12f ||
+      std::none_of(drawModelList_.begin(), drawModelList_.end(), [](const auto &d) {
+        return d.visibility.visible && !d.visibility.background && d.visibility.planarReceiver;
+      }))
+    return;
+  const NSUInteger w = std::max(1u, unsigned(target.width * planar_.resolutionScale));
+  const NSUInteger h = std::max(1u, unsigned(target.height * planar_.resolutionScale));
+  if (!targets.prepare(device_, colorFormat_, depthFormat_, sampleCount_, w, h))
+    return;
+  auto reflected = *camera;
+  eye.y = 2 * planar_.height - eye.y;
+  look.y = 2 * planar_.height - look.y;
+  up.y = -up.y;
+  reflected.buildModelView(eye, look, up);
+  // Limiting depth also limits the number of reflected draws when culling is enabled.
+  const float far = planar_.maxDistance;
+  if (far > camera->getNearPlane() && far < camera->getFarPlane())
+  {
+    if (camera->getProjectionMode() == alloy3d::ProjectionMode::Perspective)
+      reflected.buildPerspective(camera->getFieldOfView(), camera->getAspect(),
+                                 camera->getNearPlane(), far, camera->getDepthMode());
+    if (camera->getProjectionMode() == alloy3d::ProjectionMode::Orthographic)
+      reflected.buildOrthographic(camera->getOrthographicHeight(), camera->getAspect(),
+                                  camera->getNearPlane(), far, camera->getDepthMode());
+  }
+  [self prepareInstances:camera->getModelViewMatrix()];
+  [self prepareLightList:camera->getEyePosition()];
+  auto pass    = targets.pass(reflected.getClearDepth());
+  auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
+  if (!encoder)
+    return;
+  encoder.label = @"Planar reflection";
+  [self render:encoder camera:&reflected phase:ScenePhase::Reflection];
+  [encoder endEncoding];
+  reflected_ = true;
+}
+
 - (void)setModelScreenSpace:(const alloy3d::ModelScreenSpace3D &)s
 {
   if (!std::isfinite(s.refraction) || s.refraction < 0 || s.refraction > 1 ||
@@ -1500,10 +1625,12 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   auto result = camera;
   if (camera.getProjectionMode() == alloy3d::ProjectionMode::Perspective)
     result.buildPerspective(camera.getFieldOfView(), camera.getAspect(),
-                            backgroundProjection_.nearPlane, backgroundProjection_.farPlane);
+                            backgroundProjection_.nearPlane, backgroundProjection_.farPlane,
+                            camera.getDepthMode());
   else if (camera.getProjectionMode() == alloy3d::ProjectionMode::Orthographic)
     result.buildOrthographic(camera.getOrthographicHeight(), camera.getAspect(),
-                             backgroundProjection_.nearPlane, backgroundProjection_.farPlane);
+                             backgroundProjection_.nearPlane, backgroundProjection_.farPlane,
+                             camera.getDepthMode());
   return result;
 }
 
@@ -1608,14 +1735,14 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
                    { return draw.instanceCount && draw.model.parts.count > 1; });
   const size_t count = deferInstanceUniforms_ ? 0 : modelInstances_.size();
   auto instances = instanceBuffers_[pageIndex_].append(device_, 0, count);
-  if (frustumCulling_ || shadowCulling_ || modelLighting_.pointShadowCount ||
+  if (frustumCulling_ || shadowCulling_ || planar_.strength > 0 || modelLighting_.pointShadowCount ||
       modelLighting_.shadowCasterDistance)
     instanceTransforms_.resize(modelInstances_.size());
   for (NSUInteger i = 0; i < modelInstances_.size(); ++i)
   {
     const auto &source = modelInstances_[i];
     const auto transform = BuildModelMatrix(source.position, source.rotation, source.scale);
-    if (frustumCulling_ || shadowCulling_ || modelLighting_.pointShadowCount ||
+    if (frustumCulling_ || shadowCulling_ || planar_.strength > 0 || modelLighting_.pointShadowCount ||
         modelLighting_.shadowCasterDistance)
       instanceTransforms_[i] = transform;
     if (!deferInstanceUniforms_)
@@ -1809,7 +1936,8 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
     return false;
   encoder.label = point ? @"Alloy3D point shadow" : @"Alloy3D directional shadow";
   [encoder setDepthBias:0 slopeScale:point ? 2.f : shadowSettings_.slopeScale clamp:.01f];
-  [encoder setDepthStencilState:modelDepth_[0]];
+  // Shadow projections and compare samplers always use forward depth.
+  [encoder setDepthStencilState:modelDepth_[0][0]];
   [encoder setFrontFacingWinding:MTLWindingCounterClockwise];
   [encoder setCullMode:MTLCullModeNone];
   Uniforms uniform{};
@@ -2057,19 +2185,24 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
 {
   [renderEncoder pushDebugGroup:@"Draw3D"];
   const bool background = phase == ScenePhase::Background;
-  if (background || (phase != ScenePhase::Transparent && !backgroundRendered_))
+  const bool mirror = phase == ScenePhase::Reflection;
+  if (!reflected_ && (background || (phase != ScenePhase::Transparent && !backgroundRendered_)))
     modelDrawCalls_ = 0;
   if (background)
     backgroundRendered_ = true;
 
   if (nbPrimitives_ > 0 || nbPlanes_ > 0 || !drawModelList_.empty() || !drawTextList_.empty())
   {
-    auto uniformBuff = uniformBuffer_[pageIndex_][background ? 2 : (phase == ScenePhase::Transparent ? 1 : 0)];
+    auto uniformBuff = uniformBuffer_[pageIndex_][mirror ? 3 : background ? 2 : (phase == ScenePhase::Transparent ? 1 : 0)];
     auto uniform     = (Uniforms *)uniformBuff.contents;
 
     auto mdlview                  = camera->getModelViewMatrix();
     uniform->perspectiveTransform = camera->getProjectionMatrix();
     uniform->worldTransform       = mdlview;
+    const bool usePlane = reflected_ && !background && !mirror;
+    uniform->planar = {mirror ? -1.f : usePlane ? planar_.strength : 0.f, planar_.height,
+                       planar_.roughness, mirror ? camera->getFarPlane() : planar_.time};
+    [renderEncoder setFragmentTexture:usePlane ? reflection_[pageIndex_].color : whiteTexture_ atIndex:15];
     const bool ibl = iblSettings_.enabled && bool(iblTextures_);
     uniform->iblParameters = {float(ibl), iblSettings_.intensity, iblSettings_.rotation,
                               ibl ? float(iblTextures_->mipCount - 1) : 0.f};
@@ -2123,11 +2256,12 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
     uniform->hemisphereUpAndEnabled = simd_make_float4(viewUp, float(hemisphereSettings_.enabled));
     [renderEncoder setFragmentTexture:shadowReady_ ? shadowMaps_[pageIndex_] : shadowFallback_
                               atIndex:TextureIndexShadow];
-    [renderEncoder setDepthStencilState:modelDepth_[0]];
+    const auto *depthStates = modelDepth_[camera->getDepthMode() == alloy3d::DepthMode::Reversed];
+    [renderEncoder setDepthStencilState:depthStates[0]];
     [renderEncoder setCullMode:MTLCullModeNone];
     [renderEncoder setFrontFacingWinding:MTLWindingCounterClockwise];
     // primitive draw
-    if (!background && (nbPrimitives_ > 0 || nbPlanes_ > 0))
+    if (!mirror && !background && (nbPrimitives_ > 0 || nbPlanes_ > 0))
     {
       [renderEncoder setRenderPipelineState:pipelineState_];
       [renderEncoder setVertexBuffer:uniformBuff offset:0 atIndex:1];
@@ -2150,7 +2284,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
     }
 
     // The background pass draws only models. Keep foreground geometry for its pass.
-    if (!background)
+    if (!mirror && !background)
     {
       nbPrimitives_ = 0;
       nbPlanes_     = 0;
@@ -2173,7 +2307,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
           gridLayout = grid_.layout();
           [renderEncoder setFragmentBuffer:grid_.buffer() offset:0 atIndex:9];
         }
-        auto &buffer     = lightBuffers_[pageIndex_];
+        auto &buffer     = mirror ? reflectedLights_[pageIndex_] : lightBuffers_[pageIndex_];
         auto  viewLights = buffer.append(device_, 0, lights_.size());
         for (size_t i = 0; i < lights_.size(); ++i)
         {
@@ -2228,17 +2362,33 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
         const bool coverage =
             part.alphaMode == 1 && dmodel.alphaToCoverage && sampleCount_ > 1 && !blend;
         const int mode     = coverage ? 2 : int(blend);
-        auto      pipeline = dmodel.shader ? dmodel.shader->pipelines[coverage ? (instanced ? 5 : 4)
+        auto shader = dmodel.shader.get();
+        auto parameters = dmodel.parameters;
+        simd_float4 outline{};
+        if (shader && !shader->styles.empty())
+        {
+          const auto name = [part materialName];
+          const auto &styles = shader->styles;
+          const auto it = std::find_if(styles.begin(), styles.end(),
+                                      [&](const auto &style) { return name == style.name; });
+          if (it != styles.end())
+          {
+            shader = it->shader.get();
+            parameters = it->parameters;
+            outline = it->outline;
+          }
+          else
+            shader = shader->fallback.get();
+        }
+        auto pipeline = shader ? shader->pipelines[coverage ? (instanced ? 5 : 4)
                                                                       : instanced ? 2 + int(blend)
                                                                                   : int(blend)]
                                            : (instanced ? pipelineStateModelInstances_[mode]
                                                         : pipelineStateModel_[mode]);
         [renderEncoder setRenderPipelineState:pipeline];
-        if (dmodel.shader)
-          [renderEncoder setFragmentBytes:&dmodel.parameters
-                                   length:sizeof(dmodel.parameters)
-                                  atIndex:6];
-        [renderEncoder setDepthStencilState:modelDepth_[blend]];
+        if (shader)
+          [renderEncoder setFragmentBytes:&parameters length:sizeof(parameters) atIndex:6];
+        [renderEncoder setDepthStencilState:depthStates[blend]];
         MaterialUniforms material{
             {float(part.alphaMode), part.alphaCutoff, float(part.doubleSided), float(part.unlit)},
             {dmodel.highlight.strength,
@@ -2266,7 +2416,8 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
                                     dmodel.screenSpace.maxDistance};
         material.screenThickness = dmodel.screenSpace.thickness;
         material.coverage        = dmodel.coverage;
-        material.sunlightReceiver = {dmodel.sunlightReceiver ? 1.f : 0.f,0,0,0};
+        material.sunlightReceiver = {float(dmodel.sunlightReceiver),
+                                     float(dmodel.visibility.planarReceiver && !blend), 0, 0};
         SetWindUniforms(material, dmodel);
         [renderEncoder setVertexBytes:&material
                                length:sizeof(material)
@@ -2306,16 +2457,29 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
             setFragmentTexture:part.occlusionTexture ? part.occlusionTexture : whiteTexture_
                        atIndex:4];
         [renderEncoder setFragmentTexture:part.emissiveTexture ? part.emissiveTexture : whiteTexture_ atIndex:8];
-        [renderEncoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                                  indexCount:part.indexCount
-                                   indexType:MTLIndexTypeUInt32
-                                 indexBuffer:part.indexBuffer
-                           indexBufferOffset:0
-                               instanceCount:instanced ? dmodel.instanceCount : 1];
+        auto issue = [&] {
+          [renderEncoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                    indexCount:part.indexCount
+                                     indexType:MTLIndexTypeUInt32
+                                   indexBuffer:part.indexBuffer
+                             indexBufferOffset:0
+                                 instanceCount:instanced ? dmodel.instanceCount : 1];
+          ++modelDrawCalls_;
+        };
+        issue();
+        // Inverted hull after skinning. Mixed instance parity is handled in the fragment shader.
+        if (!blend && !mirror && !background && outline.w > 0)
+        {
+          material.outline = outline;
+          [renderEncoder setRenderPipelineState:outlinePipeline_[instanced]];
+          [renderEncoder setCullMode:MTLCullModeNone];
+          [renderEncoder setVertexBytes:&material length:sizeof(material) atIndex:BufferIndexMaterial];
+          [renderEncoder setFragmentBytes:&material length:sizeof(material) atIndex:BufferIndexMaterial];
+          issue();
+        }
         if (!part.unlit && uniform->punctualCount && !lightStats_.used)
           lightStats_.used =
               modelLighting_.gridEnabled ? grid_.selectedCount() : uniform->punctualCount;
-        ++modelDrawCalls_;
       };
       size_t                   usedInstances = instanceUsed_;
       const alloy3d::Frustum3D frustum(*camera);
@@ -2323,15 +2487,16 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
       transparentParts_.clear();
       for (const auto &dmodel : drawModelList_)
       {
-        if (!dmodel.visibility.visible || dmodel.visibility.background != background)
+        if (!dmodel.visibility.visible || dmodel.visibility.background != background ||
+            (mirror && !dmodel.visibility.reflectInPlane))
           continue;
         for (ModelPart *part in dmodel.model.parts)
         {
           bool blend = part.alphaMode == 2 || (dmodel.instanceCount == 0 && dmodel.color.w < 1);
-          if ((phase == ScenePhase::Opaque && blend) ||
+          if (((phase == ScenePhase::Opaque || mirror) && blend) ||
               (phase == ScenePhase::Transparent && !blend))
             continue;
-          if (frustumCulling_)
+          if (frustumCulling_ || (mirror && dmodel.instanceCount))
           {
             const auto bounds = WindBounds(part.renderBounds, dmodel.wind);
             if (dmodel.instanceCount)
@@ -2339,17 +2504,17 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
               visible.clear();
               for (size_t i = 0; i < dmodel.instanceCount; ++i)
               {
-                if (frustum.intersects(bounds, instanceTransforms_[dmodel.instanceOffset + i]))
+                if (!frustumCulling_ || frustum.intersects(bounds, instanceTransforms_[dmodel.instanceOffset + i]))
                   visible.push_back(dmodel.instanceOffset + i);
               }
               if (visible.empty())
                 continue;
-              if (deferInstanceUniforms_ || visible.size() != dmodel.instanceCount)
+              if (mirror || deferInstanceUniforms_ || visible.size() != dmodel.instanceCount)
               {
                 SimpleGuard guard(modelLock_);
                 auto        target =
                     instanceBuffers_[pageIndex_].append(device_, usedInstances, visible.size());
-                if (deferInstanceUniforms_)
+                if (mirror || deferInstanceUniforms_)
                 {
                   for (size_t i = 0; i < visible.size(); ++i)
                   {
@@ -2428,15 +2593,15 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
         first = end;
       }
       transparentParts_.clear();
-      if (phase != ScenePhase::Opaque && !background)
+      if (phase != ScenePhase::Opaque && !mirror && !background)
       {
         drawModelList_.clear();
         modelInstances_.clear();
       }
     }
 
-    [renderEncoder setDepthStencilState:modelDepth_[0]];
-    if (phase != ScenePhase::Opaque && !background && !drawTextList_.empty())
+    [renderEncoder setDepthStencilState:depthStates[0]];
+    if (phase != ScenePhase::Opaque && !mirror && !background && !drawTextList_.empty())
     {
       if (drawTextList_.size() > device_.maxBufferLength / sizeof(VertexData3D) / 4)
         throw std::length_error("Alloy3D 3D text exceeds device capacity");
@@ -2487,7 +2652,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   }
 
   [renderEncoder popDebugGroup];
-  if (phase == ScenePhase::Opaque || background)
+  if (phase == ScenePhase::Opaque || mirror || background)
     return;
   sceneColor_ = sceneDepth_ = nil;
 
@@ -2502,7 +2667,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
 {
   // A depth prepass is GPU work even if the color encoder could not be created.
   pointCache_.clear();
-  if (shadowReady_ || backgroundRendered_ || lightStats_.updatedShadowFaces)
+  if (shadowReady_ || reflected_ || backgroundRendered_ || lightStats_.updatedShadowFaces)
     pageIndex_ = (pageIndex_ + 1) % 3;
   shadowReady_       = false;
   instancesPrepared_ = false;
@@ -2520,6 +2685,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   lightsPrepared_     = false;
   lightStats_         = {};
   backgroundRendered_ = false;
+  reflected_ = false;
   sceneColor_ = sceneDepth_ = nil;
   shadowDrawCalls_          = 0;
   if (!shadowSettings_.enabled)
@@ -2534,6 +2700,8 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
     textVertices_[pageIndex_].releaseUnused();
     instanceBuffers_[pageIndex_].releaseUnused();
     lightBuffers_[pageIndex_].releaseUnused();
+    reflectedLights_[pageIndex_].releaseUnused();
+    reflection_[pageIndex_].clear();
     releasePending_[pageIndex_] = false;
   }
 }
@@ -2579,7 +2747,8 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
     stats.vertexBufferBytes +=
         vertices_[page].bytes() + verticesPlane_[page].bytes() + textVertices_[page].bytes();
     stats.instanceBufferBytes += instanceBuffers_[page].bytes();
-    stats.lightBufferBytes += lightBuffers_[page].bytes();
+    stats.lightBufferBytes += lightBuffers_[page].bytes() + reflectedLights_[page].bytes();
+    stats.planarReflectionBytes += reflection_[page].bytes();
     stats.releasePending |= releasePending_[page];
     if (shadowMaps_[page])
     {

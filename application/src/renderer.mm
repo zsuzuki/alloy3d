@@ -252,6 +252,7 @@ public:
     stats.instanceBufferBytes += other.instanceBufferBytes;
     stats.shadowMapBytes += other.shadowMapBytes;
     stats.lightBufferBytes += other.lightBufferBytes;
+    stats.planarReflectionBytes += other.planarReflectionBytes;
     stats.textBitmapCacheBytes += other.textBitmapCacheBytes;
     stats.textTextureCacheBytes += other.textTextureCacheBytes;
     stats.textCacheEntries += other.textCacheEntries;
@@ -344,6 +345,12 @@ public:
   {
     return [draw3d_ createModelMaterialShader:source diagnostics:diagnostics];
   }
+  alloy3d::ModelShaderPtr CreateModelShaderSet(
+      std::span<const alloy3d::ModelMaterialStyle3D> styles,
+      alloy3d::ModelShaderPtr fallback) override
+  {
+    return [draw3d_ createModelShaderSet:styles fallback:std::move(fallback)];
+  }
   bool SetModelShader(alloy3d::ModelShaderPtr shader, simd_float4 parameters) override
   {
     return [draw3d_ setModelShader:std::move(shader) parameters:parameters];
@@ -395,6 +402,13 @@ public:
     if (!post_)
       return false;
     post_->set(settings);
+    return true;
+  }
+  bool SetPlanarReflection3D(const alloy3d::PlanarReflection3D &settings) override
+  {
+    if (!post_)
+      return false;
+    [draw3d_ setPlanarReflection:settings];
     return true;
   }
   bool SetModelScreenSpace3D(const alloy3d::ModelScreenSpace3D &settings) override
@@ -725,7 +739,6 @@ public:
   id<MTLDevice>            device_;
   id<MTLCommandQueue>      commandQueue_;
   id<MTLLibrary>           shaderLibrary_;
-  id<MTLDepthStencilState> depthState_;
 
   alloy3d::ApplicationLoop *appLoop_;
 
@@ -796,14 +809,6 @@ public:
                                                             view.depthStencilPixelFormat,
                                                             view.sampleCount,
                                                             options.sceneEffects);
-
-    //
-
-    auto depthStateDesc                 = [[MTLDepthStencilDescriptor alloc] init];
-    depthStateDesc.depthCompareFunction = MTLCompareFunctionLess;
-    depthStateDesc.depthWriteEnabled    = YES;
-    depthState_ = [device_ newDepthStencilStateWithDescriptor:depthStateDesc];
-    [depthStateDesc release];
   }
 
   return self;
@@ -820,7 +825,6 @@ public:
   // this drain loop in place of waiting for an outstanding frame.
   for (NSUInteger i = 0; i < MaxBuffersInFlight; ++i)
     dispatch_semaphore_signal(renderSemaphore_);
-  [depthState_ release];
   [draw2d_ release];
   [draw3d_ release];
   [shaderLibrary_ release];
@@ -835,6 +839,11 @@ public:
 }
 
 - (void)drawInMTKView:(nonnull MTKView *)view
+{
+  [self drawInMTKView:view offscreen:nil];
+}
+
+- (BOOL)drawInMTKView:(MTKView *)view offscreen:(MTLRenderPassDescriptor *)pass
 {
   using alloy3d::internal::profileNow;
   auto profile=profiler_;
@@ -863,20 +872,20 @@ public:
   if(row)measure(row->update);
 
   // render
-  auto renderPassDescriptor = view.currentRenderPassDescriptor;
-  auto drawable             = view.currentDrawable;
+  auto renderPassDescriptor = pass ?: view.currentRenderPassDescriptor;
+  auto drawable             = pass ? nil : view.currentDrawable;
   if(row)measure(row->drawable);
 
-  if (!renderPassDescriptor || !drawable)
+  if (!renderPassDescriptor || (!pass && !drawable))
   {
     if (row)
       profile->complete(*row);
-    return;
+    return NO;
   }
 
   id<MTLCommandBuffer> commandBuffer = [commandQueue_ commandBuffer];
   if (commandBuffer == nil)
-    return;
+    return NO;
   commandBuffer.label = @"MyCommand";
 
   dispatch_semaphore_t block_sema = renderSemaphore_;
@@ -896,8 +905,12 @@ public:
 
   {
     [draw3d_ encodeShadowMap:commandBuffer camera:&camera_];
+    [draw3d_ encodePlanarReflection:commandBuffer camera:&camera_
+                             target:renderPassDescriptor.colorAttachments[0].texture];
     auto scenePass =
         post_ ? post_->begin(renderPassDescriptor, postPage_, &camera_) : renderPassDescriptor;
+    // Background and foreground have separate depth clears, but share the camera's depth mode.
+    scenePass.depthAttachment.clearDepth = camera_.getClearDepth();
     if ([draw3d_ hasBackground])
     {
       // Preserve multisample color across passes; foreground starts with fresh depth.
@@ -914,7 +927,7 @@ public:
         [draw2d_ discardFrame];
         [draw3d_ discardFrame];
         slot.commit(commandBuffer);
-        return;
+        return NO;
       }
       encoder.label = @"Background";
       auto backgroundCamera = [draw3d_ backgroundCamera:camera_];
@@ -923,7 +936,6 @@ public:
       scenePass.colorAttachments[0].loadAction = MTLLoadActionLoad;
       scenePass.depthAttachment.loadAction = MTLLoadActionClear;
       scenePass.stencilAttachment.loadAction = MTLLoadActionClear;
-      scenePass.depthAttachment.clearDepth = 1;
       scenePass.stencilAttachment.clearStencil = 0;
     }
     auto renderEncoder = [commandBuffer renderCommandEncoderWithDescriptor:scenePass];
@@ -932,13 +944,12 @@ public:
       [draw2d_ discardFrame];
       [draw3d_ discardFrame];
       slot.commit(commandBuffer);
-      return;
+      return NO;
     }
     renderEncoder.label = @"MyRenderEncoder";
 
     [renderEncoder setFrontFacingWinding:MTLWindingCounterClockwise];
     [renderEncoder setCullMode:MTLCullModeBack];
-    [renderEncoder setDepthStencilState:depthState_];
 
     // 3D Graphics
     const bool split = post_ && post_->sceneEffects();
@@ -968,7 +979,7 @@ public:
         [draw2d_ discardFrame];
         slot.commit(commandBuffer);
         postPage_ = (postPage_ + 1) % 3;
-        return;
+        return NO;
       }
       post_->encode(renderEncoder, postPage_);
       postPage_ = (postPage_ + 1) % 3;
@@ -980,7 +991,8 @@ public:
     // Game Render End
 
     [renderEncoder endEncoding];
-    [commandBuffer presentDrawable:drawable];
+    if (drawable)
+      [commandBuffer presentDrawable:drawable];
     if(row) {
       row->rendered=true;row->colorDraws=[draw3d_ modelDrawCallCount];row->shadowDraws=[draw3d_ shadowDrawCallCount];
     }
@@ -988,6 +1000,10 @@ public:
 
   if(row)measure(row->encode);
   slot.commit(commandBuffer);
+  if (!pass)
+    return YES;
+  [commandBuffer waitUntilCompleted];
+  return commandBuffer.status == MTLCommandBufferStatusCompleted;
 }
 
 - (void)mtkView:(nonnull MTKView *)view drawableSizeWillChange:(CGSize)size

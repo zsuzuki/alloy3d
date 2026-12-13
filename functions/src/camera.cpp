@@ -26,8 +26,10 @@ void CheckMatrix(const simd_float4x4 &m)
 }
 simd_double3 Double(simd_float3 v) { return simd_make_double3(v.x, v.y, v.z); }
 simd_float3  Float(simd_double3 v) { return simd_make_float3(v.x, v.y, v.z); }
-void         CheckProjection(float size, float aspect, float near, float far, bool perspective)
+void         CheckProjection(float size, float aspect, float near, float far, bool perspective,
+                             alloy3d::DepthMode depth)
 {
+  Require(depth == alloy3d::DepthMode::Forward || depth == alloy3d::DepthMode::Reversed);
   Require(std::isfinite(size) && std::isfinite(aspect) && std::isfinite(near) &&
           std::isfinite(far));
   Require(size > 0 && aspect > 0 && near >= 0 && far > near);
@@ -46,53 +48,64 @@ alloy3d::CameraData::CameraData()
 
 alloy3d::CameraData::~CameraData() = default;
 
-void alloy3d::CameraData::buildPerspective(float fovy, float aspect, float znear, float zfar)
+void alloy3d::CameraData::buildPerspective(float fovy, float aspect, float znear, float zfar,
+                                           DepthMode depth)
 {
   // Only a previously validated projection can match. The default identity
   // camera carries valid perspective parameters but has no projection yet.
   if (projectionMode_ == ProjectionMode::Perspective && aspect == aspect_ && fovy == fovy_ &&
-      znear == znear_ && zfar == zfar_)
+      znear == znear_ && zfar == zfar_ && depth == depthMode_)
     return;
-  CheckProjection(fovy, aspect, znear, zfar, true);
+  CheckProjection(fovy, aspect, znear, zfar, true, depth);
+  // Compute the reversed coefficients directly. Subtracting a rounded forward
+  // depth from 1 would already have lost the separation between distant surfaces.
+  const bool   reversed   = depth == DepthMode::Reversed;
   const double ys         = 1 / std::tan(double(fovy) / 2);
   const double range      = double(zfar) - znear;
-  const auto   projection = simd_matrix_from_rows(
-      simd_make_float4(ys / aspect, 0, 0, 0),
-      simd_make_float4(0, ys, 0, 0),
-      simd_make_float4(0, 0, -double(zfar) / range, -double(zfar) * znear / range),
-      simd_make_float4(0, 0, -1, 0));
+  const double scale      = (reversed ? double(znear) : -double(zfar)) / range;
+  const double offset     = (reversed ? double(zfar) : -double(zfar)) * znear / range;
+  const auto   projection = simd_matrix_from_rows(simd_make_float4(ys / aspect, 0, 0, 0),
+                                                  simd_make_float4(0, ys, 0, 0),
+                                                  simd_make_float4(0, 0, scale, offset),
+                                                  simd_make_float4(0, 0, -1, 0));
   CheckMatrix(projection);
   Require(projection.columns[0].x > 0 && projection.columns[1].y > 0 &&
-          projection.columns[3].z < 0);
+          (reversed ? projection.columns[3].z > 0 : projection.columns[3].z < 0));
   projection_     = projection;
   fovy_           = fovy;
   aspect_         = aspect;
   znear_          = znear;
   zfar_           = zfar;
   projectionMode_ = ProjectionMode::Perspective;
+  depthMode_      = depth;
 }
 
-void alloy3d::CameraData::buildOrthographic(float height, float aspect, float znear, float zfar)
+void alloy3d::CameraData::buildOrthographic(float height, float aspect, float znear, float zfar,
+                                            DepthMode depth)
 {
   if (projectionMode_ == ProjectionMode::Orthographic && aspect == aspect_ &&
-      height == orthographicHeight_ && znear == znear_ && zfar == zfar_)
+      height == orthographicHeight_ && znear == znear_ && zfar == zfar_ && depth == depthMode_)
     return;
-  CheckProjection(height, aspect, znear, zfar, false);
-  const double range = double(zfar) - znear;
+  CheckProjection(height, aspect, znear, zfar, false, depth);
+  const bool   reversed = depth == DepthMode::Reversed;
+  const double range    = double(zfar) - znear;
+  const double scale    = (reversed ? 1.0 : -1.0) / range;
+  const double offset   = (reversed ? double(zfar) : -double(znear)) / range;
   const auto   projection =
       simd_matrix_from_rows(simd_make_float4(2 / (double(height) * aspect), 0, 0, 0),
                             simd_make_float4(0, 2 / double(height), 0, 0),
-                            simd_make_float4(0, 0, -1 / range, -double(znear) / range),
+                            simd_make_float4(0, 0, scale, offset),
                             simd_make_float4(0, 0, 0, 1));
   CheckMatrix(projection);
   Require(projection.columns[0].x > 0 && projection.columns[1].y > 0 &&
-          projection.columns[2].z < 0);
+          (reversed ? projection.columns[2].z > 0 : projection.columns[2].z < 0));
   projection_         = projection;
   orthographicHeight_ = height;
   aspect_             = aspect;
   znear_              = znear;
   zfar_               = zfar;
   projectionMode_     = ProjectionMode::Orthographic;
+  depthMode_          = depth;
 }
 
 void alloy3d::CameraData::setAspectRatio(float aspect)
@@ -101,10 +114,10 @@ void alloy3d::CameraData::setAspectRatio(float aspect)
   switch (projectionMode_)
   {
   case ProjectionMode::Perspective:
-    buildPerspective(fovy_, aspect, znear_, zfar_);
+    buildPerspective(fovy_, aspect, znear_, zfar_, depthMode_);
     break;
   case ProjectionMode::Orthographic:
-    buildOrthographic(orthographicHeight_, aspect, znear_, zfar_);
+    buildOrthographic(orthographicHeight_, aspect, znear_, zfar_, depthMode_);
     break;
   case ProjectionMode::Identity:
     aspect_ = aspect;
@@ -168,8 +181,9 @@ void alloy3d::CameraData::fitBounds(const Bounds3D &bounds, float padding)
   auto         fitted = *this;
   fitted.buildModelView(Float(center + back * distance), Float(center), upDir_);
   if (projectionMode_ == ProjectionMode::Orthographic)
-    fitted.buildOrthographic(2 * radius / std::min(1.0, double(aspect_)), aspect_, near, far);
+    fitted.buildOrthographic(
+        2 * radius / std::min(1.0, double(aspect_)), aspect_, near, far, depthMode_);
   else
-    fitted.buildPerspective(fovy_, aspect_, near, far);
+    fitted.buildPerspective(fovy_, aspect_, near, far, depthMode_);
   *this = fitted;
 }

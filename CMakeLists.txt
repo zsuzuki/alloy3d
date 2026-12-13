@@ -20,6 +20,7 @@ option(ALLOY3D_BUILD_VIEWER "Build the bundled Alloy3D sample viewer app" ON)
 option(ALLOY3D_BUILD_GLB_CHECKER "Build the interactive and command-line GLB checker" ${ALLOY3D_BUILD_VIEWER})
 option(ALLOY3D_BUILD_FOREST "Build the forest atmosphere sample app" ${ALLOY3D_BUILD_VIEWER})
 option(ALLOY3D_BUILD_OPEN_WORLD "Build the 5 km streaming sample" ${ALLOY3D_BUILD_VIEWER})
+option(ALLOY3D_BUILD_RAIN_STREET "Build the Rain Street reference scene (requires two local GLBs)" OFF)
 option(ALLOY3D_INSTALL "Enable install rules for Alloy3D library targets and headers" ON)
 option(ALLOY3D_BUILD_TESTS "Build Metal regression tests and render benchmark" OFF)
 
@@ -151,6 +152,10 @@ if(ALLOY3D_BUILD_GLB_CHECKER)
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_BUNDLE_DIR:alloy3d_glb_checker>/Contents/Resources/shaders"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_BINARY_DIR}/shaders/shaders.metallib"
       "$<TARGET_BUNDLE_DIR:alloy3d_glb_checker>/Contents/Resources/shaders/shaders.metallib")
+endif()
+
+if(ALLOY3D_BUILD_RAIN_STREET)
+  add_subdirectory(samples/rain_street)
 endif()
 
 if(ALLOY3D_BUILD_TESTS)

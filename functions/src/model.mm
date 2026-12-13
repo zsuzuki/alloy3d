@@ -102,6 +102,106 @@ struct GpuModelVertex
 };
 static_assert(sizeof(GpuModelVertex) == sizeof(VertexDataModel3D));
 
+// Targets are shared across instances. Keep only nonzero deltas, including
+// sparse accessors. Deltas apply in mesh space, before joint transforms.
+struct MorphTarget
+{
+  struct Delta
+  {
+    uint32_t index;
+    float x, y, z;
+    simd_float3 value() const { return {x, y, z}; }
+  };
+  std::vector<Delta> position, normal, tangent;
+  simd_float3 extent = {};
+};
+
+using MorphTargets = std::vector<MorphTarget>;
+
+std::shared_ptr<const MorphTargets> ReadMorphTargets(const cgltf_primitive &primitive,
+                                                     size_t first, size_t count)
+{
+  if (!primitive.targets_count)
+    return {};
+  auto targets = std::make_shared<MorphTargets>(primitive.targets_count);
+  bool any = false;
+  for (size_t t = 0; t < primitive.targets_count; ++t)
+  {
+    const auto &src = primitive.targets[t];
+    auto &dst = (*targets)[t];
+    for (size_t a = 0; a < src.attributes_count; ++a)
+    {
+      const auto &attr = src.attributes[a];
+      if (!attr.data || attr.data->type != cgltf_type_vec3 || attr.data->count < first + count)
+        continue;
+      auto deltas = attr.type == cgltf_attribute_type_position ? &dst.position :
+                    attr.type == cgltf_attribute_type_normal ? &dst.normal :
+                    attr.type == cgltf_attribute_type_tangent ? &dst.tangent : nullptr;
+      if (!deltas)
+        continue;
+      for (size_t i = 0; i < count; ++i)
+      {
+        float v[3];
+        if (!cgltf_accessor_read_float(attr.data, first + i, v, 3) ||
+            (!v[0] && !v[1] && !v[2]) || !std::isfinite(v[0]) ||
+            !std::isfinite(v[1]) || !std::isfinite(v[2]))
+          continue;
+        any = true;
+        deltas->push_back({uint32_t(i), v[0], v[1], v[2]});
+        if (deltas == &dst.position)
+          dst.extent = simd_max(dst.extent, simd_abs(deltas->back().value()));
+      }
+    }
+  }
+  return any ? targets : nullptr;
+}
+
+struct MorphPose
+{
+  std::shared_ptr<const MorphTargets> targets;
+  size_t offset = 0;
+  std::vector<float> weights;
+  simd_float3 extent = {};
+  bool active = false;
+
+  bool update(const std::vector<float> &all)
+  {
+    if (offset > all.size() || weights.size() > all.size() - offset ||
+        std::equal(weights.begin(), weights.end(), all.begin() + offset))
+      return false;
+    active = false;
+    extent = simd_make_float3(0, 0, 0);
+    for (size_t i = 0; i < weights.size(); ++i)
+    {
+      const auto &delta = (*targets)[i];
+      const float w = weights[i] = all[offset + i];
+      if (w && (!delta.position.empty() || !delta.normal.empty() || !delta.tangent.empty()))
+      {
+        active = true;
+        extent += std::abs(w) * delta.extent;
+      }
+    }
+    return true;
+  }
+
+  void apply(GpuModelVertex *vertices) const
+  {
+    for (size_t i = 0; i < weights.size(); ++i)
+    {
+      float w = weights[i];
+      if (!w)
+        continue;
+      const auto &target = (*targets)[i];
+      for (const auto &d : target.position)
+        vertices[d.index].position += w * d.value();
+      for (const auto &d : target.normal)
+        vertices[d.index].normal += w * d.value();
+      for (const auto &d : target.tangent)
+        vertices[d.index].tangent.xyz += w * d.value();
+    }
+  }
+};
+
 // Per-frame pose contains only transform values, never names or hierarchy containers.
 struct PoseData
 {
@@ -116,6 +216,7 @@ struct NodeData
 {
   std::string name;
   int         parent = NoIndex;
+  size_t      weightOffset = 0, weightCount = 0;
 };
 
 struct SkinData
@@ -129,6 +230,7 @@ enum class AnimationPath
   Translation,
   Rotation,
   Scale,
+  Weights,
 };
 
 struct AnimationSamplerData
@@ -162,6 +264,7 @@ struct ModelAssetData
   std::vector<NodeData>          nodes;
   std::vector<int>               transformOrder;
   std::vector<PoseData>          bindPose;
+  std::vector<float>             bindWeights;
   std::vector<SkinData>          skins;
   std::vector<AnimationClipData> animations;
 };
@@ -593,13 +696,14 @@ id<MTLTexture> LoadModelTexture(cgltf_texture *texture, id<MTLDevice> device, bo
 }
 
 template <bool Rotation = false>
-simd_float4 SampleChannel(const AnimationSamplerData &sampler, float time)
+simd_float4 SampleChannel(const AnimationSamplerData &sampler, float time,
+                         size_t offset = 0, size_t stride = 1)
 {
   const auto &times  = sampler.times;
-  const auto &values = sampler.values;
+  auto valueAt = [&](size_t i) { return sampler.values[i * stride + offset]; };
   const bool  cubic  = sampler.interpolation == cgltf_interpolation_type_cubic_spline;
   // glTF cubic keys store [incoming tangent, value, outgoing tangent].
-  auto key = [&](size_t i) { return values[cubic ? 3 * i + 1 : i]; };
+  auto key = [&](size_t i) { return valueAt(cubic ? 3 * i + 1 : i); };
   auto finish = [](simd_float4 value) { return Rotation ? NormalizeQuat(value) : value; };
   if (time <= times.front())
     return finish(key(0));
@@ -609,7 +713,7 @@ simd_float4 SampleChannel(const AnimationSamplerData &sampler, float time)
   const auto i1 = static_cast<size_t>(std::upper_bound(times.begin(), times.end(), time) - times.begin());
   const auto i0 = i1 - 1;
   if (sampler.interpolation == cgltf_interpolation_type_step)
-    return finish(values[i0]);
+    return finish(valueAt(i0));
 
   const float dt = times[i1] - times[i0];
   const float t  = (time - times[i0]) / dt;
@@ -619,15 +723,16 @@ simd_float4 SampleChannel(const AnimationSamplerData &sampler, float time)
     // components without flipping signs, then normalize the result.
     const float t2 = t * t, t3 = t2 * t;
     const auto  a = key(i0), b = key(i1);
-    return finish((2 * t3 - 3 * t2 + 1) * a + ((t3 - 2 * t2 + t) * dt) * values[3 * i0 + 2] +
-                  (3 * t2 - 2 * t3) * b + ((t3 - t2) * dt) * values[3 * i1]);
+    return finish((2 * t3 - 3 * t2 + 1) * a + ((t3 - 2 * t2 + t) * dt) * valueAt(3 * i0 + 2) +
+                  (3 * t2 - 2 * t3) * b + ((t3 - t2) * dt) * valueAt(3 * i1));
   }
   if constexpr (Rotation)
-    return SlerpQuat(values[i0], values[i1], t);
-  return values[i0] + (values[i1] - values[i0]) * t;
+    return SlerpQuat(valueAt(i0), valueAt(i1), t);
+  return valueAt(i0) + (valueAt(i1) - valueAt(i0)) * t;
 }
 
-std::vector<NodeData> BuildNodes(const cgltf_data *data, std::vector<PoseData> &bindPose)
+std::vector<NodeData> BuildNodes(const cgltf_data *data, std::vector<PoseData> &bindPose,
+                                 std::vector<float> &bindWeights)
 {
   std::vector<NodeData> nodes(data->nodes_count);
   bindPose.resize(data->nodes_count);
@@ -638,6 +743,15 @@ std::vector<NodeData> BuildNodes(const cgltf_data *data, std::vector<PoseData> &
     auto       &pose = bindPose[i];
     dst.name         = src.name != nullptr ? src.name : "";
     dst.parent       = NodeIndex(data, src.parent);
+    if (src.mesh && src.mesh->primitives_count)
+    {
+      dst.weightOffset = bindWeights.size();
+      dst.weightCount = src.mesh->primitives[0].targets_count;
+      const float *weights = src.weights ? src.weights : src.mesh->weights;
+      const size_t n = src.weights ? src.weights_count : src.mesh->weights_count;
+      for (size_t j = 0; j < dst.weightCount; ++j)
+        bindWeights.push_back(j < n && std::isfinite(weights[j]) ? weights[j] : 0.f);
+    }
     if (src.has_translation)
     {
       pose.translation =
@@ -713,7 +827,7 @@ std::vector<SkinData> BuildSkins(const cgltf_data *data)
   return skins;
 }
 
-std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
+std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data, const std::vector<NodeData> &nodes)
 {
   std::vector<AnimationClipData> clips;
   clips.reserve(data->animations_count);
@@ -788,6 +902,12 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
       case cgltf_animation_path_type_rotation:
         channel.path = AnimationPath::Rotation;
         break;
+      case cgltf_animation_path_type_weights:
+        if (!nodes[nodeIndex].weightCount || !srcChannel.sampler->output ||
+            srcChannel.sampler->output->type != cgltf_type_scalar)
+          continue;
+        channel.path = AnimationPath::Weights;
+        break;
       case cgltf_animation_path_type_scale:
         channel.path = AnimationPath::Scale;
         break;
@@ -796,8 +916,9 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
       }
       const auto &sampler = dst.samplers[channel.samplerIndex];
       const bool cubic = sampler.interpolation == cgltf_interpolation_type_cubic_spline;
+      const size_t width = channel.path == AnimationPath::Weights ? nodes[nodeIndex].weightCount : 1;
       if (sampler.times.size() < (cubic ? 2u : 1u) ||
-          sampler.values.size() != sampler.times.size() * (cubic ? 3 : 1))
+          sampler.values.size() != sampler.times.size() * (cubic ? 3 : 1) * width)
         continue;
       dst.channels.push_back(channel);
     }
@@ -808,6 +929,8 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
 } // namespace
 
 @interface ModelPart ()
+- (void)configureMorph:(std::shared_ptr<const MorphTargets>)targets offset:(size_t)offset;
+- (void)applyMorphWeights:(const std::vector<float> &)weights;
 
 - (BOOL)getBounds:(alloy3d::Bounds3D *)bounds;
 - (void)configureMaterial:(const cgltf_material *)material
@@ -831,6 +954,9 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
 {
   id<MTLDevice>                                         device_;
   id<MTLBuffer>                                         vertexBuffer_;
+  std::unique_ptr<MorphPose>                            morph_;
+  id<MTLBuffer>                                         morphedVertices_[3];
+  bool                                                  morphDirty_[3];
   id<MTLBuffer>                                         indexBuffer_;
   id<MTLBuffer>                                         jointMatrixBuffers_[3];
   bool                                                  jointMatricesDirty_[3];
@@ -843,6 +969,7 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
   bool                                                  emissionDisabled_;
   id<MTLTexture>                                        emissiveTexture_;
   NSUInteger                                            indexCount_;
+  std::string                                           materialName_;
   simd_float4                                           baseColor_;
   std::vector<simd_float4x4>                            jointMatrices_;
   int                                                   nodeIndex_;
@@ -971,6 +1098,8 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
                jointCount:(NSUInteger)jointCount
                    sources:(TextureSources &)sources
 {
+  if (material && material->name)
+    materialName_ = material->name;
   alphaMode_    = material ? material->alpha_mode : cgltf_alpha_mode_opaque;
   alphaCutoff_  = material ? material->alpha_cutoff : .5f;
   doubleSided_  = material && material->double_sided;
@@ -1063,6 +1192,9 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
   for (auto buffer : jointMatrixBuffers_)
     if (buffer)
       [resources addObject:buffer];
+  for (auto buffer : morphedVertices_)
+    if (buffer)
+      [resources addObject:buffer];
   return resources;
 }
 
@@ -1095,7 +1227,15 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
     if (influenceBounds_)
       for (size_t i = 0; i < std::min(influenceBounds_->size(), jointMatrices_.size()); ++i)
         if ((*influenceBounds_)[i].isValid())
-          bounds.include((*influenceBounds_)[i].transformed(jointMatrices_[i]));
+        {
+          auto local = (*influenceBounds_)[i];
+          if (morph_ && morph_->active)
+          {
+            local.min -= morph_->extent;
+            local.max += morph_->extent;
+          }
+          bounds.include(local.transformed(jointMatrices_[i]));
+        }
     renderBounds_ = bounds;
     sortCenter_ =
         bounds.isValid() ? bounds.min * .5f + bounds.max * .5f : simd_make_float3(0, 0, 0);
@@ -1119,6 +1259,14 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
   if (indexCount_ == 0 || indexCount_ > indexBuffer_.length / sizeof(uint32_t))
     return NO;
   const auto *vertices = static_cast<const GpuModelVertex *>(vertexBuffer_.contents);
+  // A bounds query must not write into a page currently owned by the GPU.
+  std::vector<GpuModelVertex> posed;
+  if (morph_ && morph_->active)
+  {
+    posed.assign(vertices, vertices + vertexBuffer_.length / sizeof(GpuModelVertex));
+    morph_->apply(posed.data());
+    vertices = posed.data();
+  }
   const auto *indices  = static_cast<const uint32_t *>(indexBuffer_.contents);
   if (!vertices || !indices)
     return NO;
@@ -1159,6 +1307,8 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
   return YES;
 }
 
+- (std::string_view)materialName { return materialName_; }
+
 - (ModelPart *)newInstance
 {
   auto part = [[ModelPart alloc] initWithVertexBuffer:vertexBuffer_
@@ -1168,6 +1318,9 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
                                             baseColor:baseColor_];
   try
   {
+    if (morph_)
+      part->morph_ = std::make_unique<MorphPose>(*morph_);
+    part->materialName_      = materialName_;
     part->nodeIndex_         = nodeIndex_;
     part->skinIndex_         = skinIndex_;
     part->alphaMode_         = alphaMode_;
@@ -1202,6 +1355,8 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
 {
   [device_ release];
   [vertexBuffer_ release];
+  for (auto buffer : morphedVertices_)
+    [buffer release];
   for (auto &jointMatrixBuffer : jointMatrixBuffers_)
   {
     [jointMatrixBuffer release];
@@ -1215,9 +1370,44 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
   [super dealloc];
 }
 
+- (void)configureMorph:(std::shared_ptr<const MorphTargets>)targets offset:(size_t)offset
+{
+  if (targets)
+  {
+    morph_ = std::make_unique<MorphPose>();
+    morph_->offset = offset;
+    morph_->weights.resize(targets->size());
+    morph_->targets = std::move(targets);
+  }
+}
+
+- (void)applyMorphWeights:(const std::vector<float> &)weights
+{
+  if (morph_ && morph_->update(weights))
+  {
+    std::fill(std::begin(morphDirty_), std::end(morphDirty_), true);
+    sortCenterDirty_ = true;
+    shadowRevision_ = NextShadowRevision();
+  }
+}
+
 - (nullable id<MTLBuffer>)vertexBufferForPage:(NSUInteger)pageIndex
 {
-  return vertexBuffer_;
+  if (!morph_ || !morph_->active)
+    return vertexBuffer_;
+  const size_t page = pageIndex % 3;
+  auto &buffer = morphedVertices_[page];
+  if (!buffer || morphDirty_[page])
+  {
+    if (!buffer)
+      buffer = [device_ newBufferWithLength:vertexBuffer_.length options:MTLResourceStorageModeShared];
+    if (!buffer)
+      throw std::bad_alloc();
+    std::memcpy(buffer.contents, vertexBuffer_.contents, vertexBuffer_.length);
+    morph_->apply(static_cast<GpuModelVertex *>(buffer.contents));
+    morphDirty_[page] = false;
+  }
+  return buffer;
 }
 
 - (void)bindJointMatrices:(nonnull id<MTLRenderCommandEncoder>)encoder page:(NSUInteger)page
@@ -1298,7 +1488,8 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
 
 - (void)samplePoseForAnimation:(NSUInteger)index
                           time:(float)seconds
-                          into:(std::vector<PoseData> &)pose;
+                          into:(std::vector<PoseData> &)pose
+                       weights:(std::vector<float> &)weights;
 - (void)applyPose:(const std::vector<PoseData> &)pose;
 - (void)rebuildWorldPose:(std::span<const alloy3d::RigPoseOverride>)overrides;
 - (void)updatePoseAtTime:(float)seconds;
@@ -1311,6 +1502,7 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
   NSArray<ModelPart *>                 *parts_;
   std::shared_ptr<const ModelAssetData> asset_;
   std::vector<PoseData>                 poseScratch_[2];
+  std::vector<float>                    morphScratch_[2];
   std::vector<simd_float4x4>            localMatrices_;
   std::vector<simd_float4x4>            currentWorldMatrices_;
   std::vector<uint8_t>                  overridden_;
@@ -1362,7 +1554,7 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
     if (result == cgltf_result_success)
     {
       TextureSources textureSources(path);
-      asset->nodes          = BuildNodes(data, asset->bindPose);
+      asset->nodes          = BuildNodes(data, asset->bindPose, asset->bindWeights);
       asset->transformOrder = BuildTransformOrder(asset->nodes);
       // Allocate both blend poses and matrix workspace once at model load.
       for (auto &pose : poseScratch_)
@@ -1371,7 +1563,7 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
       currentWorldMatrices_.resize(asset_->nodes.size());
       overridden_.resize(asset_->nodes.size());
       asset->skins      = BuildSkins(data);
-      asset->animations = BuildAnimations(data);
+      asset->animations = BuildAnimations(data, asset->nodes);
 
       std::vector<const cgltf_material *> materials;
       auto buildNode = [&](auto &&selfRef, const cgltf_node *node) -> void
@@ -1412,64 +1604,6 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
             auto  baseColor = MaterialBaseColor(primitive.material);
             auto  skinIndex = SkinIndex(data, node->skin);
 
-            std::vector<SourceVertex> vertices(positions->count);
-            for (cgltf_size vertexIndex = 0; vertexIndex < positions->count; vertexIndex++)
-            {
-              cgltf_float tmp[4] = {};
-              cgltf_accessor_read_float(positions, vertexIndex, tmp, 3);
-              vertices[vertexIndex].position = simd_make_float3(tmp[0], tmp[1], tmp[2]);
-              if (tangents && cgltf_accessor_read_float(tangents, vertexIndex, tmp, 4))
-                vertices[vertexIndex].tangent = simd_make_float4(tmp[0], tmp[1], tmp[2], tmp[3]);
-
-              if (normals != nullptr && cgltf_accessor_read_float(normals, vertexIndex, tmp, 3))
-              {
-                vertices[vertexIndex].normal = simd_make_float3(tmp[0], tmp[1], tmp[2]);
-              }
-              else
-              {
-                vertices[vertexIndex].normal = simd_make_float3(0.0f, 0.0f, 0.0f);
-              }
-
-              if (texcoords != nullptr && cgltf_accessor_read_float(texcoords, vertexIndex, tmp, 2))
-              {
-                vertices[vertexIndex].texcoord = simd_make_float2(tmp[0], tmp[1]);
-              }
-              else
-              {
-                vertices[vertexIndex].texcoord = simd_make_float2(0.0f, 0.0f);
-              }
-
-              simd_float4 vertexColor = simd_make_float4(1.0f, 1.0f, 1.0f, 1.0f);
-              if (colors != nullptr && cgltf_accessor_read_float(colors, vertexIndex, tmp, 4))
-              {
-                vertexColor = simd_make_float4(tmp[0], tmp[1], tmp[2], tmp[3]);
-              }
-              vertices[vertexIndex].color = baseColor * vertexColor;
-
-              vertices[vertexIndex].skinned = false;
-              std::fill(std::begin(vertices[vertexIndex].joints),
-                        std::end(vertices[vertexIndex].joints),
-                        0);
-              std::fill(std::begin(vertices[vertexIndex].weights),
-                        std::end(vertices[vertexIndex].weights),
-                        0.0f);
-              if (joints != nullptr && weights != nullptr && skinIndex != NoIndex)
-              {
-                cgltf_uint  jointValues[4]  = {};
-                cgltf_float weightValues[4] = {};
-                if (cgltf_accessor_read_uint(joints, vertexIndex, jointValues, 4) &&
-                    cgltf_accessor_read_float(weights, vertexIndex, weightValues, 4))
-                {
-                  for (size_t influence = 0; influence < 4; influence++)
-                  {
-                    vertices[vertexIndex].joints[influence]  = jointValues[influence];
-                    vertices[vertexIndex].weights[influence] = weightValues[influence];
-                  }
-                  vertices[vertexIndex].skinned = true;
-                }
-              }
-            }
-
             std::vector<uint32_t> indices;
             if (primitive.indices != nullptr)
             {
@@ -1495,10 +1629,74 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
             }
             if (std::any_of(indices.begin(),
                             indices.end(),
-                            [&](uint32_t index) { return index >= vertices.size(); }))
+                            [&](uint32_t index) { return index >= positions->count; }))
             {
               NSLog(@"Skipping glTF primitive with out-of-range indices.");
               continue;
+            }
+
+            // A glTF mesh may share the full attribute stream across materials.
+            // Keep only the interval referenced by this primitive, including morphs.
+            const auto range = std::minmax_element(indices.begin(), indices.end());
+            const size_t first = *range.first, count = size_t(*range.second) - first + 1;
+            for (auto &index : indices)
+              index -= first;
+            std::vector<SourceVertex> vertices(count);
+            for (cgltf_size vertexIndex = 0; vertexIndex < count; vertexIndex++)
+            {
+              cgltf_float tmp[4] = {};
+              cgltf_accessor_read_float(positions, first + vertexIndex, tmp, 3);
+              vertices[vertexIndex].position = simd_make_float3(tmp[0], tmp[1], tmp[2]);
+              if (tangents && cgltf_accessor_read_float(tangents, first + vertexIndex, tmp, 4))
+                vertices[vertexIndex].tangent = simd_make_float4(tmp[0], tmp[1], tmp[2], tmp[3]);
+
+              if (normals != nullptr && cgltf_accessor_read_float(normals, first + vertexIndex, tmp, 3))
+              {
+                vertices[vertexIndex].normal = simd_make_float3(tmp[0], tmp[1], tmp[2]);
+              }
+              else
+              {
+                vertices[vertexIndex].normal = simd_make_float3(0.0f, 0.0f, 0.0f);
+              }
+
+              if (texcoords != nullptr && cgltf_accessor_read_float(texcoords, first + vertexIndex, tmp, 2))
+              {
+                vertices[vertexIndex].texcoord = simd_make_float2(tmp[0], tmp[1]);
+              }
+              else
+              {
+                vertices[vertexIndex].texcoord = simd_make_float2(0.0f, 0.0f);
+              }
+
+              simd_float4 vertexColor = simd_make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+              if (colors != nullptr && cgltf_accessor_read_float(colors, first + vertexIndex, tmp, 4))
+              {
+                vertexColor = simd_make_float4(tmp[0], tmp[1], tmp[2], tmp[3]);
+              }
+              vertices[vertexIndex].color = baseColor * vertexColor;
+
+              vertices[vertexIndex].skinned = false;
+              std::fill(std::begin(vertices[vertexIndex].joints),
+                        std::end(vertices[vertexIndex].joints),
+                        0);
+              std::fill(std::begin(vertices[vertexIndex].weights),
+                        std::end(vertices[vertexIndex].weights),
+                        0.0f);
+              if (joints != nullptr && weights != nullptr && skinIndex != NoIndex)
+              {
+                cgltf_uint  jointValues[4]  = {};
+                cgltf_float weightValues[4] = {};
+                if (cgltf_accessor_read_uint(joints, first + vertexIndex, jointValues, 4) &&
+                    cgltf_accessor_read_float(weights, first + vertexIndex, weightValues, 4))
+                {
+                  for (size_t influence = 0; influence < 4; influence++)
+                  {
+                    vertices[vertexIndex].joints[influence]  = jointValues[influence];
+                    vertices[vertexIndex].weights[influence] = weightValues[influence];
+                  }
+                  vertices[vertexIndex].skinned = true;
+                }
+              }
             }
 
             if (normals == nullptr)
@@ -1539,6 +1737,9 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
                                                         nodeIndex:nodeIndex
                                                         skinIndex:skinIndex
                                                            device:device];
+            if (primitive.targets_count && nodeIndex != NoIndex)
+              [part configureMorph:ReadMorphTargets(primitive, first, count)
+                            offset:asset->nodes[nodeIndex].weightOffset];
             [part configureMaterial:primitive.material
                            vertices:vertices
                          jointCount:skinIndex == NoIndex ? 1 : data->skins[skinIndex].joints_count
@@ -1841,8 +2042,10 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
   }
   auto       &pose  = poseScratch_[0];
   const auto &poseB = poseScratch_[1];
-  [self samplePoseForAnimation:animationA time:timeASeconds into:pose];
-  [self samplePoseForAnimation:animationB time:timeBSeconds into:poseScratch_[1]];
+  [self samplePoseForAnimation:animationA time:timeASeconds into:pose weights:morphScratch_[0]];
+  [self samplePoseForAnimation:animationB time:timeBSeconds into:poseScratch_[1] weights:morphScratch_[1]];
+  for (size_t i = 0; i < morphScratch_[0].size(); ++i)
+    morphScratch_[0][i] += (morphScratch_[1][i] - morphScratch_[0][i]) * blendWeight;
   for (size_t i = 0; i < pose.size() && i < poseB.size(); i++)
   {
     // Each output element depends only on the two corresponding input elements.
@@ -1908,9 +2111,11 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
 - (void)samplePoseForAnimation:(NSUInteger)index
                           time:(float)seconds
                           into:(std::vector<PoseData> &)pose
+                       weights:(std::vector<float> &)weights
 {
   // Reset every component: channels omitted by a new clip must use the bind pose.
   pose = asset_->bindPose;
+  weights = asset_->bindWeights;
   if (index < asset_->animations.size())
   {
     const auto &clip = asset_->animations[index];
@@ -1927,6 +2132,17 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
       auto       &node    = pose[channel.nodeIndex];
       switch (channel.path)
       {
+      case AnimationPath::Weights:
+      {
+        const auto &def = asset_->nodes[channel.nodeIndex];
+        for (size_t i = 0; i < def.weightCount; ++i)
+        {
+          const float w = SampleChannel(sampler, time, i, def.weightCount).x;
+          if (std::isfinite(w))
+            weights[def.weightOffset + i] = w;
+        }
+        break;
+      }
       case AnimationPath::Translation:
       {
         auto value       = SampleChannel(sampler, time);
@@ -1966,6 +2182,9 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
                            ? pose[i].matrix
                            : MatrixFromTRS(pose[i].translation, pose[i].rotation, pose[i].scale);
   }
+  if (!asset_->bindWeights.empty())
+    for (ModelPart *part in parts_)
+      [part applyMorphWeights:morphScratch_[0]];
   [self rebuildWorldPose:{}];
 }
 
@@ -2023,7 +2242,7 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data)
     return;
   }
 
-  [self samplePoseForAnimation:animationIndex_ time:seconds into:poseScratch_[0]];
+  [self samplePoseForAnimation:animationIndex_ time:seconds into:poseScratch_[0] weights:morphScratch_[0]];
   [self applyPose:poseScratch_[0]];
 }
 

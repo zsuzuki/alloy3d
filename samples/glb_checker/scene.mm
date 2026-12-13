@@ -126,7 +126,6 @@ static NSDictionary *inspect(NSString *file, NSString **error)
   };
   warn(noNormal, @"法線なし");
   warn(skipped, @"三角形以外は描画対象外");
-  warn(morph, @"モーフターゲットは未対応");
   warn(extraWeights, @"WEIGHTS_1 は未対応");
   NSUInteger otherUV = 0;
   for (size_t i = 0; i < data->materials_count; ++i)
@@ -147,6 +146,7 @@ static NSDictionary *inspect(NSString *file, NSString **error)
     @"skins" : @(data->skins_count),
     @"images" : @(data->images_count),
     @"primitives_without_uv0" : @(noUV),
+    @"primitives_with_morph_targets" : @(morph),
     @"warnings" : warnings
   };
 }

@@ -57,6 +57,7 @@ typedef struct
   simd_float4     hemisphereSky;       // RGB scaled by intensity
   simd_float4     hemisphereGround;
   simd_float4     hemisphereUpAndEnabled; // view-space up, enabled
+  simd_float4     planar;                 // gain (-1 clips reflected pass), height, roughness, time or reflected far
   simd_float4     sceneParameters;        // snapshot ready, inverse size, view-depth sign
   simd_float4 iblParameters; // enabled, intensity, yaw, maximum specular mip
   simd_float3x3 iblViewToWorld;
@@ -96,6 +97,7 @@ struct MaterialUniforms
   simd_float4 sunlightReceiver; // x: receives optional ground sunlight tile
   simd_float4 pbr;              // metallic factor, emissive texture present, reserved
   simd_float4 emissive;         // linear RGB factor * KHR emissive strength
+  simd_float4 outline;          // linear RGB, width at 720p (0 is the regular pass)
 };
 
 struct ModelInstanceUniforms

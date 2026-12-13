@@ -24,6 +24,7 @@
 @property(readonly) bool                     hasIdentityTransform;
 @property(readonly) float                    occlusionStrength;
 @property(readonly) NSUInteger               indexCount;
+- (std::string_view)materialName;
 @property(readonly) simd_float4              baseColor;
 // glTF alpha modes: 0 OPAQUE, 1 MASK, 2 BLEND.
 @property(readonly) NSUInteger alphaMode;

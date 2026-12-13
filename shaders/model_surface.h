@@ -25,6 +25,8 @@ struct ModelSurface
   float3 transmissionColor; // thin-surface backlighting, already included in litColor
   float  metallic;          // sampled B channel * factor when detail enabled
   float3 emissive;          // linear emission, already included in litColor
+  float3 worldPosition;     // after skinning and instance placement
+  float3 worldNormal;       // after normal mapping and material editing
 };
 
 // Optional inputs edited before lighting. Alpha mode, shadow casting and depth are unchanged.

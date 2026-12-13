@@ -11,6 +11,8 @@ struct ModelVisibility3D
   // Background models use a separate projection, drawn before foreground depth.
   // They do not cast or receive shadows or scene fog. Default preserves old draws.
   bool background = false;
+  bool planarReceiver = false; // lit, opaque, upward-facing surfaces within 1 cm of the plane
+  bool reflectInPlane = true;  // include in the reflected scene
 };
 
 // Background uses the current camera view, field of view and aspect ratio.
