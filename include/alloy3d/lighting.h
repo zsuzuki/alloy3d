@@ -126,6 +126,31 @@ struct HemisphereLight3D
   float       intensity   = .35f;
 };
 
+// Trilinear R8 volume of ambient visibility. Texel centres are half a cell
+// inside the bounds. Upload order: X fastest, then Y, then Z. Zero blocks
+// ambient light, 255 admits it. Direct light and emission are independent.
+struct SkyVisibility3D
+{
+  simd_uint3  size       = {0, 0, 0};
+  simd_float3 origin     = {0, 0, 0};
+  simd_float3 extent     = {1, 1, 1};
+  float       strength   = 0; // [0,1], zero bypasses sampling
+  float       normalBias = 0; // offset from the surface in world units
+};
+
+// Baked diffuse irradiance. Two consecutive RGBA8 grids (X fastest).
+// RGB of grid 0 = mean incident radiance, RGB of grid 1 = first directional
+// moment of luminance in world space, encoded as 128 + 127 * moment.
+// Alpha is reserved. Strength is a linear gain in [0,1]. Y is up.
+struct DiffuseProbeGrid3D
+{
+  simd_uint3  size       = {0, 0, 0};
+  simd_float3 origin     = {0, 0, 0};
+  simd_float3 extent     = {1, 1, 1};
+  float       strength   = 0; // [0,1], zero bypasses sampling
+  float       normalBias = 0; // offset from the surface in world units
+};
+
 struct HeightFog3D
 {
   bool        enabled    = false;

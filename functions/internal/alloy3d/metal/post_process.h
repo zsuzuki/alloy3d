@@ -31,15 +31,11 @@ class PostProcess
   NSUInteger                  samples_;
   bool                        sceneEffects_;
   id<MTLComputePipelineState> depthPipeline_ = nil, volumePipeline_ = nil;
-  id<MTLComputePipelineState> aoKernel_    = nil;
+  id<MTLComputePipelineState> aoKernel_[2] = {};
   id<MTLRenderPipelineState>  aoComposite_ = nil;
   VolumeUniforms              volumeUniforms_{};
   id<MTLTexture>              volumeShadow_ = nil;
-  bool volumeEnabled() const
-  {
-    return settings_.volumetric.strength > 0 && settings_.volumetric.density > 0;
-  }
-  void beginOcclusion(Page &, MTLRenderPassDescriptor *, MTLPixelFormat, const CameraData &);
+  void beginDepthEffects(Page &, MTLRenderPassDescriptor *, MTLPixelFormat, const CameraData &);
   void                        prepareVolume(id<MTLCommandBuffer>, NSUInteger);
   std::array<Page, 3>         pages_{};
   PostProcessing3D            settings_{};
@@ -54,6 +50,10 @@ public:
   MTLRenderPassDescriptor *begin(MTLRenderPassDescriptor *output, NSUInteger page,
                                  const CameraData *camera = nullptr);
   bool                     sceneEffects() const { return sceneEffects_; }
+  bool volumeEnabled() const
+  {
+    return settings_.volumetric.strength > 0 && settings_.volumetric.density > 0;
+  }
   void setVolumeScene(const CameraData &, simd_float3 lightDirection, simd_float3 lightColor,
                       simd_float4x4 shadowTransform, simd_float4 shadowParameters,
                       id<MTLTexture> shadowMap);

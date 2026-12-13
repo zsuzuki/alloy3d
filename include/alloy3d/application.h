@@ -152,6 +152,9 @@ public:
   }
   // Returns false on unsupported custom contexts; bundled host throws on invalid settings.
   virtual bool SetDirectionalShadow3D(const DirectionalShadow3D &shadow) { return false; }
+  // Upload once, then pass an empty span to adjust settings or disable.
+  virtual bool SetSkyVisibility3D(const SkyVisibility3D &settings, std::span<const uint8_t> texels = {}) { return false; }
+  virtual bool SetDiffuseProbeGrid3D(const DiffuseProbeGrid3D &settings, std::span<const uint8_t> texels = {}) { return false; }
   // Upload immutable R8 texels once. Empty texels retain the tile. Default OFF.
   // A changed light direction disables the tile at render time.
   virtual bool SetSunlightMask3D(const SunlightMask3D &mask, std::span<const uint8_t> texels = {}) { return false; }

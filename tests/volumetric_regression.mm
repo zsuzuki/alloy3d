@@ -75,6 +75,50 @@ int main(int argc, char **argv)
         Check(rejected, "zero ray steps accepted");
         [model release];
       }
+      // Single-pass HDR shares the resolved perspective depth with SSAO.
+      for (NSUInteger samples : {1u, 2u})
+      {
+        Harness h(device, argv[1], 129, samples, true, false);
+        alloy3d::CameraData camera;
+        camera.buildPerspective(1.f, 1.f, .09f, 100.f);
+        camera.buildModelView({0, 0, 1}, {0, 0, 0}, {0, 1, 0});
+        auto model = h.Load(std::filesystem::path(argv[2]) / "unlit.glb");
+        auto submit = [&](int mode)
+        {
+          [h.draw setLightDirection:{0, 0, -1} ambient:0 diffuse:1];
+          alloy3d::DirectionalShadow3D shadow;
+          shadow.enabled = mode == 2;
+          shadow.bounds = {{-2, -2, -2}, {2, 2, 2}};
+          shadow.resolution = 256;
+          [h.draw setDirectionalShadow:shadow];
+          [h.draw setModelVisibility:(alloy3d::ModelVisibility3D{mode != 2, true})];
+          if (mode)
+            [h.draw drawModel:model position:{0, 0, mode == 2 ? 1.4f : .7f}
+                     rotation:{} scale:{2, 2, 1} color:{0, 0, 0, 1}];
+          [h.draw setModelVisibility:alloy3d::ModelVisibility3D{}];
+        };
+        alloy3d::PostProcessing3D settings{1, alloy3d::ToneMapping3D::None};
+        auto draw = [&](int mode) { return h.Run(camera, [&] { submit(mode); }); };
+        size_t center = 64 * 129 + 64;
+        for (bool ao : {false, true})
+        {
+          settings.ssao = settings.multiScaleSsao = ao;
+          settings.volumetric = {};
+          h.post->set(settings);
+          auto off = draw(0);
+          settings.volumetric = {.5f, 1, 0, 0, 1, 0, 32};
+          h.post->set(settings);
+          auto clear = draw(0);
+          Check(std::abs(int(clear[center] & 255) - 81) <= 2, "perspective volume integral");
+          Check(draw(0) == clear, "static volume flicker");
+          Check(std::abs(int(draw(1)[center] & 255) - 33) <= 2, "perspective depth cutoff");
+          Check((draw(2)[center] & 255) < 3, "shadow leaked into perspective volume");
+          settings.volumetric.strength = 0;
+          h.post->set(settings);
+          Check(draw(0) == off, "perspective volume persisted after disable");
+        }
+        [model release];
+      }
       [device release];
       return 0;
     }

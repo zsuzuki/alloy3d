@@ -67,6 +67,81 @@ static void TestCasterRange(Harness &h, const std::filesystem::path &root)
   [model release];
 }
 
+static void TestSkyVisibility(Harness &h, const std::filesystem::path &root)
+{
+  alloy3d::CameraData camera;
+  camera.buildModelView({0, 0, 5}, {0, 0, 0}, {0, 1, 0});
+  camera.buildOrthographic(4, 1, .1, 20);
+  auto                        receiver = h.Load(root / "single_sided.glb");
+  alloy3d::DirectionalLight3D light{{0, 0, -1}, {1, 1, 1}, .6f, .2f};
+  [h.draw setDirectionalLight:light];
+  auto frame = [&] { return h.Run(camera, [&] { Model(h.draw, receiver, 0, 0, 4); }); };
+  auto ref   = frame();
+  alloy3d::SkyVisibility3D field{{2, 2, 2}, {-2, -2, -2}, {4, 4, 4}, 1, 0};
+  bool                     rejected = false;
+  try
+  {
+    [h.draw setSkyVisibility:field texels:{}];
+  }
+  catch (const std::invalid_argument &)
+  {
+    rejected = true;
+  }
+  Check(rejected, "sky volume enabled without data");
+  // Bottom half covered, upper half clear. Y is strided by width.
+  std::vector<uint8_t> data{0, 0, 255, 255, 0, 0, 255, 255};
+  [h.draw setSkyVisibility:field texels:data];
+  auto result = frame();
+  int  dark = Red(At(result, 0, -.85f)), mid = Red(At(result, 0)), clear = Red(At(result, 0, .85f));
+  Check(dark > 0 && mid > dark + 8 && clear > mid + 8,
+        "sky visibility did not interpolate in world Y");
+  Check(Red(At(ref, 0, .85f)) >= clear && Red(At(ref, 0, -.85f)) > dark + 8,
+        "sky coverage inverted");
+  rejected = false;
+  try
+  {
+    [h.draw setSkyVisibility:field texels:std::span<const uint8_t>(data).first(7)];
+  }
+  catch (const std::invalid_argument &)
+  {
+    rejected = true;
+  }
+  Check(rejected && result == frame(), "invalid sky update changed active volume");
+  field.strength = 0;
+  [h.draw setSkyVisibility:field texels:{}];
+  Check(ref == frame(), "disabled sky volume changed lighting");
+  field.strength = 1;
+  [h.draw setSkyVisibility:field texels:{}];
+  Check(result == frame(), "sky volume not retained");
+  light.ambient = 0;
+  [h.draw setDirectionalLight:light];
+  auto direct = frame();
+  [h.draw setSkyVisibility:alloy3d::SkyVisibility3D {} texels:{}];
+  Check(direct == frame() && Red(At(direct, 0)) > 0, "sky visibility attenuated direct light");
+  // The panel faces +Z. Feed light from +Z below and -Z above.
+  alloy3d::DiffuseProbeGrid3D grid{{1, 2, 1}, {-2, -2, -2}, {4, 4, 4}, 1, 0};
+  std::vector<uint8_t> probes{80, 80, 80, 0, 80, 80, 80, 0,
+                              128, 128, 168, 0, 128, 128, 88, 0};
+  [h.draw setDiffuseProbeGrid:grid texels:probes];
+  auto lit = frame();
+  Check(Red(At(lit, 0, -.9f)) > Red(At(lit, 0)) + 10 &&
+            At(lit, 0, .9f) == At(direct, 0, .9f), "Diffuse probe direction or slab order");
+  grid.origin.x += 8;
+  [h.draw setDiffuseProbeGrid:grid texels:{}];
+  Check(direct == frame(), "Outside diffuse probe bounds");
+  grid.origin.x -= 8;
+  [h.draw setDiffuseProbeGrid:grid texels:{}];
+  rejected = false;
+  try { [h.draw setDiffuseProbeGrid:grid texels:std::span<const uint8_t>(probes).first(8)]; }
+  catch (const std::invalid_argument &) { rejected = true; }
+  Check(rejected && frame() == lit, "Invalid probe update replaced previous texture");
+  [h.draw setDiffuseProbeGrid:alloy3d::DiffuseProbeGrid3D{} texels:{}];
+  Check(frame() == direct, "Disabling diffuse probes changed direct light");
+  std::puts("diffuse probes: direction, bounds, reuse, invalid upload and disable passed");
+  [receiver release];
+  std::puts("sky visibility: 3D interpolation, direct light, validation and disable passed");
+}
+
 static void TestSunlight(Harness &h,const std::filesystem::path &root) {
  alloy3d::CameraData camera;camera.buildModelView({0,0,5},{0,0,0},{0,1,0});camera.buildOrthographic(4,1,.1,20);
  auto receiver=h.Load(root/"single_sided.glb");auto caster=h.Load(root/"single_sided.glb");
@@ -465,6 +540,7 @@ int main(int argc, char **argv)
             throw std::runtime_error(diagnostics);
           Check([h.draw setModelShader:shader parameters:{0, 0, 0, 0}], "shader rejected");
         }
+        if (argc == 3) TestSkyVisibility(h, argv[2]);
         Test(h, argv[2]);
         TestSunlight(h, argv[2]);
         TestCasterRange(h, argv[2]);

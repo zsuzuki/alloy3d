@@ -141,7 +141,8 @@ vertex v2f modelVert3d(device const VertexDataModel3D *vertexData [[buffer(0)]],
       cameraData.fogColorAndEnabled.w != 0 ? -(cameraData.worldTransform * position).z : 0;
   // Custom surfaces need view position even with highlights disabled or unlit materials.
 #ifndef ALLOY3D_CUSTOM_SURFACE
-  if (cameraData.punctualCount > 0 || (material.highlight.x > 0 && material.highlight.z != 0 && material.parameters.w == 0) ||
+  if (cameraData.volumeLightingEnabled || cameraData.punctualCount > 0 ||
+      (material.highlight.x > 0 && material.highlight.z != 0 && material.parameters.w == 0) ||
       (material.surfaceDetail.x != 0 && material.pbr.x > 0) ||
       material.normalMapping.x != 0 || material.transmission.w > 0 || material.softDistance > 0 ||
       material.screenSurface.x > 0 || material.screenSurface.z > 0 ||
@@ -184,7 +185,8 @@ vertex v2f modelInstanceVert3d(device const VertexDataModel3D     *vertexData [[
   o.viewDepth = cameraData.fogColorAndEnabled.w != 0 ? -(instance.modelView * position).z : 0;
   // Custom surfaces need view position even with highlights disabled or unlit materials.
 #ifndef ALLOY3D_CUSTOM_SURFACE
-  if (cameraData.punctualCount > 0 || (material.highlight.x > 0 && material.highlight.z != 0 && material.parameters.w == 0) ||
+  if (cameraData.volumeLightingEnabled || cameraData.punctualCount > 0 ||
+      (material.highlight.x > 0 && material.highlight.z != 0 && material.parameters.w == 0) ||
       (material.surfaceDetail.x != 0 && material.pbr.x > 0) ||
       material.normalMapping.x != 0 || material.transmission.w > 0 || material.softDistance > 0 ||
       material.screenSurface.x > 0 || material.screenSurface.z > 0 ||
@@ -334,6 +336,10 @@ fragment half4 modelFrag3d(
     device const ushort *cells [[buffer(9)]],
     constant LightGridUniforms &grid [[buffer(10)]],
     depth2d_array<float> pointDepth [[texture(12)]],
+    texture3d<half> skyVisibility [[texture(13)]],
+    constant SkyVisibilityUniforms &sky [[buffer(11)]],
+    texture3d<half> probes [[texture(14)]],
+    constant SkyVisibilityUniforms &field [[buffer(12)]],
     constant SunlightMaskUniforms &sunlight [[buffer(7)]]
 #ifdef ALLOY3D_CUSTOM_SURFACE
                                                ,
@@ -452,7 +458,19 @@ fragment half4 modelFrag3d(
   if (all(isfinite(result.emissive)) && any(result.emissive != input.emissive))
     emissive = half3(clamp(result.emissive, 0.f, 64.f));
 #endif
-  half3 ambientColor = cameraData.iblParameters.x > 0 ? half3(0) : EnvironmentAmbient(n, cameraData) * half(occlusion);
+  // Sample after normal mapping. Keep material AO available separately to
+  // custom shaders and apply the volume only to the indirect components.
+  float indirectAO = occlusion;
+  if (!unlit && sky.origin.w > 0)
+  {
+    float3 probe = (sunlight.viewToWorld * float4(in.viewPosition + sky.scale.w * n, 1)).xyz;
+    float3 uvw = (probe - sky.origin.xyz) * sky.scale.xyz;
+    if (all(uvw >= 0) && all(uvw <= 1)) {
+      constexpr sampler tri(address::clamp_to_edge, filter::linear);
+      indirectAO *= mix(1.f, float(skyVisibility.sample(tri, uvw, level(0.f)).r), sky.origin.w);
+    }
+  }
+  half3 ambientColor = cameraData.iblParameters.x > 0 ? half3(0) : EnvironmentAmbient(n, cameraData) * half(indirectAO);
   half  diffuse      = half(saturate(dot(n, l)) * saturate(cameraData.lightColorAndDiffuse.w));
   half  shadow =
       unlit ? half(1) : ShadowVisibility(in.shadowPosition, cameraData.shadowParameters, shadowMap);
@@ -590,11 +608,34 @@ fragment half4 modelFrag3d(
     float3 irradiance = float3(environmentDiffuse.sample(environmentSampler,wn).rgb);
     float3 radiance = float3(environmentSpecular.sample(environmentSampler,wr,level(roughness*cameraData.iblParameters.w)).rgb);
     float2 brdf = float2(environmentBRDF.sample(environmentSampler,float2(nv,roughness)).rg);
-    float3 diffuseIBL = irradiance * float3(baseColor.rgb) * (1-metallic) * (1-fresnel) * occlusion;
-    float3 specularIBL = radiance * (f0*brdf.x+brdf.y) * occlusion;
-    ambientColor = half3(irradiance * (1-fresnel) * occlusion * cameraData.iblParameters.y);
+    float3 diffuseIBL = irradiance * float3(baseColor.rgb) * (1-metallic) * (1-fresnel) * indirectAO;
+    float3 specularIBL = radiance * (f0*brdf.x+brdf.y) * indirectAO;
+    ambientColor = half3(irradiance * (1-fresnel) * indirectAO * cameraData.iblParameters.y);
     specularColor = half3(min(float3(specularColor) + specularIBL * cameraData.iblParameters.y, float3(65504)));
     litColor = half3(min(float3(litColor) + (diffuseIBL+specularIBL)*cameraData.iblParameters.y, float3(65504)));
+  }
+  if (!unlit && field.origin.w > 0.f && metallic < 1.f)
+  {
+    float3 probe = (sunlight.viewToWorld * float4(in.viewPosition + field.scale.w*n, 1)).xyz;
+    float3 uvw = (probe - field.origin.xyz) * field.scale.xyz;
+    if (all(uvw >= 0) && all(uvw <= 1))
+    {
+      constexpr sampler tri(address::clamp_to_edge, filter::linear);
+      // Two slabs in a single texture. Stay half a texel from the shared boundary.
+      float halfTexel = .5f / float(probes.get_depth());
+      uvw.z = clamp(.5f * uvw.z, halfTexel, .5f - halfTexel);
+      float3 energy = float3(probes.sample(tri, uvw, level(0.f)).rgb);
+      uvw.z += .5f;
+      float3 moment = (float3(probes.sample(tri, uvw, level(0.f)).rgb) * 255.f - 128.f) / 127.f;
+      float lum = dot(energy, float3(.2126f, .7152f, .0722f));
+      float3 worldNormal = cameraData.iblViewToWorld * n;
+      // First-order cosine convolution. Baked rays already include occlusion
+      // from buildings, so only apply local material AO.
+      float response = clamp(1.f + 2.f * dot(worldNormal, moment) / max(lum,.008f), 0.f, 3.f);
+      half3 indirect = half3(energy * (response * field.origin.w * occlusion));
+      ambientColor += indirect;
+      litColor += baseColor.rgb * half(1.f - metallic) * indirect;
+    }
   }
   litColor += emissive;
 #ifdef ALLOY3D_CUSTOM_SURFACE

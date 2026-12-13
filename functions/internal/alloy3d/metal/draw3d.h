@@ -149,6 +149,8 @@ enum class ScenePhase
 - (void)setLightDirection:(simd_float3)direction ambient:(float)ambient diffuse:(float)diffuse;
 - (void)setDirectionalLight:(const alloy3d::DirectionalLight3D &)light;
 - (void)setDirectionalShadow:(const alloy3d::DirectionalShadow3D &)shadow;
+- (void)setSkyVisibility:(const alloy3d::SkyVisibility3D &)settings texels:(std::span<const uint8_t>)texels;
+- (void)setDiffuseProbeGrid:(const alloy3d::DiffuseProbeGrid3D &)settings texels:(std::span<const uint8_t>)texels;
 - (void)setSunlightMask:(const alloy3d::SunlightMask3D &)settings texels:(std::span<const uint8_t>)texels;
 - (void)setModelSunlightReceiver:(bool)receiver;
 - (void)setFog:(const alloy3d::Fog3D &)fog;

@@ -262,6 +262,49 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
               point:(bool)point;
 @end
 
+// Validate before replacing an immutable 3D lighting texture. An empty upload
+// only changes settings and reuses the previous allocation.
+template<class T>
+static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, const T &settings,
+                              std::span<const uint8_t> texels, bool directional)
+{
+  auto size = settings.size;
+  if (!(settings.strength >= 0 && settings.strength <= 1 && settings.normalBias >= 0 &&
+        std::isfinite(settings.normalBias)))
+    throw std::invalid_argument("Invalid lighting volume strength or bias");
+  for (int i = 0; i < 3; ++i)
+    if (!std::isfinite(settings.origin[i]) || !(settings.extent[i] > 0) ||
+        !std::isfinite(settings.extent[i]) || !std::isfinite(1.f / settings.extent[i]) ||
+        size[i] > 2048 || (!size[i] && (settings.strength > 0 || !texels.empty())))
+      throw std::invalid_argument("Invalid lighting volume dimensions or bounds");
+  if (directional && size.z > 1024)
+    throw std::invalid_argument("Probe grid too deep for two slabs");
+  const size_t stride = directional ? 4 : 1;
+  if (directional) size.z *= 2;
+  if (texels.empty()) {
+    if (settings.strength > 0 && (!textureRef || textureRef.width != size.x ||
+        textureRef.height != size.y || textureRef.depth != size.z))
+      throw std::invalid_argument("Missing matching lighting texture");
+  } else {
+    if (texels.size() != size_t(size.x) * size.y * size.z * stride)
+      throw std::invalid_argument("Invalid lighting volume texel count");
+    auto desc = [[[MTLTextureDescriptor alloc] init] autorelease];
+    desc.textureType = MTLTextureType3D;
+    desc.pixelFormat = directional ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatR8Unorm;
+    desc.width = size.x;
+    desc.height = size.y;
+    desc.depth = size.z;
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageShaderRead;
+    auto texture = [device newTextureWithDescriptor:desc];
+    if (!texture) throw std::bad_alloc();
+    [texture replaceRegion:MTLRegionMake3D(0,0,0,size.x,size.y,size.z) mipmapLevel:0 slice:0
+                 withBytes:texels.data() bytesPerRow:size.x*stride bytesPerImage:size.x*stride*size.y];
+    [textureRef release];
+    textureRef = texture;
+  }
+}
+
 @implementation Draw3D
 {
   id<MTLDevice>  device_;
@@ -337,6 +380,10 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
   SimpleLock                   primLock_;
   SimpleLock                   planeLock_;
   alloy3d::DirectionalShadow3D shadowSettings_;
+  alloy3d::SkyVisibility3D skySettings_;
+  id<MTLTexture> skyTexture_, skyFallback_;
+  alloy3d::DiffuseProbeGrid3D probeSettings_;
+  id<MTLTexture> probeTexture_;
   alloy3d::SunlightMask3D sunlightSettings_;
   id<MTLTexture> sunlightTexture_;
   bool modelSunlightReceiver_;
@@ -676,6 +723,13 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
                    mipmapLevel:0
                      withBytes:pixel
                    bytesPerRow:4];
+  texdesc.textureType = MTLTextureType3D;
+  texdesc.pixelFormat = MTLPixelFormatR8Unorm;
+  texdesc.storageMode = MTLStorageModeShared;
+  skyFallback_ = [device_ newTextureWithDescriptor:texdesc];
+  uint8_t clearSky = 255;
+  [skyFallback_ replaceRegion:MTLRegionMake3D(0,0,0,1,1,1) mipmapLevel:0 slice:0
+                    withBytes:&clearSky bytesPerRow:1 bytesPerImage:1];
   [texdesc release];
 }
 
@@ -756,6 +810,9 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
   }
   for (auto pipeline : pipelineStateModelInstances_)
     [pipeline release];
+  [skyTexture_ release];
+  [skyFallback_ release];
+  [probeTexture_ release];
   [whiteTexture_ release];
   iblTextures_.reset();
   [iblFallback_ release];
@@ -1326,6 +1383,18 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
 }
 
 - (void)setModelSunlightReceiver:(bool)receiver { modelSunlightReceiver_ = receiver; }
+- (void)setSkyVisibility:(const alloy3d::SkyVisibility3D &)settings texels:(std::span<const uint8_t>)texels
+{
+  UpdateLightVolume(device_, skyTexture_, settings, texels, false);
+  skySettings_ = settings;
+}
+
+- (void)setDiffuseProbeGrid:(const alloy3d::DiffuseProbeGrid3D &)settings texels:(std::span<const uint8_t>)texels
+{
+  UpdateLightVolume(device_, probeTexture_, settings, texels, true);
+  probeSettings_ = settings;
+}
+
 - (void)setSunlightMask:(const alloy3d::SunlightMask3D &)settings texels:(std::span<const uint8_t>)texels
 {
   auto direction = simd_make_double3(settings.bakedDirection.x,
@@ -2094,6 +2163,7 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
       // One view-space list per pass, shared by regular and instanced draws.
       if (!background)
         [self prepareLightList:camera->getEyePosition()];
+      uniform->volumeLightingEnabled = !background && (skySettings_.strength > 0 || probeSettings_.strength > 0);
       uniform->punctualCount = background ? 0 : unsigned(lightStats_.submitted);
       LightGridUniforms gridLayout{};
       if (uniform->punctualCount)
@@ -2128,6 +2198,17 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
       }
       [renderEncoder setFragmentBytes:&gridLayout length:sizeof(gridLayout) atIndex:10];
       [renderEncoder setFragmentTexture:pointCache_.texture() ?: pointFallback_ atIndex:12];
+
+      SkyVisibilityUniforms sky{};
+      sky.origin = simd_make_float4(skySettings_.origin, background ? 0.f : skySettings_.strength);
+      sky.scale = simd_make_float4(1.f / skySettings_.extent, skySettings_.normalBias);
+      [renderEncoder setFragmentBytes:&sky length:sizeof(sky) atIndex:11];
+      [renderEncoder setFragmentTexture:skyTexture_ ?: skyFallback_ atIndex:13];
+
+      sky.origin = simd_make_float4(probeSettings_.origin, background ? 0.f : probeSettings_.strength);
+      sky.scale = simd_make_float4(1.f / probeSettings_.extent, probeSettings_.normalBias);
+      [renderEncoder setFragmentBytes:&sky length:sizeof(sky) atIndex:12];
+      [renderEncoder setFragmentTexture:probeTexture_ ?: skyFallback_ atIndex:14];
 
       SunlightMaskUniforms sunlight{};
       sunlight.viewToWorld = inverseView;

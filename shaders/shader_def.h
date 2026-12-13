@@ -61,6 +61,7 @@ typedef struct
   simd_float4 iblParameters; // enabled, intensity, yaw, maximum specular mip
   simd_float3x3 iblViewToWorld;
   unsigned int punctualCount;
+  unsigned int volumeLightingEnabled;
 } Uniforms;
 
 struct PunctualUniforms
@@ -157,6 +158,11 @@ struct VertexDataModel3D
   float16x4_t color;
 #endif
   simd_float4 tangent; // xyz tangent, w handedness; w=0 derives a frame from UVs
+};
+
+struct SkyVisibilityUniforms {
+ simd_float4 origin; // world origin, strength
+ simd_float4 scale;  // reciprocal extent, normal bias
 };
 
 struct SunlightMaskUniforms {

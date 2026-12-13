@@ -15,7 +15,7 @@ struct Bloom3D
 };
 struct VolumetricLight3D
 {
-  float    strength    = 0;    // [0,4], requires sceneEffects; zero allocates no volume target
+  float    strength    = 0;    // [0,4], perspective HDR or sceneEffects; zero skips the pass
   float    density     = .03f; // [0,1], extinction per world unit
   float    baseHeight  = 0;
   float    falloff     = .2f;  // [0,10], exponential world-height density falloff
@@ -31,5 +31,7 @@ struct PostProcessing3D
   VolumetricLight3D volumetric;
   bool ssao = false; // Half-resolution, 0.9 world-unit radius. Requires perspective HDR without
                      // sceneEffects.
+  // Opt in to contact and wider horizons (0.15, 0.9 and 2.7 units). Ignored when ssao is off.
+  bool multiScaleSsao = false;
 };
 } // namespace alloy3d

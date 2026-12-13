@@ -43,7 +43,8 @@ PostProcess::~PostProcess()
     page.aoDepth = page.ao = nil;
     [page.volume release];
   }
-  [aoKernel_ release];
+  for (auto kernel : aoKernel_)
+    [kernel release];
   [aoComposite_ release];
   [volumePipeline_ release];
   [depthPipeline_ release];
@@ -71,11 +72,10 @@ void PostProcess::set(const PostProcessing3D &settings)
       settings.volumetric.maxDistance <= 0 || settings.volumetric.maxDistance > 1000 ||
       !std::isfinite(settings.volumetric.anisotropy) ||
       std::abs(settings.volumetric.anisotropy) > .9f || settings.volumetric.steps < 8 ||
-      settings.volumetric.steps > 64 || (settings.volumetric.strength > 0 && !sceneEffects_) ||
+      settings.volumetric.steps > 64 ||
       !std::isfinite(settings.bloom.radius) || settings.bloom.radius < 1 ||
       settings.bloom.radius > 32)
-    throw std::invalid_argument(
-        "Invalid post-processing settings or volumetric lighting without sceneEffects");
+    throw std::invalid_argument("Invalid post-processing settings");
   settings_ = settings;
 }
 MTLRenderPassDescriptor *PostProcess::begin(MTLRenderPassDescriptor *output, NSUInteger index,
@@ -159,16 +159,16 @@ MTLRenderPassDescriptor *PostProcess::begin(MTLRenderPassDescriptor *output, NSU
     pass.depthAttachment.texture = pass.stencilAttachment.texture = page.depth;
     pass.depthAttachment.storeAction = pass.stencilAttachment.storeAction = MTLStoreActionStore;
   }
-  if (settings_.ssao)
+  if (settings_.ssao || (!sceneEffects_ && volumeEnabled()))
   {
     if (!camera || camera->getProjectionMode() != ProjectionMode::Perspective ||
         !output.depthAttachment.texture)
-      throw std::invalid_argument("SSAO requires a perspective camera and a depth target");
-    beginOcclusion(page, pass, target.pixelFormat, *camera);
+      throw std::invalid_argument("Depth effects require a perspective camera and a depth target");
+    beginDepthEffects(page, pass, target.pixelFormat, *camera);
   }
   return pass;
 }
-void PostProcess::beginOcclusion(Page &page, MTLRenderPassDescriptor *pass,
+void PostProcess::beginDepthEffects(Page &page, MTLRenderPassDescriptor *pass,
                                  MTLPixelFormat outputFormat, const CameraData &camera)
 {
   const auto m    = camera.getProjectionMatrix();
@@ -186,16 +186,19 @@ void PostProcess::beginOcclusion(Page &page, MTLRenderPassDescriptor *pass,
     auto composite = [device_ newRenderPipelineStateWithDescriptor:desc error:&error];
     if (!composite)
       throw std::runtime_error(error.localizedDescription.UTF8String);
-    aoKernel_ = [device_
-        newComputePipelineStateWithFunction:[[library_ newFunctionWithName:@"screenOcclusion"]
-                                                autorelease]
-                                      error:&error];
-    if (!aoKernel_)
-    {
-      [composite release];
-      throw std::runtime_error(error.localizedDescription.UTF8String);
-    }
     aoComposite_ = composite;
+  }
+  auto &kernel = aoKernel_[settings_.multiScaleSsao];
+  if (settings_.ssao && !kernel)
+  {
+    NSError  *error = nil;
+    NSString *name = settings_.multiScaleSsao ? @"screenOcclusionMultiScale" : @"screenOcclusion";
+    auto function = [[library_ newFunctionWithName:name] autorelease];
+    if (!function)
+      throw std::runtime_error("Missing SSAO kernel in metallib");
+    kernel = [device_ newComputePipelineStateWithFunction:function error:&error];
+    if (!kernel)
+      throw std::runtime_error(error.localizedDescription.UTF8String);
   }
   if (!page.aoDepth)
   {
@@ -207,18 +210,20 @@ void PostProcess::beginOcclusion(Page &page, MTLRenderPassDescriptor *pass,
     d.storageMode = MTLStorageModePrivate;
     d.usage       = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
     page.aoDepth  = [device_ newTextureWithDescriptor:d];
-    d.width       = (d.width + 1) / 2;
-    d.height      = (d.height + 1) / 2;
-    d.pixelFormat = MTLPixelFormatRG16Float;
+    if (!page.aoDepth)
+      throw std::bad_alloc();
+  }
+  if (settings_.ssao && !page.ao)
+  {
+    auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float
+                                                               width:(page.color.width + 1) / 2
+                                                              height:(page.color.height + 1) / 2
+                                                           mipmapped:NO];
+    d.storageMode = MTLStorageModePrivate;
     d.usage       = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     page.ao       = [device_ newTextureWithDescriptor:d];
-    if (!page.aoDepth || !page.ao)
-    {
-      [page.aoDepth release];
-      [page.ao release];
-      page.aoDepth = page.ao = nil;
+    if (!page.ao)
       throw std::bad_alloc();
-    }
   }
   if (samples_ > 1)
   {
@@ -279,9 +284,6 @@ void PostProcess::captureScene(id<MTLCommandBuffer> commands, NSUInteger index,
   } uniforms{simd_inverse(camera.getProjectionMatrix()),
              {camera.getProjectionMode() == ProjectionMode::Identity ? 1.f : -1.f, 0, 0, 0}};
   auto encoder = [commands computeCommandEncoder];
-  // The volume pass reconstructs rays with the same projection as scene depth.
-  if (volumeEnabled())
-    volumeUniforms_.inverseProjection = uniforms.inverseProjection;
   [encoder setComputePipelineState:depthPipeline_];
   [encoder setTexture:page.depth atIndex:0];
   [encoder setTexture:page.sceneDepth atIndex:1];
@@ -297,7 +299,7 @@ void PostProcess::prepare(id<MTLCommandBuffer> commands, NSUInteger index)
     auto &p       = pages_.at(index);
     auto  encoder = [commands computeCommandEncoder];
     encoder.label = @"Half-resolution SSAO";
-    [encoder setComputePipelineState:aoKernel_];
+    [encoder setComputePipelineState:aoKernel_[settings_.multiScaleSsao]];
     [encoder setTexture:p.aoDepth atIndex:0];
     [encoder setTexture:p.ao atIndex:1];
     [encoder setBytes:&p.projection length:sizeof(p.projection) atIndex:0];
@@ -374,13 +376,16 @@ void PostProcess::encode(id<MTLRenderCommandEncoder> encoder, NSUInteger page)
   simd_float4 parameters = {settings_.exposure,
                             float(settings_.toneMapping),
                             settings_.bloom.strength,
-                            volumeEnabled() ? 1.f : 0.f};
-  [encoder setRenderPipelineState:settings_.ssao ? aoComposite_ : pipeline_];
-  if (settings_.ssao)
+                            volumeEnabled() ? settings_.volumetric.maxDistance : 0.f};
+  const bool useDepth = settings_.ssao || (!sceneEffects_ && volumeEnabled());
+  [encoder setRenderPipelineState:useDepth ? aoComposite_ : pipeline_];
+  if (useDepth)
   {
     auto &p = pages_.at(page);
+    const float end = !settings_.ssao ? 0.f : settings_.multiScaleSsao ? 108.f : 65.f;
+    [encoder setFragmentBytes:&end length:sizeof(end) atIndex:2];
     [encoder setFragmentTexture:p.aoDepth atIndex:4];
-    [encoder setFragmentTexture:p.ao atIndex:5];
+    [encoder setFragmentTexture:p.ao ?: p.color atIndex:5];
     [encoder setFragmentBytes:&p.projection length:sizeof(p.projection) atIndex:1];
   }
   [encoder setDepthStencilState:depthState_];
@@ -406,6 +411,7 @@ void PostProcess::setVolumeScene(const CameraData &camera, simd_float3 direction
     volumeShadow_ = nil;
     return;
   }
+  volumeUniforms_.inverseProjection = simd_inverse(camera.getProjectionMatrix());
   volumeUniforms_.inverseView       = simd_inverse(camera.getModelViewMatrix());
   volumeUniforms_.shadowTransform   = shadow;
   volumeUniforms_.shadowParameters  = parameters;
@@ -430,8 +436,9 @@ void PostProcess::prepareVolume(id<MTLCommandBuffer> commands, NSUInteger index)
   if (!volumePipeline_)
   {
     NSError *error = nil;
+    NSString *name = sceneEffects_ ? @"volumeLight" : @"volumeLightPerspective";
     volumePipeline_ =
-        [device_ newComputePipelineStateWithFunction:[[library_ newFunctionWithName:@"volumeLight"]
+        [device_ newComputePipelineStateWithFunction:[[library_ newFunctionWithName:name]
                                                          autorelease]
                                                error:&error];
     if (!volumePipeline_)
@@ -452,7 +459,7 @@ void PostProcess::prepareVolume(id<MTLCommandBuffer> commands, NSUInteger index)
   auto encoder  = [commands computeCommandEncoder];
   encoder.label = @"Alloy3D volumetric light";
   [encoder setComputePipelineState:volumePipeline_];
-  [encoder setTexture:page.sceneDepth atIndex:0];
+  [encoder setTexture:sceneEffects_ ? page.sceneDepth : page.aoDepth atIndex:0];
   [encoder setTexture:volumeShadow_ atIndex:1];
   [encoder setTexture:page.volume atIndex:2];
   [encoder setBytes:&volumeUniforms_ length:sizeof(volumeUniforms_) atIndex:0];

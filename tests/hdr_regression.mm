@@ -118,6 +118,21 @@ int main(int argc, char **argv)
             ++darker;
         Check(darker > 200 && center(plain) == center(shaded),
               "SSAO did not isolate the panel edge");
+        const auto aoBytes = h.post->bytes();
+        settings.multiScaleSsao = true;
+        h.post->set(settings);
+        auto multi = h.Run(camera, panels);
+        Check(center(multi) == center(plain), "Multi-scale SSAO darkened the flat panel");
+        size_t extra = 0;
+        for (size_t i = 0; i < multi.size(); ++i)
+          if ((shaded[i] & 255) > (multi[i] & 255) + 2)
+            ++extra;
+        Check(extra > 100 && h.post->bytes() == aoBytes, "Multi-scale edge or target reuse failed");
+        Check(h.Run(camera, panels) == multi, "Multi-scale SSAO changed for a stationary camera");
+        settings.multiScaleSsao = false;
+        h.post->set(settings);
+        Check(h.Run(camera, panels) == shaded, "Single-scale SSAO changed after mode switch");
+        settings.multiScaleSsao = true;
         settings.ssao = false;
         h.post->set(settings);
         Check(h.Run(camera, panels) == plain, "Disabling SSAO changed the original frame");

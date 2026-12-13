@@ -472,6 +472,10 @@ public:
     return true;
   }
 
+  bool SetSkyVisibility3D(const alloy3d::SkyVisibility3D &settings, std::span<const uint8_t> texels) override
+  { [draw3d_ setSkyVisibility:settings texels:texels]; return true; }
+  bool SetDiffuseProbeGrid3D(const alloy3d::DiffuseProbeGrid3D &settings, std::span<const uint8_t> texels) override
+  { [draw3d_ setDiffuseProbeGrid:settings texels:texels]; return true; }
   bool SetSunlightMask3D(const alloy3d::SunlightMask3D &mask, std::span<const uint8_t> texels) override
   { [draw3d_ setSunlightMask:mask texels:texels]; return true; }
   bool SetModelSunlightReceiver3D(bool receiver) override
@@ -938,7 +942,7 @@ public:
 
     // 3D Graphics
     const bool split = post_ && post_->sceneEffects();
-    if (split)
+    if (post_ && post_->volumeEnabled())
       [draw3d_ configurePostProcess:post_.get() camera:camera_];
     [draw3d_ render:renderEncoder
              camera:&camera_
