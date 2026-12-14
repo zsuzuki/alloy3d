@@ -74,7 +74,8 @@ float3 alloy3dShade(ModelSurface s, float4 p) {
 }
 
 // Inspect the source separately: some attributes never reach the Metal parts.
-static NSDictionary *inspect(NSString *file, NSString **error)
+using Source = std::unique_ptr<cgltf_data, decltype(&cgltf_free)>;
+static NSDictionary *inspect(NSString *file, Source &data, NSString **error)
 {
   cgltf_options options{};
   options.type       = cgltf_file_type_glb;
@@ -87,7 +88,7 @@ static NSDictionary *inspect(NSString *file, NSString **error)
                          result];
     return nil;
   }
-  std::unique_ptr<cgltf_data, decltype(&cgltf_free)> data(raw, cgltf_free);
+  data.reset(raw);
   for (size_t i = 0; i < data->extensions_required_count; ++i)
     if (std::string_view(data->extensions_required[i]) == "EXT_meshopt_compression")
     {
@@ -159,7 +160,8 @@ static bool validBounds(MetalModel *model, alloy3d::Bounds3D &b)
 NSString *Scene::load(NSString *file, NSUInteger clip, float time, bool reload)
 {
   NSString     *error  = nil;
-  NSDictionary *source = inspect(file, &error);
+  Source        data(nullptr, cgltf_free);
+  NSDictionary *source = inspect(file, data, &error);
   if (!source)
     return error;
   auto   start  = Clock::now();
@@ -207,6 +209,16 @@ NSString *Scene::load(NSString *file, NSUInteger clip, float time, bool reload)
       @"name" : [next animationNameAtIndex:i] ?: @"",
       @"duration_s" : @([next animationDurationAtIndex:i])
     }];
+  auto scanStart = Clock::now();
+  overlaps       = scanOverlaps(*data, file, next);
+  double scanMs  = elapsed(scanStart);
+  overlaps.clip = clip;
+  overlaps.time = time;
+  if (overlaps.pairs || overlaps.truncated)
+    [source[@"warnings"] addObject:overlaps.summary()];
+  highlight.vertices = nil;
+  highlight.visible  = false;
+  highlight.group = highlight.hit = -1;
   model  = next;
   path   = file;
   bounds = b;
@@ -222,6 +234,7 @@ NSString *Scene::load(NSString *file, NSUInteger clip, float time, bool reload)
   [stats addEntriesFromDictionary:@{
     @"file" : file.lastPathComponent,
     @"load_ms" : @(loadMs),
+    @"overlap_scan_ms" : @(scanMs),
     @"nodes" : @(next.rigCount),
     @"clips" : clips,
     @"triangles" : @(triangles),
@@ -425,6 +438,8 @@ id<MTLCommandBuffer> Scene::encode(MTLRenderPassDescriptor *pass)
   if (mode == Wire)
     [encoder setTriangleFillMode:MTLTriangleFillModeLines];
   [draw render:encoder camera:&camera];
+  if (highlight.visible)
+    highlight.encode(encoder, camera, pivot, hdr);
   [encoder endEncoding];
   if (post)
   {

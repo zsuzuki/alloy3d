@@ -1,0 +1,495 @@
+#include "overlaps.h"
+#include "cgltf.h"
+#include <algorithm>
+#include <map>
+#include <numeric>
+#include <optional>
+#include <tuple>
+
+namespace checker
+{
+namespace
+{
+// glTF units are metres. Limit work even on pathological stacks of duplicate
+// triangles. A partial scan must never be reported as a clean result.
+constexpr double Epsilon = 1e-5, MinArea = 1e-6;
+constexpr size_t MaxTriangles = 500000, MaxBranches = 50000000, MaxTests = 5000000,
+                 MaxPairs = 32768, MaxGroups = 2048;
+
+using Point = simd_double3;
+simd_float3 narrow(Point p) { return {float(p.x), float(p.y), float(p.z)}; }
+struct Face
+{
+  size_t                     node, primitive, triangle;
+  const cgltf_material      *material;
+  std::array<Point, 3>       p;
+  std::array<simd_float3, 3> rgb;
+  Point                      normal;
+  double                     twiceArea;
+  bool                       mirrored;
+  alloy3d::Bounds3D          bounds;
+
+  simd_float3 color(Point q) const
+  {
+    auto u = simd_dot(simd_cross(q - p[0], p[2] - p[0]), normal) / twiceArea;
+    auto v = simd_dot(simd_cross(p[1] - p[0], q - p[0]), normal) / twiceArea;
+    return rgb[0] * float(1 - u - v) + rgb[1] * float(u) + rgb[2] * float(v);
+  }
+  Point front() const { return mirrored ? -normal : normal; }
+};
+
+std::optional<Overlap> intersect(const Face &a, const Face &b)
+{
+  if (simd_dot(a.front(), b.front()) < 1 - 1e-9)
+    return {};
+  for (int i = 0; i < 3; i++)
+    if (std::abs(simd_dot(a.normal, b.p[i] - a.p[0])) > Epsilon ||
+        std::abs(simd_dot(b.normal, a.p[i] - b.p[0])) > Epsilon)
+      return {};
+
+  // Clip A against the three inward half-planes of B, in its own plane.
+  // Each clip adds at most one vertex. A shared edge or point has zero area.
+  std::array<Point, 12> poly{}, out{}; // Extra room for roundoff near collinear edges.
+  std::copy(a.p.begin(), a.p.end(), poly.begin());
+  int count = 3;
+  for (int k = 0; k < 3; ++k)
+  {
+    Point base = b.p[k], inward = simd_cross(b.normal, b.p[(k + 1) % 3] - base);
+    int   m = 0;
+    for (int i = 0; i < count; ++i)
+    {
+      Point  p = poly[i], q = poly[(i + 1) % count];
+      double x = simd_dot(inward, p - base), y = simd_dot(inward, q - base);
+      if (x >= 0)
+        out[m++] = p;
+      if ((x < 0 && y > 0) || (x > 0 && y < 0))
+        out[m++] = p + (q - p) * (x / (x - y));
+    }
+    if (m < 3)
+      return {};
+    count = m;
+    poly  = out;
+  }
+  Point sum{}, areaVector{};
+  for (int i = 0; i < count; ++i)
+  {
+    sum += poly[i];
+    areaVector += simd_cross(poly[i] - poly[0], poly[(i + 1) % count] - poly[0]);
+  }
+  double area = .5 * simd_length(areaVector);
+  if (area <= MinArea)
+    return {};
+  Point at = sum / double(count);
+  // An affine color difference can vanish at the centroid. Check every corner.
+  bool                     contrast = a.material != b.material;
+  std::vector<simd_float3> polygon;
+  for (int i = 0; i < count; ++i)
+  {
+    contrast |= simd_reduce_max(simd_abs(a.color(poly[i]) - b.color(poly[i]))) > 1.f / 255;
+    polygon.push_back(narrow(poly[i]));
+  }
+  return Overlap{{a.primitive, b.primitive},
+                 {a.triangle, b.triangle},
+                 narrow(at),
+                 narrow(a.front()),
+                 area,
+                 contrast,
+                 std::move(polygon)};
+}
+
+struct Scan
+{
+  Overlaps                                result;
+  std::vector<Face>                       faces;
+  std::map<std::array<size_t, 2>, size_t> keys;
+  size_t                                  tests = 0, branches = 0;
+
+  void read(const cgltf_node &node, size_t id, size_t part, simd_float4x4 world)
+  {
+    auto &p     = node.mesh->primitives[part];
+    auto  pos   = cgltf_find_accessor(&p, cgltf_attribute_type_position, 0);
+    auto  color = cgltf_find_accessor(&p, cgltf_attribute_type_color, 0);
+    if (node.skin || node.has_mesh_gpu_instancing || p.targets_count ||
+        p.type != cgltf_primitive_type_triangles || p.has_draco_mesh_compression ||
+        (p.material && p.material->alpha_mode != cgltf_alpha_mode_opaque) ||
+        (p.indices && p.indices->is_sparse) || !pos || pos->type != cgltf_type_vec3)
+    {
+      ++result.skipped;
+      return;
+    }
+    auto column = [&](int i)
+    {
+      auto c = world.columns[i];
+      return Point{c.x, c.y, c.z};
+    };
+    Point  x = column(0), y = column(1), z = column(2), offset = column(3);
+    bool   mirrored = simd_dot(x, simd_cross(y, z)) < 0;
+    size_t count    = p.indices ? p.indices->count : pos->count;
+    for (size_t i = 0; i + 2 < count; i += 3)
+    {
+      if (faces.size() + result.degenerate >= MaxTriangles)
+      {
+        result.truncated = true;
+        return;
+      }
+      Face face{};
+      face.node      = id;
+      face.primitive = part;
+      face.triangle  = i / 3;
+      face.material  = p.material;
+      face.mirrored  = mirrored;
+      for (int k = 0; k < 3; k++)
+      {
+        size_t index = p.indices ? cgltf_accessor_read_index(p.indices, i + k) : i + k;
+        float  v[3], rgb[4] = {1, 1, 1, 1};
+        if (index >= pos->count || !cgltf_accessor_read_float(pos, index, v, 3) ||
+            (color && (index >= color->count || !cgltf_accessor_read_float(color, index, rgb, 4))))
+        {
+          ++result.skipped;
+          return;
+        }
+        auto q = offset + x * v[0] + y * v[1] + z * v[2];
+        if (!std::isfinite(simd_length(narrow(q))))
+        {
+          ++result.skipped;
+          return;
+        }
+        face.p[k] = q;
+        face.bounds.include(narrow(q));
+        face.rgb[k] = {rgb[0], rgb[1], rgb[2]};
+      }
+      auto n         = simd_cross(face.p[1] - face.p[0], face.p[2] - face.p[0]);
+      face.twiceArea = simd_length(n);
+      if (face.twiceArea < 1e-12)
+      {
+        ++result.degenerate;
+        continue;
+      }
+      face.normal = n / face.twiceArea;
+      faces.push_back(face);
+    }
+  }
+
+  // Median-split AABB tree. Partition indices, not the vertex/color data.
+  struct Branch
+  {
+    alloy3d::Bounds3D bounds;
+    size_t            begin, end, left = 0, right = 0;
+  };
+  std::vector<Branch> tree;
+  std::vector<size_t> order;
+  size_t              build(size_t begin, size_t end)
+  {
+    Branch b{{}, begin, end};
+    for (size_t i = begin; i < end; ++i)
+      b.bounds.include(faces[order[i]].bounds);
+    if (end - begin > 12)
+    {
+      auto span = b.bounds.max - b.bounds.min;
+      int  axis = span.x > span.y ? 0 : 1;
+      if (span.z > span[axis])
+        axis = 2;
+      auto center = [&](size_t i)
+      {
+        auto &box = faces[i].bounds;
+        return box.min[axis] + box.max[axis];
+      };
+      auto mid = begin + (end - begin) / 2;
+      std::nth_element(order.begin() + begin,
+                       order.begin() + mid,
+                       order.begin() + end,
+                       [&](size_t a, size_t c) { return center(a) < center(c); });
+      b.left  = build(begin, mid);
+      b.right = build(mid, end);
+    }
+    tree.push_back(b);
+    return tree.size() - 1;
+  }
+
+  bool query(size_t i, size_t branch)
+  {
+    if (++branches > MaxBranches)
+      return false;
+    const auto &a       = faces[order[i]];
+    auto        touches = [&](const alloy3d::Bounds3D &box)
+    {
+      return simd_all(a.bounds.min <= box.max + float(Epsilon)) &&
+             simd_all(box.min <= a.bounds.max + float(Epsilon));
+    };
+    auto &b = tree[branch];
+    if (b.end <= i + 1 || !touches(b.bounds))
+      return true;
+    if (b.right)
+      return query(i, b.left) && query(i, b.right);
+    for (size_t j = std::max(i + 1, b.begin); j < b.end; ++j)
+    {
+      if (!touches(faces[order[j]].bounds))
+        continue;
+      // Cheap rejections within a leaf must not consume the clipping budget.
+      if (++tests > MaxTests)
+        return false;
+      auto &first  = faces[std::min(order[i], order[j])];
+      auto &second = faces[std::max(order[i], order[j])];
+      auto  hit    = intersect(first, second);
+      if (!hit)
+        continue;
+      std::array<size_t, 2> key{first.node, second.node};
+      auto [it, added] = keys.emplace(key, result.groups.size());
+      if (result.pairs >= MaxPairs || (added && keys.size() > MaxGroups))
+        return false;
+      if (added)
+        result.groups.push_back({key, {}});
+      auto &g = result.groups[it->second];
+      ++result.pairs;
+      g.area += hit->area;
+      if (hit->contrast)
+      {
+        ++g.contrastPairs;
+        g.contrastArea += hit->area;
+      }
+      g.hits.push_back(std::move(*hit));
+    }
+    return true;
+  }
+
+  // Only used to choose an initial camera angle. A blocked sample must not
+  // suppress an overlap: the user can still inspect it through a wall.
+  size_t rayBudget = 1000000;
+  bool   blocked(Point start, Point ray, size_t index)
+  {
+    auto &b = tree[index];
+    if (!rayBudget)
+      return true;
+    --rayBudget;
+    double lo = 0, hi = 1;
+    for (int k = 0; k < 3; ++k)
+    {
+      double a = b.bounds.min[k] - start[k], z = b.bounds.max[k] - start[k];
+      if (std::abs(ray[k]) < 1e-12)
+      {
+        if (a > 0 || z < 0)
+          return false;
+        continue;
+      }
+      if (ray[k] < 0)
+        std::swap(a, z);
+      lo = std::max(lo, a / ray[k]);
+      hi = std::min(hi, z / ray[k]);
+      if (lo > hi)
+        return false;
+    }
+    if (b.right)
+      return blocked(start, ray, b.left) || blocked(start, ray, b.right);
+    for (size_t i = b.begin; i < b.end; ++i)
+    {
+      auto  &f = faces[order[i]];
+      double d = simd_dot(f.normal, ray);
+      if (std::abs(d) < 1e-12)
+        continue;
+      double t = simd_dot(f.normal, f.p[0] - start) / d;
+      if (t <= 0 || t >= 1)
+        continue;
+      Point p      = start + t * ray;
+      bool  inside = true;
+      for (int j = 0; j < 3; ++j)
+        inside &= simd_dot(f.normal, simd_cross(f.p[(j + 1) % 3] - f.p[j], p - f.p[j])) >= 0;
+      if (inside)
+        return true;
+    }
+    return false;
+  }
+
+  void chooseView(OverlapGroup &g, size_t root)
+  {
+    g.view = g.hits.front().view();
+    if (!rayBudget)
+      return;
+    alloy3d::Bounds3D bounds;
+    for (auto &h : g.hits)
+      for (auto v : h.polygon)
+        bounds.include(v);
+    auto   center   = (bounds.min + bounds.max) * .5f;
+    float  distance = simd_length(bounds.max - bounds.min) * 1.65f;
+    double best     = 0;
+    // The largest patch can be on the back of a wall. Try both directions
+    // and left/right obliques, scoring a bounded sample of the group.
+    auto front = g.view;
+    for (float side : {0.f, float(M_PI)})
+      for (float turn : {0.f, -.46f})
+      {
+        float       yaw   = front.x + side + turn;
+        float       pitch = side == 0 ? front.y : std::clamp(.4f - front.y, -1.35f, 1.35f);
+        simd_float3 dir   = {sinf(yaw) * cosf(pitch), sinf(pitch), cosf(yaw) * cosf(pitch)};
+        auto        eye   = center + dir * distance;
+        double      score = 0;
+        for (size_t i = 0; i < std::min<size_t>(48, g.hits.size()); ++i)
+        {
+          auto &h      = g.hits[i];
+          auto  facing = simd_dot(dir, h.normal);
+          if (facing <= 0)
+            continue;
+          auto p   = h.point + 4 * float(Epsilon) * h.normal;
+          auto ray = eye - p;
+          if (!blocked({p.x, p.y, p.z}, {ray.x, ray.y, ray.z}, root))
+            score += h.area * facing;
+        }
+        if (score > best)
+        {
+          best   = score;
+          g.view = {yaw, pitch};
+        }
+      }
+  }
+
+  void run()
+  {
+    result.triangles = faces.size();
+    order.resize(faces.size());
+    std::iota(order.begin(), order.end(), 0);
+    auto root = build(0, order.size());
+    for (size_t i = 0; i < order.size(); i++)
+      if (!query(i, root))
+      {
+        result.truncated = true;
+        break;
+      }
+    for (auto &g : result.groups)
+      std::sort(g.hits.begin(),
+                g.hits.end(),
+                [](const Overlap &a, const Overlap &b)
+                {
+                  if (a.contrast != b.contrast)
+                    return a.contrast;
+                  if (a.area != b.area)
+                    return a.area > b.area;
+                  return std::tie(a.primitives, a.triangles) < std::tie(b.primitives, b.triangles);
+                });
+    std::sort(result.groups.begin(),
+              result.groups.end(),
+              [](const OverlapGroup &a, const OverlapGroup &b)
+              {
+                if (a.contrastArea != b.contrastArea)
+                  return a.contrastArea > b.contrastArea;
+                if (a.area != b.area)
+                  return a.area > b.area;
+                return a.nodes < b.nodes;
+              });
+    for (auto &g : result.groups)
+      chooseView(g, root);
+  }
+};
+} // namespace
+
+simd_float2 Overlap::view() const
+{
+  return {atan2f(normal.x, normal.z) + .23f,
+          std::clamp(asinf(std::clamp(normal.y, -1.f, 1.f)) + .2f, -1.35f, 1.35f)};
+}
+
+Overlaps scanOverlaps(cgltf_data &data, NSString *file, MetalModel *model)
+{
+  Scan          scan;
+  auto         &result = scan.result;
+  cgltf_options options{};
+  if (cgltf_load_buffers(&options, &data, file.fileSystemRepresentation) != cgltf_result_success ||
+      cgltf_validate(&data) != cgltf_result_success)
+  {
+    result.truncated = true;
+    return std::move(result);
+  }
+  std::vector<bool> active(data.nodes_count, !data.scene);
+  if (data.scene)
+  {
+    auto visit = [&](auto &&self, cgltf_node *n) -> void
+    {
+      size_t i = n - data.nodes;
+      if (active[i])
+        return;
+      active[i] = true;
+      for (size_t j = 0; j < n->children_count; ++j)
+        self(self, n->children[j]);
+    };
+    for (size_t i = 0; i < data.scene->nodes_count; i++)
+      visit(visit, data.scene->nodes[i]);
+  }
+  for (size_t i = 0; i < data.nodes_count && !result.truncated; ++i)
+  {
+    auto &n = data.nodes[i];
+    if (!active[i] || !n.mesh)
+      continue;
+    simd_float4x4 pose;
+    if (![model rigTransformAtIndex:i transform:&pose])
+    {
+      result.skipped += n.mesh->primitives_count;
+      continue;
+    }
+    for (size_t j = 0; j < n.mesh->primitives_count && !result.truncated; ++j)
+      scan.read(n, i, j, pose);
+  }
+  scan.run();
+  return std::move(result);
+}
+
+static NSString *nodeName(MetalModel *model, size_t i)
+{
+  auto name = [model rigNameAtIndex:i];
+  return name.length ? name : [NSString stringWithFormat:@"#%zu", i];
+}
+
+NSString *OverlapGroup::label(MetalModel *model) const
+{
+  return
+      [NSString stringWithFormat:@"%@ × %@", nodeName(model, nodes[0]), nodeName(model, nodes[1])];
+}
+
+NSString *Overlaps::summary() const
+{
+  return [NSString stringWithFormat:@"面の重なり候補 %zu 組%@",
+                                    groups.size(),
+                                    truncated ? @"（検査未完了）" : @""];
+}
+
+NSDictionary *Overlaps::report(MetalModel *model, NSInteger selected) const
+{
+  auto list  = [NSMutableArray array];
+  auto point = [](simd_float3 v) { return @[ @(v.x), @(v.y), @(v.z) ]; };
+  for (size_t i = 0; i < groups.size(); ++i)
+  {
+    auto                &g     = groups[i];
+    NSMutableDictionary *entry = [@{
+      @"index" : @(i),
+      @"nodes" : @[ @(g.nodes[0]), @(g.nodes[1]) ],
+      @"names" : @[ nodeName(model, g.nodes[0]), nodeName(model, g.nodes[1]) ],
+      @"triangle_pairs" : @(g.hits.size()),
+      @"contrast_pairs" : @(g.contrastPairs),
+      @"area_m2" : @(g.area),
+      @"point" : point(g.hits.front().point)
+    } mutableCopy];
+    if (NSInteger(i) == selected)
+    {
+      auto details = [NSMutableArray array];
+      for (auto &hit : g.hits)
+        [details addObject:@{
+          @"primitives" : @[ @(hit.primitives[0]), @(hit.primitives[1]) ],
+          @"triangles" : @[ @(hit.triangles[0]), @(hit.triangles[1]) ],
+          @"area_m2" : @(hit.area),
+          @"point" : point(hit.point),
+          @"normal" : point(hit.normal),
+          @"contrast" : @(hit.contrast)
+        }];
+      entry[@"hits"] = details;
+    }
+    [list addObject:entry];
+  }
+  return @{
+    @"triangles" : @(triangles),
+    @"skipped_primitives" : @(skipped),
+    @"degenerate_triangles" : @(degenerate),
+    @"truncated" : @(truncated),
+    @"triangle_pairs" : @(pairs),
+    @"groups" : list,
+    @"plane_epsilon_m" : @(Epsilon),
+    @"min_area_m2" : @(MinArea)
+  };
+}
+} // namespace checker

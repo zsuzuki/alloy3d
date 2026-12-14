@@ -70,6 +70,14 @@ with tempfile.TemporaryDirectory() as directory:
     assert existing.read_bytes() == b"keep"
 
 
+def write_glb(path, doc, vertices):
+    data = json.dumps(doc).encode()
+    data += b" " * (-len(data) % 4)
+    path.write_bytes(struct.pack("<4sIII4s", b"glTF", 2, 28 + len(data) + len(vertices),
+                                 len(data), b"JSON") + data +
+                     struct.pack("<I4s", len(vertices), b"BIN\0") + vertices)
+
+
 def fixture(path, lights, references, *, blocker=False, switch=False):
     # A white wall at z=0. All light nodes inherit z=1 from a meshless parent.
     ext = "KHR_lights_punctual"
@@ -97,11 +105,7 @@ def fixture(path, lights, references, *, blocker=False, switch=False):
         doc["materials"] = [{"name": "Tube", "emissiveFactor": [1, 0, 0]}]
         doc["meshes"][0]["primitives"][0]["material"] = 0
         doc["nodes"][0]["extras"] = {"interaction": "toggle", "light": "Lamp", "emitter": "Tube"}
-    data = json.dumps(doc).encode()
-    data += b" " * (-len(data) % 4)
-    path.write_bytes(struct.pack("<4sIII4s", b"glTF", 2, 28 + len(data) + len(vertices),
-                                 len(data), b"JSON") + data +
-                     struct.pack("<I4s", len(vertices), b"BIN\0") + vertices)
+    write_glb(path, doc, vertices)
 
 
 with tempfile.TemporaryDirectory() as directory:
@@ -181,3 +185,88 @@ with tempfile.TemporaryDirectory() as directory:
     assert images["linked"] == images["off"]
     assert brightness("independent") > brightness("linked")
     run(fixture_path, "--size", "8000x1", expected=2)
+
+
+def overlap_fixture(path):
+    # Tilt the whole assembly, including the non-uniform parent scale. In local XY
+    # the overlap is a right triangle of side .75. Only COLOR_0 differs.
+    positions = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+    edge = [(1, 0, 0), (1, 1, 0), (0, 1, 0)]
+    vectors = positions + edge + positions[::-1] + [(0, 1, 1)] * 3
+    data = b"".join(struct.pack("<3f", *v) for v in vectors)
+    nodes = [
+        {"children": list(range(1, 9)), "scale": [2, 1, 1],
+         "rotation": [0.258819045, 0, 0, 0.965925826]},
+        {"name": "base", "mesh": 0},
+        {"name": "partial", "mesh": 1, "translation": [-.25, 0, 0]},
+        {"name": "shared edge", "mesh": 2},
+        {"name": "opposite", "mesh": 3},
+        {"name": "1 mm gap", "mesh": 0, "translation": [0, 0, -.001]},
+        {"name": "shared point", "mesh": 0, "translation": [0, 1, 0]},
+        {"name": "blocker", "mesh": 0, "translation": [.05, .05, .05], "scale": [.5]*3},
+        {"name": "duplicate", "mesh": 4, "translation": [2, 0, 0]},
+        {"name": "other scene", "mesh": 0},
+    ]
+    plain = {"attributes": {"POSITION": 0}}
+    doc = {
+        "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}, {"nodes": [9]}],
+        "nodes": nodes, "buffers": [{"byteLength": len(data)}],
+        "bufferViews": [{"buffer": 0, "byteLength": len(data)}],
+        "accessors": [{"bufferView": 0, "byteOffset": i*36, "componentType": 5126, "count": 3,
+                       "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, int(i == 3)]}
+                      for i in range(4)],
+        "meshes": [{"primitives": p} for p in (
+            [plain], [{"attributes": {"POSITION": 0, "COLOR_0": 3}}],
+            [{"attributes": {"POSITION": 1}}], [{"attributes": {"POSITION": 2}}],
+            [plain, plain])],
+    }
+    write_glb(path, doc, data)
+
+
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    mesh = root / "overlap.glb"
+    overlap_fixture(mesh)
+    report = run(mesh)
+    scan = report["overlaps"]
+    assert scan["triangles"] == 9 and not scan["truncated"] and scan["triangle_pairs"] == 2
+    assert any("面の重なり" in warning for warning in report["warnings"])
+    priority, same = scan["groups"]
+    assert priority["names"] == ["base", "partial"] and priority["contrast_pairs"] == 1
+    assert same["nodes"] == [8, 8] and same["contrast_pairs"] == 0
+    assert abs(priority["area_m2"] - .5625) < 1e-6 and abs(same["area_m2"] - 1) < 1e-6
+    assert "highlight" not in report and "hits" not in priority
+
+    counts = []
+    for name, flags in (("visible", []), ("xray", ["--overlap-xray"])):
+        out = root / (name + ".png")
+        result = run(mesh, "--highlight-overlap", "0", "--overlap-hit", "0",
+                     "--view", "front", "--ortho", "--png", out, *flags)
+        assert result["highlight"] == {"group": 0, "hit": 0, "xray": bool(flags)}
+        hit, = result["overlaps"]["groups"][0]["hits"]
+        assert hit["primitives"] == hit["triangles"] == [0, 0]
+        assert hit["contrast"] and abs(hit["point"][0] - .5) < 1e-6
+        # sips writes BGR in the BMP. The blocker hides only part of the overlap.
+        counts.append(sum(r > 180 and r > 2*max(b, g) for b, g, r in pixels(out)))
+    assert 1000 < counts[0] < counts[1], counts
+    result = run(mesh, "--highlight-overlap", "1", "--hdr")
+    assert result["view"] == "overlap" and result["highlight"]["hit"] is None
+    assert result["overlaps"]["groups"][1]["hits"][0]["primitives"] == [0, 1]
+    run(mesh, "--highlight-overlap", "2", expected=2)
+    run(mesh, "--highlight-overlap", "0", "--overlap-hit", "1", expected=2)
+    run(mesh, "--overlap-hit", "0", expected=2)
+
+    # A dense stack would otherwise generate a quadratic number of warnings.
+    # 257 coincident triangles yield 32,896 pairs, just above the pair budget.
+    vertices = struct.pack("<9f", 0, 0, 0, 1, 0, 0, 0, 1, 0) * 257
+    doc = {
+        "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}], "buffers": [{"byteLength": len(vertices)}],
+        "bufferViews": [{"buffer": 0, "byteLength": len(vertices)}],
+        "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3*257,
+                       "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+    }
+    write_glb(mesh, doc, vertices)
+    limited = run(mesh)["overlaps"]
+    assert limited["truncated"] and limited["triangle_pairs"] == 32768

@@ -121,6 +121,9 @@ static constexpr CGFloat Panel = 324;
   NSPopUpButton       *lightingMode, *cellLimit, *pointLimit, *lamps;
   NSButton            *linkEmitters, *lampOn, *allOn, *allOff, *debugLight, *walk;
   NSTextField         *lightingStats;
+  NSPopUpButton       *overlapMenu;
+  NSButton            *showOverlap, *xray, *allHits, *prevHit, *nextHit;
+  NSTextField         *overlapInfo;
   Scene                scene;
   float                seconds;
   bool                 playing;
@@ -316,6 +319,130 @@ static constexpr CGFloat Panel = 324;
            height:60];
   help.font    = [NSFont systemFontOfSize:12];
   help.textColor = NSColor.secondaryLabelColor;
+  [self buildOverlapControls];
+}
+- (void)buildOverlapControls
+{
+  // Insert a compact row below the existing warning label, leaving the
+  // camera, lighting and animation sections together in the scroll view.
+  constexpr CGFloat extra = 88;
+  panel.frameSize         = NSMakeSize(Panel, panel.frame.size.height + extra);
+  for (NSView *v in panel.subviews)
+    if (v.frame.origin.y >= 232)
+      v.frame = NSOffsetRect(v.frame, 0, extra);
+
+  overlapMenu = [self popup:@[ @"面の重なり" ] action:@selector(focusOverlap:) x:16 y:223 w:292];
+  overlapMenu.enabled   = NO;
+  showOverlap           = [self toggle:@"赤く表示" x:20 y:256];
+  showOverlap.frameSize = NSMakeSize(82, 22);
+  showOverlap.action    = @selector(toggleOverlap:);
+  xray                  = [self toggle:@"透視" x:104 y:256];
+  xray.frameSize        = NSMakeSize(64, 22);
+  xray.action           = @selector(toggleOverlap:);
+  xray.toolTip          = @"手前の面に隠れた部分も表示します";
+  allHits               = [self button:@"全ペア" action:@selector(focusOverlap:) x:164 y:252 w:70];
+  prevHit               = [self button:@"‹" action:@selector(focusOverlap:) x:234 y:252 w:36];
+  nextHit               = [self button:@"›" action:@selector(focusOverlap:) x:272 y:252 w:36];
+  prevHit.toolTip       = @"前の三角形ペアに移動";
+  nextHit.toolTip       = @"次の三角形ペアに移動";
+  overlapInfo           = [self label:@"" y:284 height:20];
+  overlapInfo.font      = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
+  overlapInfo.textColor = NSColor.secondaryLabelColor;
+  [self updateOverlap];
+}
+- (void)updateOverlap
+{
+  auto &h             = scene.highlight;
+  bool  selected      = h.group >= 0;
+  showOverlap.enabled = xray.enabled = allHits.enabled = prevHit.enabled = nextHit.enabled =
+      selected;
+  showOverlap.state = h.visible;
+  xray.state        = h.xray;
+  if (!selected)
+  {
+    [overlapMenu selectItemAtIndex:0];
+    auto &r = scene.overlaps;
+    overlapInfo.stringValue =
+        scene.model ? [NSString stringWithFormat:@"%zu 三角形を検査  ·  対象外 %zu プリミティブ",
+                                                 r.triangles,
+                                                 r.skipped]
+                    : @"";
+    overlapInfo.toolTip = @"不透明な剛体メッシュを読み込み時の姿勢で検査します";
+    return;
+  }
+  const auto &g   = scene.overlaps.groups[h.group];
+  auto       &hit = g.hits[h.hit < 0 ? 0 : h.hit];
+  overlapInfo.stringValue =
+      h.hit < 0 ? [NSString stringWithFormat:@"%zu ペア  ·  色差等 %zu  ·  %.4g m²",
+                                             g.hits.size(),
+                                             g.contrastPairs,
+                                             g.area]
+                : [NSString stringWithFormat:@"%ld / %zu  ·  %@  ·  %.4g m²",
+                                             h.hit + 1,
+                                             g.hits.size(),
+                                             hit.contrast ? @"材質・色差あり" : @"同系色",
+                                             hit.area];
+  auto p              = hit.point;
+  overlapInfo.toolTip = [NSString
+      stringWithFormat:@"%@\nノード #%zu / #%zu  ·  三角形 %zu / %zu\nXYZ  %.5g, %.5g, %.5g",
+                       g.label(scene.model),
+                       g.nodes[0],
+                       g.nodes[1],
+                       hit.triangles[0],
+                       hit.triangles[1],
+                       p.x,
+                       p.y,
+                       p.z];
+}
+- (void)clearOverlap
+{
+  scene.highlight.vertices = nil;
+  scene.highlight.visible  = false;
+  scene.highlight.group = scene.highlight.hit = -1;
+  [self updateOverlap];
+}
+- (void)toggleOverlap:(id)sender
+{
+  scene.highlight.visible = showOverlap.state;
+  scene.highlight.xray    = xray.state;
+}
+- (void)focusOverlap:(id)sender
+{
+  NSInteger index = overlapMenu.indexOfSelectedItem - 1;
+  if (index < 0)
+  {
+    [self clearOverlap];
+    return;
+  }
+  auto     &r = scene.overlaps;
+  NSInteger n = r.groups[index].hits.size(), hit = -1, old = scene.highlight.hit;
+  if (sender == nextHit)
+    hit = (old + 1) % n;
+  if (sender == prevHit)
+    hit = old <= 0 ? n - 1 : old - 1;
+  if (auto error = scene.focusOverlap(index, hit))
+  {
+    [overlapMenu selectItemAtIndex:scene.highlight.group + 1];
+    [self error:error];
+    return;
+  }
+  // The clipped polygons belong to the inspected pose, not a playing animation.
+  playing = false;
+  if (scene.model.animationCount)
+  {
+    [clips selectItemAtIndex:r.clip];
+    [scene.model setAnimationIndex:r.clip];
+    seconds = r.time;
+    [scene.model setAnimationTime:seconds];
+    [scene.model getBounds:&scene.bounds];
+    [self updatePlayback];
+    [self showGeometry];
+  }
+  walk.state        = NSControlStateValueOff;
+  scene.firstPerson = false;
+  ortho.enabled     = YES;
+  [views selectItemAtIndex:5];
+  [self updateOverlap];
 }
 - (void)error:(NSString *)message
 {
@@ -390,6 +517,30 @@ static constexpr CGFloat Panel = 324;
   welcome.hidden = YES;
   reload.enabled = YES;
   [self showGeometry];
+  [overlapMenu removeAllItems];
+  auto &r             = scene.overlaps;
+  overlapMenu.enabled = !r.groups.empty();
+  [overlapMenu addItemWithTitle:r.groups.empty()
+                                    ? (r.truncated   ? @"面の重なり検査が未完了"
+                                       : r.triangles ? @"面の重なり候補なし"
+                                                     : @"検査対象の面なし")
+                                    : [NSString stringWithFormat:@"重なる面を選んで拡大  ·  %zu 組",
+                                                                 r.groups.size()]];
+  for (size_t i = 0; i < r.groups.size(); i++)
+  {
+    auto &g = r.groups[i];
+    [overlapMenu addItemWithTitle:[NSString stringWithFormat:@"%zu  %@%@",
+                                                             i,
+                                                             g.contrastPairs ? @"●  " : @"",
+                                                             g.label(scene.model)]];
+    overlapMenu.lastItem.toolTip = [NSString stringWithFormat:@"%@  ·  %zu ペア  ·  %.4g m²",
+                                                              g.label(scene.model),
+                                                              g.hits.size(),
+                                                              g.area];
+  }
+  overlapMenu.toolTip =
+      @"● は材質または頂点カラーの差あり。選択すると検査時の姿勢に戻り、一時停止します";
+  [self updateOverlap];
   [lamps removeAllItems];
   auto lights = [scene.model lights];
   for (size_t i = 0; i < lights.size(); ++i)
@@ -444,10 +595,13 @@ static constexpr CGFloat Panel = 324;
 - (void)play:(id)sender
 {
   playing = !playing;
+  if (playing)
+    [self clearOverlap];
   [self updatePlayback];
 }
 - (void)scrub:(id)sender
 {
+  [self clearOverlap];
   playing = false;
   seconds =
       std::min(timeline.floatValue, std::nextafter(scene.model.currentAnimationDuration, 0.f));
@@ -456,6 +610,7 @@ static constexpr CGFloat Panel = 324;
 }
 - (void)fit:(id)sender
 {
+  [self clearOverlap];
   walk.state        = NSControlStateValueOff;
   scene.firstPerson = false;
   ortho.enabled     = YES;

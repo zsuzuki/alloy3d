@@ -72,6 +72,7 @@ try
        "          [--clip index] [--time seconds] [--view angle|front|side|back|top]\n"
        "          [--mode lit|base|normal|uv|wire] [--zoom 0.1..100] [--ortho] [--shadows] "
        "[--detail] [--no-normal-map]\n"
+       "          [--highlight-overlap group [--overlap-hit index] [--overlap-xray]]\n"
        "          [--lighting standard|glb|both] [--lights all|none|N] [--link-emitters] "
        "[--ambient 0..1]\n"
        "          [--hdr] [--exposure 0..16] [--eye x,y,z --target x,y,z] [--size WxH]\n"
@@ -88,7 +89,8 @@ try
     return fail(usage, 2);
   Scene     scene{};
   NSString *png = nil, *viewName = @"angle", *mode = @"lit";
-  int       frames = 30, clip = 0;
+  int       frames = 30, clip = 0, overlap = -1, hit = -1;
+  bool      explicitView = false;
   float     time = 0, zoom = 1;
   NSString *lighting     = nil;
   bool      linkEmitters = false, game = false, overrideGrid = false;
@@ -113,6 +115,8 @@ try
       settings.cachePointShadows = false;
       overrideGrid               = true;
     }
+    else if ([flag isEqual:@"--overlap-xray"])
+      scene.highlight.xray = true;
     else if ([flag isEqual:@"--link-emitters"])
       linkEmitters = true;
     else if ([flag isEqual:@"--hdr"])
@@ -135,7 +139,15 @@ try
       else if ([flag isEqual:@"--mode"])
         mode = value;
       else if ([flag isEqual:@"--view"])
+      {
         viewName = value;
+        explicitView = true;
+      }
+      else if ([flag isEqual:@"--highlight-overlap"] || [flag isEqual:@"--overlap-hit"])
+      {
+        if (!number(value, [flag isEqual:@"--highlight-overlap"] ? overlap : hit))
+          return fail(usage, 2);
+      }
       else if ([flag isEqual:@"--size"])
       {
         auto dims = [value componentsSeparatedByString:@"x"];
@@ -229,6 +241,8 @@ try
         return fail(usage, 2);
     }
   }
+  if (overlap < 0 && (hit >= 0 || scene.highlight.xray))
+    return fail(usage, 2);
   auto index = [@[ @"lit", @"base", @"normal", @"uv", @"wire" ] indexOfObject:mode];
   if (index == NSNotFound)
     return fail(usage, 2);
@@ -266,7 +280,14 @@ try
     return fail(error);
   if (auto error = scene.load([NSURL fileURLWithPath:args[2]].path, clip, time))
     return fail(error);
-  scene.zoom = zoom;
+  if (overlap >= 0)
+  {
+    if (auto error = scene.focusOverlap(overlap, hit, !explicitView))
+      return fail(error, 2);
+    if (!explicitView)
+      viewName = @"overlap";
+  }
+  scene.zoom *= zoom;
   const auto lights = [scene.model lights];
   if (limit >= 0 && size_t(limit) > lights.size())
     return fail(@"指定した灯数がモデルの光源数を超えています。", 2);
@@ -361,6 +382,13 @@ try
   auto                 span   = scene.bounds.max - scene.bounds.min;
   auto                 stats  = [scene.draw lightStats];
   [report removeObjectForKey:@"light_definitions"];
+  report[@"overlaps"] = scene.overlaps.report(scene.model, overlap);
+  if (overlap >= 0)
+    report[@"highlight"] = @{
+      @"group" : @(overlap),
+      @"hit" : hit < 0 ? NSNull.null : @(hit),
+      @"xray" : @(scene.highlight.xray)
+    };
   NSMutableArray *switches = [NSMutableArray array];
   for (auto &link : [scene.model lightSwitches])
     [switches addObject:@{

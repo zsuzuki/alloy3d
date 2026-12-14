@@ -3,6 +3,7 @@
 #include <chrono>
 #include <alloy3d/metal/post_process.h>
 #include <memory>
+#include "overlaps.h"
 
 namespace checker
 {
@@ -20,6 +21,18 @@ enum Mode
   UV,
   Wire
 };
+struct Highlight
+{
+  NSInteger                  group = -1, hit = -1;
+  bool                       visible = false, xray = false;
+  id<MTLBuffer>              vertices = nil;
+  id<MTLRenderPipelineState> pipeline[2]{};
+  id<MTLDepthStencilState>   depth = nil, through = nil;
+  NSString                  *prepare(id<MTLDevice> device);
+  void encode(id<MTLRenderCommandEncoder> encoder, const alloy3d::CameraData &camera,
+              simd_float3 pivot, bool hdr) const;
+};
+
 struct Scene
 {
   id<MTLCommandQueue>     queue;
@@ -41,6 +54,9 @@ struct Scene
   bool ortho = false, grid = false, box = false, shadows = false, normalMap = true, detail = false;
   MTLClearColor background = MTLClearColorMake(.032, .043, .062, 1);
 
+  Overlaps             overlaps;
+  Highlight            highlight;
+  NSString            *focusOverlap(NSInteger group, NSInteger hit = -1, bool orient = true);
   NSInteger            debugLight  = -1;
   bool                 firstPerson = false;
   void                 enterRoom(size_t lightIndex);

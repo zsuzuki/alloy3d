@@ -138,7 +138,8 @@ endif()
 
 if(ALLOY3D_BUILD_GLB_CHECKER)
   add_executable(alloy3d_glb_checker MACOSX_BUNDLE
-    samples/glb_checker/main.mm samples/glb_checker/scene.mm samples/glb_checker/check.mm)
+    samples/glb_checker/main.mm samples/glb_checker/scene.mm samples/glb_checker/check.mm
+    samples/glb_checker/overlaps.mm samples/glb_checker/highlight.mm)
   target_compile_options(alloy3d_glb_checker PRIVATE -fobjc-arc)
   target_include_directories(alloy3d_glb_checker PRIVATE functions/internal third_party/cgltf)
   target_link_libraries(alloy3d_glb_checker PRIVATE Alloy3D::functions ${COCOA_FRAMEWORK})
