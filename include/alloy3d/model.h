@@ -4,7 +4,9 @@
 #pragma once
 
 #include <alloy3d/bounds.h>
+#include <alloy3d/jobs.h>
 #include <alloy3d/lighting.h>
+#include <cmath>
 #include <cstddef>
 #include <simd/simd.h>
 #include <simd/vector_make.h>
@@ -80,6 +82,15 @@ public:
   // Invalid indices, duplicate nodes or non-finite/non-affine matrices reject the
   // entire batch without changing the pose. Unsupported implementations return false.
   virtual bool ApplyRigPoseOverrides(std::span<const RigPoseOverride>) { return false; }
+  // Opt in for a single asset containing independent skinned hierarchies.
+  // Returns partitions used, or zero for an invalid request.
+  virtual std::size_t UpdatePose(JobSystem &, float seconds)
+  {
+    if (!IsLoaded() || !std::isfinite(seconds))
+      return 0;
+    SetAnimationTime(seconds);
+    return 1;
+  }
   bool RigPosition(std::size_t index, simd_float3 &position) const
   {
     simd_float4x4 transform{};
@@ -91,5 +102,18 @@ public:
     return true;
   }
 };
+
+inline constexpr std::size_t ParallelPoseThreshold = 12;
+
+struct ModelPoseUpdate
+{
+  Model *model;
+  float  seconds;
+};
+
+// One independently mutable instance per entry. Borrowed until return.
+// Empty or invalid input (null/unloaded, non-finite time, duplicate model)
+// returns zero without changing any pose. Otherwise returns the partition count.
+std::size_t UpdateModelPoses(JobSystem &jobs, std::span<const ModelPoseUpdate> poses);
 
 } // namespace alloy3d

@@ -155,6 +155,8 @@ GLBの透明モード・両面・Unlitは自動反映します。[基本マテ�
 - `SetAnimation(index)`
 - `SetAnimation(name)`
 - `SetAnimationTime(seconds)`
+- `UpdatePose(jobs, seconds)` は、1つのモデル内の独立した骨格を最大4分割で更新します。
+- 別々のインスタンスをまとめる場合は `alloy3d::UpdateModelPoses(jobs, poses)` を使います。[姿勢更新とGCDの使い方](pose-jobs-ja.md)
 - `SetAnimationBlend(animationA, timeASeconds, animationB, timeBSeconds, weight)`
 - `RigCount()`
 - `RigName(index)`

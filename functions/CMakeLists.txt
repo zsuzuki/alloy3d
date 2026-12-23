@@ -9,6 +9,7 @@ project(functions)
 
 set(SOURCES
   src/camera.cpp
+  src/jobs.mm
   src/sprite.mm
   src/draw2d.mm
   src/draw3d.mm

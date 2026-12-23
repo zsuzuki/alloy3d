@@ -181,6 +181,10 @@ public:
       [model_ setAnimationTime:seconds];
     }
   }
+  std::size_t UpdatePose(alloy3d::JobSystem &jobs, float seconds) override
+  {
+    return [model_ setAnimationTime:seconds jobs:jobs];
+  }
   void SetAnimationBlend(std::size_t animationA, float timeASeconds, std::size_t animationB,
                          float timeBSeconds, float weight) override
   {

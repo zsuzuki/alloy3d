@@ -160,6 +160,35 @@ add_test(NAME buffer_regression COMMAND alloy3d_buffer_regression
 set_tests_properties(buffer_regression PROPERTIES
   ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77)
 
+add_executable(alloy3d_jobs_regression jobs_regression.cpp)
+target_link_libraries(alloy3d_jobs_regression PRIVATE Alloy3D::functions)
+add_test(NAME jobs_regression COMMAND alloy3d_jobs_regression)
+set_tests_properties(jobs_regression PROPERTIES TIMEOUT 15)
+
+set(single_rig "${CMAKE_SOURCE_DIR}/assets/tests/animation/rig_25.glb")
+set(packed_rig "${CMAKE_CURRENT_BINARY_DIR}/packed_rigs.glb")
+set(cross_rig "${CMAKE_CURRENT_BINARY_DIR}/cross_rigs.glb")
+add_custom_command(OUTPUT "${packed_rig}" "${cross_rig}"
+  COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/pose_fixture.py"
+    "${single_rig}" "${packed_rig}" "${cross_rig}"
+  DEPENDS pose_fixture.py "${single_rig}" VERBATIM)
+add_custom_target(alloy3d_pose_fixtures DEPENDS "${packed_rig}" "${cross_rig}")
+add_executable(alloy3d_pose_jobs_regression MACOSX_BUNDLE pose_jobs_regression.mm)
+target_include_directories(alloy3d_pose_jobs_regression PRIVATE ../application/src)
+target_link_libraries(alloy3d_pose_jobs_regression PRIVATE Alloy3D::application)
+add_dependencies(alloy3d_pose_jobs_regression shaders alloy3d_pose_fixtures)
+set_property(TARGET alloy3d_pose_jobs_regression APPEND PROPERTY LINK_DEPENDS
+  "${CMAKE_BINARY_DIR}/shaders/shaders.metallib")
+add_custom_command(TARGET alloy3d_pose_jobs_regression POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E make_directory
+    "$<TARGET_BUNDLE_DIR:alloy3d_pose_jobs_regression>/Contents/Resources/shaders"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_BINARY_DIR}/shaders/shaders.metallib"
+    "$<TARGET_BUNDLE_DIR:alloy3d_pose_jobs_regression>/Contents/Resources/shaders/shaders.metallib")
+add_test(NAME pose_jobs_regression COMMAND alloy3d_pose_jobs_regression
+  "${single_rig}" "${packed_rig}" "${cross_rig}")
+set_tests_properties(pose_jobs_regression PROPERTIES
+  ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77 TIMEOUT 30)
+
 add_executable(alloy3d_animation_regression animation_regression.mm)
 target_include_directories(alloy3d_animation_regression PRIVATE ../functions/internal)
 target_link_libraries(alloy3d_animation_regression PRIVATE Alloy3D::application)

@@ -255,6 +255,16 @@ struct AnimationClipData
   std::vector<AnimationChannelData> channels;
 };
 
+// Every node and every part belongs to exactly one partition. Each list
+// retains the original relative order, including parent-before-child transforms.
+struct PosePartition
+{
+  std::vector<int> nodes;
+  std::vector<size_t> parts;
+  std::vector<std::vector<size_t>> channelsByClip;
+};
+using PosePlan = std::array<PosePartition, alloy3d::JobSystem::Concurrency>;
+
 // Immutable after loading, shared by independently animated model instances.
 struct ModelAssetData
 {
@@ -267,6 +277,7 @@ struct ModelAssetData
   std::vector<float>             bindWeights;
   std::vector<SkinData>          skins;
   std::vector<AnimationClipData> animations;
+  std::unique_ptr<PosePlan>     posePlan;
 };
 
 void ReadLighting(ModelAssetData &asset, const cgltf_data *data, const cgltf_node *node)
@@ -926,6 +937,113 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data, const std
 
   return clips;
 }
+
+std::unique_ptr<PosePlan> BuildPosePlan(const ModelAssetData &asset, const cgltf_data *data,
+                                        const std::vector<int> &partNodes)
+{
+  if (asset.skins.size() < alloy3d::ParallelPoseThreshold || asset.animations.empty())
+    return {};
+
+  std::vector<int> root(asset.nodes.size());
+  for (int i : asset.transformOrder)
+  {
+    const auto parent = asset.nodes[i].parent;
+    root[i]           = parent == NoIndex ? i : root[parent];
+  }
+
+  // Fail closed for cross-tree skinning. A mesh may read all of its joints
+  // during its update, even those not weighted by any visible vertex.
+  std::vector<int> rank(root.size(), NoIndex);
+  size_t           count = 0;
+  for (int node : partNodes)
+  {
+    if (node == NoIndex)
+      return {};
+    const int skin = SkinIndex(data, data->nodes[node].skin);
+    if (skin == NoIndex)
+      continue;
+    for (int joint : asset.skins[skin].joints)
+      if (joint == NoIndex || root[joint] != root[node])
+        return {};
+    if (rank[root[node]] == NoIndex)
+      rank[root[node]] = static_cast<int>(count++);
+  }
+  if (count < alloy3d::ParallelPoseThreshold)
+    return {};
+
+  auto plan      = std::make_unique<PosePlan>();
+  auto partition = [&](int node) -> PosePartition &
+  {
+    auto i = rank[root[node]];
+    return (*plan)[i == NoIndex ? 0 : size_t(i) * plan->size() / count];
+  };
+  for (auto &group : *plan)
+    group.channelsByClip.resize(asset.animations.size());
+  for (int i : asset.transformOrder)
+    partition(i).nodes.push_back(i);
+  for (size_t i = 0; i < partNodes.size(); ++i)
+    partition(partNodes[i]).parts.push_back(i);
+  for (size_t i = 0; i < asset.animations.size(); ++i)
+  {
+    const auto &channels = asset.animations[i].channels;
+    for (size_t j = 0; j < channels.size(); ++j)
+      partition(channels[j].nodeIndex).channelsByClip[i].push_back(j);
+  }
+  return plan;
+}
+
+inline simd_float4x4 LocalMatrix(const PoseData &p)
+{
+  return p.hasMatrix ? p.matrix : MatrixFromTRS(p.translation, p.rotation, p.scale);
+}
+
+inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipData &clip,
+                              const AnimationChannelData &channel, float time,
+                              std::vector<PoseData> &pose, std::vector<float> &weights)
+{
+  if (channel.nodeIndex < 0 || channel.nodeIndex >= pose.size() || channel.samplerIndex < 0 ||
+      channel.samplerIndex >= clip.samplers.size())
+  {
+    return;
+  }
+
+  const auto &sampler = clip.samplers[channel.samplerIndex];
+  auto       &node    = pose[channel.nodeIndex];
+  switch (channel.path)
+  {
+  case AnimationPath::Weights:
+  {
+    const auto &def = asset.nodes[channel.nodeIndex];
+    for (size_t i = 0; i < def.weightCount; ++i)
+    {
+      const float w = SampleChannel(sampler, time, i, def.weightCount).x;
+      if (std::isfinite(w))
+        weights[def.weightOffset + i] = w;
+    }
+    break;
+  }
+  case AnimationPath::Translation:
+  {
+    auto value       = SampleChannel(sampler, time);
+    node.translation = simd_make_float3(value.x, value.y, value.z);
+    node.hasMatrix   = false;
+    break;
+  }
+  case AnimationPath::Rotation:
+  {
+    node.rotation  = SampleChannel<true>(sampler, time);
+    node.hasMatrix = false;
+    break;
+  }
+  case AnimationPath::Scale:
+  {
+    auto value     = SampleChannel(sampler, time);
+    node.scale     = simd_make_float3(value.x, value.y, value.z);
+    node.hasMatrix = false;
+    break;
+  }
+  }
+}
 } // namespace
 
 @interface ModelPart ()
@@ -1565,6 +1683,7 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data, const std
       asset->skins      = BuildSkins(data);
       asset->animations = BuildAnimations(data, asset->nodes);
 
+      std::vector<int> partNodes;
       std::vector<const cgltf_material *> materials;
       auto buildNode = [&](auto &&selfRef, const cgltf_node *node) -> void
       {
@@ -1746,6 +1865,8 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data, const std
                              sources:textureSources];
             if (data->lights_count)
               materials.push_back(material);
+            if (asset->skins.size() >= alloy3d::ParallelPoseThreshold)
+              partNodes.push_back(nodeIndex);
             [parts addObject:part];
             [part release];
             [texture release];
@@ -1810,6 +1931,7 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data, const std
         }
         link.resolved = !indices.empty();
       }
+      asset->posePlan = BuildPosePlan(*asset, data, partNodes);
       loaded_ = parts.count > 0;
     }
     else
@@ -2009,6 +2131,54 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data, const std
   [self updatePoseAtTime:seconds];
 }
 
+- (NSUInteger)setAnimationTime:(float)seconds jobs:(alloy3d::JobSystem &)jobs
+{
+  if (!loaded_ || !std::isfinite(seconds))
+    return 0;
+  const auto &asset = *asset_;
+  if (!asset.posePlan || animationIndex_ >= asset.animations.size())
+  {
+    [self setAnimationTime:seconds];
+    return 1;
+  }
+
+  const auto &clip = asset.animations[animationIndex_];
+  const auto  time =
+      clip.duration > 0.0f ? std::fmod(std::max(0.0f, seconds), clip.duration) : seconds;
+  auto &pose         = poseScratch_[0];
+  auto &weights      = morphScratch_[0];
+  weights            = asset.bindWeights;
+  currentTime_       = seconds;
+  casterBoundsReady_ = false;
+
+  // Hierarchies own disjoint pose, morph, local, world and part ranges.
+  // No vector resizing of shared storage or Metal encoding in a worker.
+  auto used = jobs.ParallelFor(
+      asset.posePlan->size(),
+      [&](size_t i)
+      {
+        const auto &group = (*asset.posePlan)[i];
+        for (int node : group.nodes)
+          pose[node] = asset.bindPose[node];
+        for (size_t channel : group.channelsByClip[animationIndex_])
+          SamplePoseChannel(asset, clip, clip.channels[channel], time, pose, weights);
+        for (int node : group.nodes)
+        {
+          const auto local     = LocalMatrix(pose[node]);
+          localMatrices_[node] = local;
+          const int parent     = asset.nodes[node].parent;
+          currentWorldMatrices_[node] =
+              parent == NoIndex ? local : simd_mul(currentWorldMatrices_[parent], local);
+        }
+        for (size_t index : group.parts)
+          [parts_[index] updateWithNodeWorldMatrices:currentWorldMatrices_ skins:asset.skins];
+      });
+  if (!weights.empty())
+    for (ModelPart *part in parts_)
+      [part applyMorphWeights:weights];
+  return used;
+}
+
 - (void)setAnimationBlendFrom:(NSUInteger)animationA
                         timeA:(float)timeASeconds
                            to:(NSUInteger)animationB
@@ -2122,48 +2292,7 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data, const std
     auto time = clip.duration > 0.0f ? std::fmod(std::max(0.0f, seconds), clip.duration) : seconds;
     for (const auto &channel : clip.channels)
     {
-      if (channel.nodeIndex < 0 || channel.nodeIndex >= pose.size() || channel.samplerIndex < 0 ||
-          channel.samplerIndex >= clip.samplers.size())
-      {
-        continue;
-      }
-
-      const auto &sampler = clip.samplers[channel.samplerIndex];
-      auto       &node    = pose[channel.nodeIndex];
-      switch (channel.path)
-      {
-      case AnimationPath::Weights:
-      {
-        const auto &def = asset_->nodes[channel.nodeIndex];
-        for (size_t i = 0; i < def.weightCount; ++i)
-        {
-          const float w = SampleChannel(sampler, time, i, def.weightCount).x;
-          if (std::isfinite(w))
-            weights[def.weightOffset + i] = w;
-        }
-        break;
-      }
-      case AnimationPath::Translation:
-      {
-        auto value       = SampleChannel(sampler, time);
-        node.translation = simd_make_float3(value.x, value.y, value.z);
-        node.hasMatrix   = false;
-        break;
-      }
-      case AnimationPath::Rotation:
-      {
-        node.rotation  = SampleChannel<true>(sampler, time);
-        node.hasMatrix = false;
-        break;
-      }
-      case AnimationPath::Scale:
-      {
-        auto value     = SampleChannel(sampler, time);
-        node.scale     = simd_make_float3(value.x, value.y, value.z);
-        node.hasMatrix = false;
-        break;
-      }
-      }
+      SamplePoseChannel(*asset_, clip, channel, time, pose, weights);
     }
   }
 }
@@ -2178,9 +2307,7 @@ std::vector<AnimationClipData> BuildAnimations(const cgltf_data *data, const std
   auto &localMatrices = localMatrices_;
   for (size_t i = 0; i < pose.size(); i++)
   {
-    localMatrices[i] = pose[i].hasMatrix
-                           ? pose[i].matrix
-                           : MatrixFromTRS(pose[i].translation, pose[i].rotation, pose[i].scale);
+    localMatrices[i] = LocalMatrix(pose[i]);
   }
   if (!asset_->bindWeights.empty())
     for (ModelPart *part in parts_)

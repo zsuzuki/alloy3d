@@ -74,6 +74,7 @@
 - (void)setAnimationIndex:(NSUInteger)index;
 - (BOOL)setAnimationName:(nonnull NSString *)name;
 - (void)setAnimationTime:(float)seconds;
+- (NSUInteger)setAnimationTime:(float)seconds jobs:(alloy3d::JobSystem &)jobs;
 - (void)setAnimationBlendFrom:(NSUInteger)animationA
                         timeA:(float)timeASeconds
                            to:(NSUInteger)animationB
