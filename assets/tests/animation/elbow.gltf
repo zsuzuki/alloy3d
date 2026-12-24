@@ -1,0 +1,40 @@
+{
+  "asset": {"version": "2.0"},
+  "scene": 0, "scenes": [{"nodes": [0, 1, 7, 13]}],
+  "nodes": [
+    {"mesh": 0, "skin": 0},
+    {"name": "Upper", "children": [4, 3, 5, 2],
+     "extras": {"alloy3dElbowV1": {"foreArm": "F", "elbow": "E", "armFold": "A", "foreFold": "B", "offset": 0.01}}},
+    {"name": "F", "children": [6]},
+    {"name": "E"},
+    {"name": "A"},
+    {"name": "B"},
+    {"name": "Hand", "translation": [0, 0.3, 0]},
+    {"name": "Ambiguous", "children": [8, 9, 10, 11, 12],
+     "extras": {"alloy3dElbowV1": {"foreArm": "F", "elbow": "E", "armFold": "A", "foreFold": "B", "offset": 0.01}}},
+    {"name": "F"},
+    {"name": "E"},
+    {"name": "A"},
+    {"name": "B"},
+    {"name": "E"},
+    {"name": "Soft", "children": [14, 15, 16, 17],
+     "extras": {"alloy3dElbowV1": {"foreArm": "F", "elbow": "E", "armFold": "A", "foreFold": "B", "offset": 0.0048, "deepFlex": 1}}},
+    {"name": "F"},
+    {"name": "E"},
+    {"name": "A"},
+    {"name": "B"}
+  ],
+  "skins": [{"joints": [3, 4, 5], "skeleton": 1}],
+  "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2}}]}],
+  "accessors": [
+    {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [-0.1, 0, 0], "max": [0.1, 0.3, 0]},
+    {"bufferView": 1, "componentType": 5121, "count": 3, "type": "VEC4"},
+    {"bufferView": 2, "componentType": 5121, "count": 3, "type": "VEC4", "normalized": true}
+  ],
+  "bufferViews": [
+    {"buffer": 0, "byteLength": 36},
+    {"buffer": 0, "byteOffset": 36, "byteLength": 12},
+    {"buffer": 0, "byteOffset": 48, "byteLength": 12}
+  ],
+  "buffers": [{"byteLength": 60, "uri": "data:application/octet-stream;base64,zczMvQAAAAAAAAAAzczMPQAAAAAAAAAAAAAAAJqZmT4AAAAAAAAAAAEAAAACAAAA/wAAAP8AAAD/AAAA"}]
+}

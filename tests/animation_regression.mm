@@ -320,6 +320,92 @@ static void RenderPoses(MetalModel *model, id<MTLDevice> device, id<MTLLibrary> 
   [view release];
 }
 
+static void VerifyElbow(id<MTLDevice> device, const std::filesystem::path &root,
+                        bool requireNoAlloc)
+{
+  auto path  = root / "elbow.gltf";
+  auto model = [[MetalModel alloc] initWithFile:@(path.c_str()) device:device];
+  Check(model.loaded && model.parts.count == 1, "elbow fixture missing");
+  auto read = [&](size_t index)
+  {
+    simd_float4x4 pose;
+    Check([model rigTransformAtIndex:index transform:&pose], "missing elbow fixture node");
+    return pose;
+  };
+  const auto     identity = matrix_identity_float4x4;
+  constexpr auto rad      = std::numbers::pi_v<float> / 180;
+  auto           rotate   = [](float angle, simd_float3 axis)
+  { return simd_matrix4x4(simd_quaternion(angle, axis)); };
+  const auto arm      = simd_mul(Translation(simd_make_float3(.3f, .5f, .7f)),
+                                 rotate(27 * rad, simd_make_float3(0, 0, 1)));
+  const auto bend     = rotate(120 * rad, simd_make_float3(1, 0, 0));
+  const auto halfBend = rotate(60 * rad, simd_make_float3(1, 0, 0));
+  const auto fore     = simd_mul(arm, bend);
+  using Override      = alloy3d::RigPoseOverride;
+  std::array batch{Override{2, fore}, Override{1, arm}, Override{8, bend}};
+  Check([model applyRigPoseOverrides:batch], "elbow override rejected");
+  MatrixEqual(read(3), simd_mul(arm, halfBend));
+  MatrixEqual(read(6), simd_mul(fore, Translation(simd_make_float3(0, .3f, 0))));
+  for (size_t i : {9, 10, 11, 12})
+    MatrixEqual(read(i), identity); // Ambiguous sibling name disables only that binding.
+  auto joints = [model.parts[0] jointMatrixBufferForPage:0];
+  Check(joints.length >= 3 * sizeof(simd_float4x4), "missing driven skin");
+  for (int i : {3, 4, 5})
+  {
+    MatrixEqual(static_cast<const simd_float4x4 *>(joints.contents)[i - 3], read(i));
+    if (i == 3)
+      continue;
+    auto fold = i == 4 ? identity : bend;
+    fold.columns[0] *= 1.035f;
+    fold.columns[2] *= 1.412f / std::sqrt(3.f);
+    fold.columns[3] = simd_mul(halfBend, simd_make_float4(0, 0, .01f, 1));
+    MatrixEqual(read(i), simd_mul(arm, fold));
+  }
+  std::swap(batch[0], batch[1]);
+  batch[2]         = {4, identity};
+  allocations      = 0;
+  countAllocations = true;
+  bool accepted    = [model applyRigPoseOverrides:batch];
+  countAllocations = false;
+  Check(accepted && (!requireNoAlloc || !allocations), "elbow override failed or allocated");
+  MatrixEqual(read(3), simd_mul(arm, halfBend));
+  MatrixEqual(read(4), identity); // Explicit helper wins.
+  batch[0] = {2, rotate(90 * rad, simd_make_float3(0, 1, 0))};
+  Check([model applyRigPoseOverrides:std::span(batch).first(1)], "twist rejected");
+  MatrixEqual(read(3), rotate(45 * rad, simd_make_float3(0, 1, 0)));
+  MatrixEqual(read(4), identity);
+  MatrixEqual(read(5), identity);
+  batch[0].transform.columns[1] = simd_make_float4(0);
+  Check([model applyRigPoseOverrides:std::span(batch).first(1)], "singular override rejected");
+  MatrixEqual(read(3), identity);
+  // At 100 degrees the opt-in profile still has the original offset, then
+  // reaches half and full strength at 110 and 120. The elbow pivot never moves.
+  for (float degrees : {100.f, 110.f, 120.f})
+  {
+    float deep = (degrees - 100) / 20;
+    auto half = rotate(.5f * degrees * rad, simd_make_float3(1, 0, 0));
+    Override edit{14, rotate(degrees * rad, simd_make_float3(1, 0, 0))};
+    Check([model applyRigPoseOverrides:{&edit, 1}], "deep flexion rejected");
+    MatrixEqual(read(15), half);
+    for (int i : {16, 17})
+    {
+      auto delta = simd_make_float4(0, (i == 16 ? -.003f : .003f) * deep,
+                                    .0048f + .030f * deep, 1);
+      auto fold = read(i);
+      Check(simd_length(fold.columns[3] - simd_mul(half, delta)) < 1.e-6f,
+            "deep flexion offset");
+      if (degrees == 120)
+        Check(std::abs(simd_length(fold.columns[0]) - 1.11f) < 1.e-5f &&
+                  std::abs(simd_length(fold.columns[1]) - .65f) < 1.e-5f &&
+                  std::abs(simd_length(fold.columns[2]) - (1.412f / std::sqrt(3.f) - .204f)) < 1.e-5f,
+              "deep flexion scale");
+    }
+  }
+  Check([model applyRigPoseOverrides:{}], "elbow reset failed");
+  MatrixEqual(read(2), identity);
+  [model release];
+}
+
 static void VerifyOverrides(MetalModel *model, int count, bool requireNoAlloc)
 {
   using Override = alloy3d::RigPoseOverride;
@@ -457,6 +543,7 @@ int main(int argc, char **argv)
                               error:&error];
       Check(library != nil, "shader library missing");
       VerifyCurves(device, argv[1]);
+      VerifyElbow(device, argv[1], requireNoAlloc);
       for (int count : {25, 100, 200})
       {
         auto path  = std::filesystem::path(argv[1]) / ("rig_" + std::to_string(count) + ".glb");

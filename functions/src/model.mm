@@ -22,6 +22,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numbers>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -219,6 +220,12 @@ struct NodeData
   size_t      weightOffset = 0, weightCount = 0;
 };
 
+struct ElbowDriver
+{
+  int   arm, foreArm, elbow, armFold, foreFold;
+  float offset, deepFlex;
+};
+
 struct SkinData
 {
   std::vector<int>           joints;
@@ -274,6 +281,7 @@ struct ModelAssetData
   std::vector<NodeData>          nodes;
   std::vector<int>               transformOrder;
   std::vector<PoseData>          bindPose;
+  std::vector<ElbowDriver>       elbows;
   std::vector<float>             bindWeights;
   std::vector<SkinData>          skins;
   std::vector<AnimationClipData> animations;
@@ -742,6 +750,72 @@ simd_float4 SampleChannel(const AnimationSamplerData &sampler, float time,
   return valueAt(i0) + (valueAt(i1) - valueAt(i0)) * t;
 }
 
+// Resolve local sibling names only once. A malformed binding never changes a pose.
+std::vector<ElbowDriver> BuildElbowDrivers(const cgltf_data *data)
+{
+  std::vector<ElbowDriver> drivers;
+  for (size_t i = 0; i < data->nodes_count; ++i)
+  {
+    const auto &arm = data->nodes[i];
+    if (!arm.extras.data || arm.children_count < 4)
+      continue;
+    NSData *bytes = [NSData dataWithBytes:arm.extras.data length:std::strlen(arm.extras.data)];
+    NSDictionary *extras = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nullptr];
+    if (![extras isKindOfClass:NSDictionary.class])
+      continue;
+    NSDictionary *spec = extras[@"alloy3dElbowV1"];
+    if (![spec isKindOfClass:NSDictionary.class])
+      continue;
+    NSNumber *offset = spec[@"offset"];
+    if (![offset isKindOfClass:NSNumber.class] ||
+        CFGetTypeID((CFTypeRef)offset) == CFBooleanGetTypeID() ||
+        !std::isfinite(offset.floatValue) || offset.floatValue < 0)
+      continue;
+
+    // The deep-flex correction is opt-in. Preserve the previous profile when absent.
+    NSNumber *amount = spec[@"deepFlex"];
+    float deepFlex = 0;
+    if ([amount isKindOfClass:NSNumber.class] &&
+        CFGetTypeID((CFTypeRef)amount) != CFBooleanGetTypeID() &&
+        amount.floatValue >= 0 && amount.floatValue <= 1)
+      deepFlex = amount.floatValue;
+
+    std::array<int, 4> children;
+    size_t             count = 0;
+    for (NSString *key in @[ @"foreArm", @"elbow", @"armFold", @"foreFold" ])
+    {
+      NSString *name = spec[key];
+      if (![name isKindOfClass:NSString.class] || !name.length)
+        break;
+      const cgltf_node *child = nullptr;
+      for (size_t n = 0; n < arm.children_count; ++n)
+      {
+        auto candidate = arm.children[n];
+        if (!candidate->name || ![name isEqualToString:@(candidate->name)])
+          continue;
+        if (child) // Ambiguous among these siblings.
+        {
+          child = nullptr;
+          break;
+        }
+        child = candidate;
+      }
+      // Helpers are leaves, so the post-pass cannot invalidate descendants.
+      if (!child || child->has_matrix || (count && child->children_count))
+        break;
+      const int index = NodeIndex(data, child);
+      if (index == NoIndex ||
+          std::find(children.begin(), children.begin() + count, index) != children.begin() + count)
+        break;
+      children[count++] = index;
+    }
+    if (count == children.size())
+      drivers.push_back(
+          {int(i), children[0], children[1], children[2], children[3], offset.floatValue, deepFlex});
+  }
+  return drivers;
+}
+
 std::vector<NodeData> BuildNodes(const cgltf_data *data, std::vector<PoseData> &bindPose,
                                  std::vector<float> &bindWeights)
 {
@@ -995,6 +1069,90 @@ std::unique_ptr<PosePlan> BuildPosePlan(const ModelAssetData &asset, const cgltf
 inline simd_float4x4 LocalMatrix(const PoseData &p)
 {
   return p.hasMatrix ? p.matrix : MatrixFromTRS(p.translation, p.rotation, p.scale);
+}
+
+// Evaluate after all absolute overrides, before skinning. Always start from the bind pose:
+// the sampled helpers may already contain a baked correction for a different bend.
+void DriveElbow(const ElbowDriver &d, const std::vector<PoseData> &bind,
+                const std::vector<uint8_t> &overridden, std::vector<simd_float4x4> &world)
+{
+  if (!overridden[d.foreArm])
+    return;
+  auto linear = [](const simd_float4x4 &m)
+  { return simd_matrix(m.columns[0].xyz, m.columns[1].xyz, m.columns[2].xyz); };
+  auto  arm = linear(world[d.arm]);
+  float det = simd_determinant(arm);
+  if (!std::isfinite(det) || det == 0)
+    return;
+  auto local = simd_mul(simd_inverse(arm), linear(world[d.foreArm]));
+  for (auto &column : local.columns)
+  {
+    float length = simd_length(column);
+    if (!std::isfinite(length) || length < 1.e-7f)
+      return;
+    column /= length;
+  }
+  if (!(simd_determinant(local) > .99999f)) // Skip reflected or sheared local frames.
+    return;
+
+  auto rest = [&](int index) { return simd_quaternion(NormalizeQuat(bind[index].rotation)); };
+  auto fore = rest(d.foreArm);
+  auto q    = simd_mul(simd_conjugate(fore), simd_quaternion(local));
+  if (q.vector.w < 0)
+    q.vector = -q.vector;
+  // Remove local Y twist. Use the half bend angle in radians for the profile.
+  float norm = std::hypot(q.vector.y, q.vector.w);
+  if (!(norm > 1.e-6f)) // Swing/twist decomposition is undefined at 180 degrees.
+    return;
+  auto  twist     = simd_quaternion(0.f, q.vector.y / norm, 0.f, q.vector.w / norm);
+  auto  swing     = simd_mul(q, simd_conjugate(twist));
+  auto  halfSwing = simd_normalize(simd_quaternion(swing.vector + simd_make_float4(0, 0, 0, 1)));
+  float a         = std::atan2(simd_length(swing.vector.xyz), norm);
+  auto  smooth    = [a](float lo, float hi)
+  {
+    float t = std::clamp((a - lo) / (hi - lo), 0.f, 1.f);
+    return t * t * (3 - 2 * t);
+  };
+  if (!overridden[d.elbow])
+  {
+    float roll     = 2 * std::atan2(q.vector.y, q.vector.w) * (.5f - .28f * smooth(.06f, .58f));
+    auto  rotate   = simd_mul(halfSwing, simd_quaternion(roll, simd_make_float3(0, 1, 0)));
+    auto &e        = bind[d.elbow];
+    auto  pose     = MatrixFromTRS(e.translation, simd_mul(rest(d.elbow), rotate).vector, e.scale);
+    world[d.elbow] = simd_mul(world[d.arm], pose);
+  }
+
+  // Compress the inner crease, relaxing it again at deep flexion. Both sides
+  // share the displacement, but only the forearm fold takes the full swing.
+  float push  = smooth(.18f, .80f);
+  float y     = 1 - .113f * push * (1 - smooth(.80f, .975f));
+  float z     = std::min(1 + .164f * push * (1 - smooth(.80f, .965f)),
+                         y * 1.412f / std::max(.01f, std::tan(std::min(a, 1.1f))));
+  // The profile uses half angles. Shorten the fold as its tip advances so
+  // the rest of the forearm keeps its volume. Only helper joints are affected.
+  constexpr float rad = std::numbers::pi_v<float> / 180;
+  const float deep = d.deepFlex * smooth(50 * rad, 60 * rad);
+  const float lift = d.offset * (6.25f * deep);
+  // Retain lateral volume at the transition to the twisted forearm.
+  auto scale = simd_make_float3(1 + .035f * push + .075f * deep, y - .35f * deep, z - .204f * deep);
+  auto  toArm = [fore](simd_quatf r) { return simd_mul(simd_mul(fore, r), simd_conjugate(fore)); };
+  auto  halfInArm = toArm(halfSwing);
+  // A small separation along the tangent keeps the two sides of the crease distinct.
+  auto tangent = simd_act(simd_mul(fore, halfSwing), simd_make_float3(0, .1f * lift, 0));
+  for (int index : {d.armFold, d.foreFold})
+  {
+    if (overridden[index])
+      continue;
+    auto &b           = bind[index];
+    auto  rotation    = rest(index);
+    auto  normal      = simd_act(rotation, simd_make_float3(0, 0, d.offset * push + lift));
+    auto  translation = b.translation + simd_act(halfInArm, normal);
+    translation += index == d.foreFold ? tangent : -tangent;
+    if (index == d.foreFold)
+      rotation = simd_mul(toArm(swing), rotation);
+    world[index] =
+        simd_mul(world[d.arm], MatrixFromTRS(translation, rotation.vector, b.scale * scale));
+  }
 }
 
 inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipData &clip,
@@ -1674,6 +1832,7 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
       TextureSources textureSources(path);
       asset->nodes          = BuildNodes(data, asset->bindPose, asset->bindWeights);
       asset->transformOrder = BuildTransformOrder(asset->nodes);
+      asset->elbows         = BuildElbowDrivers(data);
       // Allocate both blend poses and matrix workspace once at model load.
       for (auto &pose : poseScratch_)
         pose.resize(asset_->nodes.size());
@@ -2354,6 +2513,10 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
     worldMatrices[index] = parent == NoIndex ? localMatrices[index]
                                              : simd_mul(worldMatrices[parent], localMatrices[index]);
   }
+
+  if (!overrides.empty())
+    for (const auto &elbow : asset_->elbows)
+      DriveElbow(elbow, asset_->bindPose, overridden_, worldMatrices);
 
   casterBoundsReady_ = false;
   for (ModelPart *part in parts_)

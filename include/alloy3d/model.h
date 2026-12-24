@@ -77,6 +77,8 @@ public:
   virtual bool RigTransform(std::size_t index, simd_float4x4 &transform) const = 0;
   // Replace the previous correction of the sampled/blended pose. Unspecified
   // children retain their animation-local transform and follow corrected parents.
+  // On arms tagged with extras.alloy3dElbowV1, overriding the forearm also
+  // drives its three helper joints. Explicit helper overrides take precedence.
   // Empty input restores the sampled pose; the next animation update also clears
   // corrections. Changes are per instance and affect skinning, bounds and shadows.
   // Invalid indices, duplicate nodes or non-finite/non-affine matrices reject the
