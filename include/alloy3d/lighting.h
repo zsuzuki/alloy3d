@@ -72,6 +72,7 @@ struct LightStats3D
   float  effectiveCellSize = 0;
   size_t shadowedLights = 0, updatedShadowFaces = 0, pointShadowDraws = 0;
   size_t distanceCulledLights = 0, fadingLights = 0, distanceCulledCasters = 0;
+  bool directionalShadowReused = false;
 };
 
 inline constexpr size_t MaxPunctualLights3D = 64;
@@ -170,6 +171,16 @@ struct DirectionalLight3D
   float       diffuse   = .85f;
 };
 
+// World-space scalar casters avoid camera-dependent rounding. Cached mode
+// skips the entire pass when eligible; immediate geometry, wind, instance
+// batches and camera-distance cutoffs conservatively force a redraw.
+enum class DirectionalShadowMode3D
+{
+  Standard,
+  WorldSpace,
+  CachedWorldSpace
+};
+
 struct DirectionalShadow3D
 {
   bool enabled = false;
@@ -183,5 +194,6 @@ struct DirectionalShadow3D
   float slopeScale   = 2.0f;
   float filterRadius = 0;     // 0: hardware PCF; (0,4]: 3x3 PCF radius in texels.
   bool  stabilize    = false; // Snap light-space center to the shadow texel grid.
+  DirectionalShadowMode3D mode = DirectionalShadowMode3D::Standard;
 };
 } // namespace alloy3d

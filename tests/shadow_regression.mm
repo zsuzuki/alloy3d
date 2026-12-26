@@ -21,6 +21,137 @@ static void Model(Draw3D *draw, MetalModel *model, float x = -.3f, float z = 1, 
             scale:{scale, scale, scale}
             color:{1, 1, 1, alpha}];
 }
+static void TestDirectionalCache(Harness &h, const std::filesystem::path &root)
+{
+  using Mode    = alloy3d::DirectionalShadowMode3D;
+  auto caster   = h.Load(root / "single_sided.glb");
+  auto animated = h.Load(root / "animated_caster.glb");
+  auto mask     = h.Load(root / "mask_checker.glb");
+  [h.draw setModelLighting:alloy3d::ModelLighting3D{}];
+  [h.draw setShadowCulling:true];
+  alloy3d::CameraData camera;
+  camera.buildModelView({0, 0, 5}, {0, 0, 0}, {0, 1, 0});
+  camera.buildOrthographic(4, 1, .1, 20);
+  alloy3d::DirectionalShadow3D shadow;
+  shadow.enabled    = true;
+  shadow.resolution = 256;
+  shadow.bounds     = {{-2, -2, -.2f}, {2, 2, 2}};
+  alloy3d::DirectionalLight3D light{{.8f, 0, -1}, {1, 1, 1}, .2f, .8f};
+  auto                        submit = [&](MetalModel *item, float x)
+  {
+    [h.draw setModelVisibility:(alloy3d::ModelVisibility3D{true, false})];
+    Model(h.draw, caster, 0, 0, 4);
+    [h.draw setModelVisibility:(alloy3d::ModelVisibility3D{false, true})];
+    if (item)
+      Model(h.draw, item, x);
+    [h.draw setModelVisibility:alloy3d::ModelVisibility3D{}];
+  };
+  auto run = [&](MetalModel *item, bool hit, float x = -.3f)
+  {
+    [h.draw setDirectionalLight:light];
+    [h.draw setDirectionalShadow:shadow];
+    auto pixels = h.Run(camera, [&] { submit(item, x); });
+    Check([h.draw lightStats].directionalShadowReused == hit, "wrong directional cache state");
+    if (hit)
+      Check([h.draw shadowDrawCallCount] == 0, "cached map still rendered");
+    return pixels;
+  };
+  shadow.mode  = Mode::WorldSpace;
+  const auto a = run(caster, false), b = run(caster, false, .3f), empty = run(nil, false);
+  Check(a != b && a != empty && b != empty, "shadow reference lacks contrast");
+  shadow.mode = Mode::CachedWorldSpace;
+  // Change the producer with older readers still in flight on the same queue.
+  for (int i = 0; i < 12; ++i)
+  {
+    const int slot = i % 3;
+    if (i >= 3)
+      Check(h.Read(slot) == ((i - 3) / 2 % 2 ? b : a), "in-flight cached depth overwritten");
+    h.Begin(slot);
+    [h.draw setDirectionalShadow:shadow];
+    submit(caster, i / 2 % 2 ? .3f : -.3f);
+    h.Encode(slot, camera);
+    Check([h.draw lightStats].directionalShadowReused == bool(i % 2),
+          "cache lost alternating updates");
+    [h.commands[slot] commit];
+  }
+  for (int i = 9; i < 12; ++i)
+    Check(h.Read(i % 3) == (i / 2 % 2 ? b : a), "wrong final cached depth");
+  Check([h.draw memoryStats].shadowMapBytes == 4 + 256 * 256 * 4, "cached depth duplicated");
+  Check(run(nil, false) == empty && run(nil, true) == empty && run(caster, false) == a,
+        "removing or restoring a shadow caster failed");
+  auto cameraA = camera;
+  camera.buildModelView({.7f, .5f, 4}, {0, 0, 0}, {0, 1, 0});
+  auto moved  = run(caster, true);
+  shadow.mode = Mode::WorldSpace;
+  Check(run(caster, false) == moved, "camera motion changed cached shadow");
+  camera      = cameraA;
+  shadow.mode = Mode::CachedWorldSpace;
+  run(caster, false);
+  shadow.depthBias    = .003f;
+  shadow.filterRadius = 1;
+  run(caster, true); // Receiver-only settings.
+  shadow.slopeScale = 1;
+  run(caster, false);
+  light.direction.x = -.8f;
+  run(caster, false);
+  shadow.bounds.max.x = 3;
+  run(caster, false);
+  shadow.resolution = 128;
+  run(caster, false);
+  run(mask, false);
+  run(mask, true);
+  [h.draw setModelTextureTransform:(alloy3d::ModelTextureTransform3D{{1, 1}, {.2f, 0}})];
+  run(mask, false);
+  [h.draw setModelTextureTransform:alloy3d::ModelTextureTransform3D{}];
+  [h.draw setModelCoverage:{0, .5f}];
+  run(mask, false);
+  [h.draw setModelCoverage:{0, 1}];
+  run(mask, false);
+  [animated setAnimationIndex:0];
+  [animated setAnimationTime:0];
+  run(animated, false);
+  run(animated, true);
+  [animated setAnimationTime:1];
+  run(animated, false);
+  run(animated, true);
+  [h.draw releaseUnusedMemory];
+  run(animated, false);
+  [h.draw setModelWind:(alloy3d::ModelWind3D{.1f})];
+  run(caster, false);
+  run(caster, false);
+  [h.draw setModelWind:alloy3d::ModelWind3D{}];
+  for (int i = 0; i < 2; ++i)
+  {
+    h.Run(camera,
+          [&]
+          {
+            Instance instance{};
+            [h.draw drawModelInstances:caster instances:std::span(&instance, 1)];
+          });
+    Check(![h.draw lightStats].directionalShadowReused && [h.draw shadowDrawCallCount],
+          "cached a view-dependent instance");
+    h.Run(camera, [&] { Quad(h.draw, 0, 0); });
+    Check(![h.draw lightStats].directionalShadowReused && [h.draw shadowDrawCallCount],
+          "cached immediate triangles");
+  }
+  run(caster, false);
+  run(caster, true);
+  alloy3d::ModelLighting3D range;
+  range.shadowCasterDistance = 10;
+  [h.draw setModelLighting:range];
+  run(caster, false);
+  run(caster, false);
+  [h.draw setModelLighting:alloy3d::ModelLighting3D{}];
+  run(caster, false);
+  shadow.enabled = false;
+  run(caster, false);
+  shadow.enabled = true;
+  run(caster, false);
+  [caster release];
+  [animated release];
+  [mask release];
+}
+
 static void TestCasterRange(Harness &h, const std::filesystem::path &root)
 {
   auto                model = h.Load(root / "single_sided.glb");
@@ -565,6 +696,7 @@ int main(int argc, char **argv)
         Test(h, argv[2]);
         TestSunlight(h, argv[2]);
         TestCasterRange(h, argv[2]);
+        TestDirectionalCache(h, argv[2]);
       }
       [device release];
       return 0;

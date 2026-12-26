@@ -40,10 +40,16 @@ with tempfile.TemporaryDirectory() as tmp:
     full = run('--no-cull')
     merged = run('--merged', fixture)
     shadow = run('--shadows')
+    world = run('--world-shadows')
+    cached = run('--cache-shadows')
     for i, row in enumerate(split):
         assert row['placements'] == '2' and row['draws'] == '1' and full[i]['draws'] == '2'
         assert row['pixel_hash'] == full[i]['pixel_hash'] == merged[i]['pixel_hash']
         assert row['shadow_draws'] == '0' and shadow[i]['shadow_draws'] == '1'
+        assert world[i]['pixel_hash'] == cached[i]['pixel_hash']
+        assert world[i]['shadow_draws'] == '1' and cached[i]['shadow_draws'] == '0'
+        assert cached[i]['shadow_reused_frames'] == '2' and world[i]['shadow_reused_frames'] == '0'
+        assert int(cached[i]['shadow_bytes']) == 2048 ** 2 * 4 + 4
         assert (root / 'images' / (row['view'] + '.bgra')).stat().st_size == 1440 * 900 * 4
     run('--capture', captures, failure='already exists')
     run('--merged', fixture, '--shadows', failure='split export')

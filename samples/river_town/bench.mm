@@ -21,9 +21,10 @@ struct Placement
 
 struct Options
 {
-  unsigned frames = 60;
-  bool     cull = true, shadows = false;
-  Path     merged, capture;
+  unsigned                         frames = 60;
+  bool                             cull = true, shadows = false;
+  alloy3d::DirectionalShadowMode3D shadowMode = alloy3d::DirectionalShadowMode3D::Standard;
+  Path                             merged, capture;
 };
 
 float Number(id value)
@@ -91,6 +92,7 @@ void Measure(Harness &h, const std::vector<Placement> &scene, const Options &opt
   constexpr unsigned  warmup = 10;
   const unsigned      total  = warmup + opt.frames;
   std::vector<double> submit, encode, gpu;
+  unsigned            reused  = 0;
   auto                collect = [&](unsigned frame)
   {
     auto cmd = h.commands[frame % 3];
@@ -123,6 +125,7 @@ void Measure(Harness &h, const std::vector<Placement> &scene, const Options &opt
       [h.commands[slot] commit];
       if (frame >= warmup)
       {
+        reused += [h.draw lightStats].directionalShadowReused;
         submit.push_back(std::chrono::duration<double, std::milli>(queued - start).count());
         encode.push_back(std::chrono::duration<double, std::milli>(encoded - queued).count());
       }
@@ -155,7 +158,7 @@ void Measure(Harness &h, const std::vector<Placement> &scene, const Options &opt
             << median(submit) << ',' << median(encode) << ',' << gpu.size() << ',';
   if (!gpu.empty())
     std::cout << median(gpu);
-  std::cout << ',' << hash << '\n';
+  std::cout << ',' << hash << ',' << reused << ',' << [h.draw memoryStats].shadowMapBytes << '\n';
 }
 
 void Run(id<MTLDevice> device, const char *shader, const Path &manifest, const Options &opt)
@@ -178,6 +181,7 @@ void Run(id<MTLDevice> device, const char *shader, const Path &manifest, const O
   if (opt.shadows)
   {
     alloy3d::DirectionalShadow3D shadow;
+    shadow.mode       = opt.shadowMode;
     shadow.enabled    = true;
     shadow.resolution = 2048;
     shadow.bounds     = {{-65, -5, -65}, {65, 32, 65}};
@@ -187,7 +191,7 @@ void Run(id<MTLDevice> device, const char *shader, const Path &manifest, const O
   if (!opt.capture.empty())
     Check(std::filesystem::create_directory(opt.capture), "snapshot directory already exists");
   std::cout << "mode,view,cull,shadows,placements,draws,shadow_draws,frames,submit_ms,encode_ms,"
-               "gpu_samples,gpu_ms,pixel_hash\n";
+               "gpu_samples,gpu_ms,pixel_hash,shadow_reused_frames,shadow_bytes\n";
   for (NSString *name in [views.allKeys sortedArrayUsingSelector:@selector(compare:)])
     @autoreleasepool
     {
@@ -210,7 +214,8 @@ int main(int argc, char **argv)
     try
     {
       Check(argc >= 3,
-            "usage: alloy3d_town_bench shaders town.json [--merged file.glb | --shadows] "
+            "usage: alloy3d_town_bench shaders town.json [--merged file.glb | --shadows | "
+            "--world-shadows | --cache-shadows] "
             "[--no-cull] [--frames N] [--capture new-directory]");
       Options opt;
       for (int i = 3; i < argc; ++i)
@@ -220,8 +225,15 @@ int main(int argc, char **argv)
           opt.merged = argv[++i];
         else if (flag == "--capture" && i + 1 < argc)
           opt.capture = argv[++i];
-        else if (flag == "--shadows")
+        else if (flag == "--shadows" || flag == "--world-shadows" || flag == "--cache-shadows")
+        {
+          Check(!opt.shadows, "choose one directional shadow mode");
           opt.shadows = true;
+          if (flag == "--world-shadows")
+            opt.shadowMode = alloy3d::DirectionalShadowMode3D::WorldSpace;
+          if (flag == "--cache-shadows")
+            opt.shadowMode = alloy3d::DirectionalShadowMode3D::CachedWorldSpace;
+        }
         else if (flag == "--no-cull")
           opt.cull = false;
         else if (flag == "--frames" && i + 1 < argc)

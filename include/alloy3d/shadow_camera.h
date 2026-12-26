@@ -15,6 +15,10 @@ inline CameraData BuildDirectionalShadowCamera3D(const DirectionalShadow3D &sett
     throw std::invalid_argument("Alloy3D shadow light direction must be finite and nonzero");
   wide      = simd_normalize(wide);
   direction = simd_make_float3(wide.x, wide.y, wide.z);
+  if (settings.mode != DirectionalShadowMode3D::Standard &&
+      settings.mode != DirectionalShadowMode3D::WorldSpace &&
+      settings.mode != DirectionalShadowMode3D::CachedWorldSpace)
+    throw std::invalid_argument("Alloy3D invalid directional shadow mode");
   if (!settings.bounds.isValid() || settings.resolution < 64 || settings.resolution > 4096 ||
       !std::isfinite(settings.depthBias) || settings.depthBias < 0 || settings.depthBias > .1f ||
       !std::isfinite(settings.slopeScale) || settings.slopeScale < 0 || settings.slopeScale > 8 ||

@@ -22,6 +22,7 @@
 #include <alloy3d/visibility.h>
 #include <arm_neon.h>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -278,6 +279,114 @@ struct TransparentPart
 
 int ClampSegments(int value, int minValue) { return value < minValue ? minValue : value; }
 
+// Compare ordered shadow inputs, not object addresses or approximate bounds.
+// A single map is read/written only by the renderer's ordered GPU queue.
+class DirectionalShadowCache
+{
+  struct Caster
+  {
+    simd_float3 position, rotation, scale;
+    simd_float4 uv;
+    simd_float2 coverage;
+    uint32_t    anisotropy;
+    size_t      parts;
+    bool        operator==(const Caster &b) const
+    {
+      return parts == b.parts && anisotropy == b.anisotropy && simd_all(position == b.position) &&
+             simd_all(rotation == b.rotation) && simd_all(scale == b.scale) &&
+             simd_all(uv == b.uv) && simd_all(coverage == b.coverage);
+    }
+  };
+  std::vector<Caster>               casters_;
+  std::vector<uint64_t>             revisions_;
+  simd_float4x4                     projection_{};
+  float                             slope_   = 0;
+  bool                              culling_ = false;
+  std::shared_ptr<std::atomic_bool> valid_;
+
+public:
+  void invalidate() { valid_.reset(); }
+  void clear()
+  {
+    invalidate();
+    std::vector<Caster>().swap(casters_);
+    std::vector<uint64_t>().swap(revisions_);
+  }
+
+  bool matches(const std::vector<DrawModel3D> &draws, const simd_float4x4 &projection, float slope,
+               bool culling)
+  {
+    auto   previous = std::move(valid_);
+    bool   same     = previous && previous->load() && simd_equal(projection_, projection) &&
+                      slope_ == slope && culling_ == culling;
+    size_t count = 0, parts = 0;
+    for (const auto &draw : draws)
+    {
+      if (!draw.visibility.castShadow || draw.visibility.background ||
+          (!draw.instanceCount && draw.color.w < 1))
+        continue;
+      // Instance uniforms currently include the view matrix. Never reuse their
+      // depth after a camera change, nor assume wind-deformed vertices are static.
+      if (draw.instanceCount || draw.wind.strength > 0)
+        return false;
+      Caster key{draw.position,
+                 draw.rotation,
+                 draw.scale,
+                 simd_make_float4(draw.textureTransform.scale, draw.textureTransform.offset),
+                 draw.coverage,
+                 draw.maxAnisotropy,
+                 draw.model.parts.count};
+      if (count == casters_.size())
+      {
+        same = false;
+        casters_.push_back(key);
+      }
+      else if (!(casters_[count] == key))
+      {
+        same            = false;
+        casters_[count] = key;
+      }
+      ++count;
+      for (ModelPart *part in draw.model.parts)
+      {
+        const auto revision = part.shadowRevision;
+        if (parts == revisions_.size())
+        {
+          same = false;
+          revisions_.push_back(revision);
+        }
+        else if (revision != revisions_[parts])
+        {
+          same              = false;
+          revisions_[parts] = revision;
+        }
+        ++parts;
+      }
+    }
+    same &= count == casters_.size() && parts == revisions_.size();
+    casters_.resize(count);
+    revisions_.resize(parts);
+    projection_ = projection;
+    slope_      = slope;
+    culling_    = culling;
+    valid_      = same ? std::move(previous) : std::make_shared<std::atomic_bool>(false);
+    return same;
+  }
+
+  void encoded(id<MTLCommandBuffer> commands)
+  {
+    if (!valid_)
+      return;
+    // A failed producer must not validate this map, or invalidate a later one.
+    auto valid = valid_;
+    valid->store(true);
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+      if (buffer.status != MTLCommandBufferStatusCompleted)
+        valid->store(false);
+    }];
+  }
+};
+
 void BuildBasis(simd_float3 axis, simd_float3 &basisX, simd_float3 &basisZ)
 {
   auto helper = std::fabs(axis.y) < 0.95f ? simd_make_float3(0.0f, 1.0f, 0.0f)
@@ -467,6 +576,8 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   alloy3d::HeightFog3D         heightFogSettings_;
   float                        fogInverseRange_;
   id<MTLTexture>               shadowMaps_[3];
+  NSUInteger                   shadowPage_;
+  DirectionalShadowCache       directionalCache_;
   id<MTLTexture>               shadowFallback_;
   id<MTLRenderPipelineState>   opaqueInstanceShadow_;
   id<MTLRenderPipelineState>   shadowPipelines_[3]; // primitive, model, instanced model
@@ -1553,6 +1664,8 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
 {
   alloy3d::BuildDirectionalShadowCamera3D(
       settings, lightDirection_); // validate before changing live settings
+  if (shadowSettings_.mode != settings.mode || (!settings.enabled && shadowSettings_.enabled))
+    directionalCache_.clear();
   shadowSettings_ = settings;
 }
 
@@ -1583,7 +1696,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
                        lightColor_ * diffuseIntensity_,
                        lightViewProjection_,
                        simd_float4{shadowReady_ ? 1.f : 0.f, shadowSettings_.depthBias, 0, 0},
-                       shadowReady_ ? shadowMaps_[pageIndex_] : shadowFallback_);
+                       shadowReady_ ? shadowMaps_[shadowPage_] : shadowFallback_);
 }
 - (void)setPlanarReflection:(const alloy3d::PlanarReflection3D &)s
 {
@@ -1967,7 +2080,9 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   [self preparePointShadows:commands camera:camera];
   if (!shadowSettings_.enabled)
     return;
-  auto &map = shadowMaps_[pageIndex_];
+  const bool cached = shadowSettings_.mode == alloy3d::DirectionalShadowMode3D::CachedWorldSpace;
+  shadowPage_ = cached ? 0 : pageIndex_;
+  auto &map = shadowMaps_[shadowPage_];
   if (!map || map.width != shadowSettings_.resolution)
   {
     auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
@@ -1979,12 +2094,22 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
     auto replacement = [device_ newTextureWithDescriptor:desc];
     if (!replacement)
       throw std::bad_alloc();
+    directionalCache_.invalidate();
     [map release];
     map = replacement;
   }
   auto lightCamera = alloy3d::BuildDirectionalShadowCamera3D(shadowSettings_, lightDirection_);
   lightViewProjection_ =
       simd_mul(lightCamera.getProjectionMatrix(), lightCamera.getModelViewMatrix());
+  if (!cached || nbPlanes_ || modelLighting_.shadowCasterDistance > 0)
+    directionalCache_.invalidate();
+  else if (directionalCache_.matches(drawModelList_, lightViewProjection_,
+                                     shadowSettings_.slopeScale, shadowCulling_))
+  {
+    lightStats_.directionalShadowReused = true;
+    shadowReady_ = true;
+    return;
+  }
   const auto view = camera->getModelViewMatrix();
   [self prepareInstances:view];
   shadowReady_ = [self encodeDepth:commands
@@ -1994,6 +2119,8 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
                              slice:0
                              point:false
                            timings:timings];
+  if (cached && shadowReady_)
+    directionalCache_.encoded(commands);
 }
 
 - (bool)encodeDepth:(id<MTLCommandBuffer>)commands
@@ -2070,14 +2197,16 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
       if (!any)
         continue;
     }
-    // Cached point shadow maps should not pick up camera-dependent rounding.
-    uniform.perspectiveTransform = point && !instanced ? viewProjection : fromView;
+    // Both cached and reference world-space passes use identical projection math.
+    const bool worldSpace = point ||
+        shadowSettings_.mode != alloy3d::DirectionalShadowMode3D::Standard;
+    uniform.perspectiveTransform = worldSpace && !instanced ? viewProjection : fromView;
     uniform.worldTransform       = view;
     simd_float4x4 model{};
     if (!instanced)
     {
       model                  = BuildModelMatrix(draw.position, draw.rotation, draw.scale);
-      uniform.worldTransform = point ? model : simd_mul(view, model);
+      uniform.worldTransform = worldSpace ? model : simd_mul(view, model);
     }
     uniform.modelColor = instanced ? simd_make_float4(1, 1, 1, 1) : draw.color;
     [encoder setVertexBytes:&uniform length:sizeof(uniform) atIndex:1];
@@ -2391,7 +2520,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
         simd_make_float4(hemisphereSettings_.groundColor * hemisphereSettings_.intensity, 0);
     auto viewUp = simd_mul(mdlview, simd_make_float4(hemisphereSettings_.up, 0)).xyz;
     uniform->hemisphereUpAndEnabled = simd_make_float4(viewUp, float(hemisphereSettings_.enabled));
-    [renderEncoder setFragmentTexture:shadowReady_ ? shadowMaps_[pageIndex_] : shadowFallback_
+    [renderEncoder setFragmentTexture:shadowReady_ ? shadowMaps_[shadowPage_] : shadowFallback_
                               atIndex:TextureIndexShadow];
     const auto *depthStates = modelDepth_[camera->getDepthMode() == alloy3d::DepthMode::Reversed];
     [renderEncoder setDepthStencilState:depthStates[0]];
@@ -2865,6 +2994,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
 {
   // A depth prepass is GPU work even if the color encoder could not be created.
   pointCache_.clear();
+  directionalCache_.invalidate();
   if (shadowReady_ || reflected_ || backgroundRendered_ || lightStats_.updatedShadowFaces)
     pageIndex_ = (pageIndex_ + 1) % 3;
   shadowReady_       = false;
@@ -2886,7 +3016,8 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   reflected_ = false;
   sceneColor_ = sceneDepth_ = nil;
   shadowDrawCalls_          = 0;
-  if (!shadowSettings_.enabled)
+  if (!shadowSettings_.enabled ||
+      (pageIndex_ != 0 && shadowSettings_.mode == alloy3d::DirectionalShadowMode3D::CachedWorldSpace))
   {
     [shadowMaps_[pageIndex_] release];
     shadowMaps_[pageIndex_] = nil;
@@ -2931,6 +3062,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   }
   grid_.clear();
   pointCache_.clear();
+  directionalCache_.clear();
   [fontRender_ clearRenderCache];
   [textTextureCache_ removeAllObjects];
   for (auto &pending : releasePending_)
@@ -2952,7 +3084,8 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
     {
       stats.shadowMapBytes += shadowMaps_[page].width * shadowMaps_[page].height * sizeof(float);
       stats.releasePending |=
-          !shadowSettings_.enabled || shadowMaps_[page].width != shadowSettings_.resolution;
+          !shadowSettings_.enabled || shadowMaps_[page].width != shadowSettings_.resolution ||
+          (page != 0 && shadowSettings_.mode == alloy3d::DirectionalShadowMode3D::CachedWorldSpace);
     }
   }
   stats.lightBufferBytes += grid_.buffer().length;
