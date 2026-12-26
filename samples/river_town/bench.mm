@@ -26,7 +26,7 @@ struct BuildingRun
   Path     folder;
   int      level  = -1;
   unsigned hz     = 0;
-  bool     verify = false, redraw = false, holdHalf = false;
+  bool     verify = false, redraw = false, holdHalf = false, split = false;
 };
 
 BuildingRun ParseBuilding(int argc, char **argv)
@@ -41,7 +41,9 @@ BuildingRun ParseBuilding(int argc, char **argv)
       run.verify = true;
     else if (flag == "--hold-half" && !run.holdHalf)
       run.holdHalf = true;
-    else if (flag == "--world-shadows" && !run.redraw)
+    else if (flag == "--split-shadows" && !run.split && !run.redraw)
+      run.split = true;
+    else if (flag == "--world-shadows" && !run.redraw && !run.split)
       run.redraw = true;
     else if ((flag == "--level" || flag == "--hz") && i + 1 < argc)
     {
@@ -304,14 +306,14 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
   struct Sample
   {
     unsigned level;
-    size_t   draws, shadows;
+    size_t   draws, shadows, shadowBytes;
     bool     reused;
     float    height;
     double   update, submit, encode;
   } samples[3]{};
   BuildingLod lod;
   std::cout << "frame,time_s,door_s,lamp,level,height,triangles,level_bytes,resident_bytes,"
-               "draws,shadow_draws,reused,update_ms,submit_ms,encode_ms,gpu_ms,pixel_hash\n";
+               "draws,shadow_draws,reused,update_ms,submit_ms,encode_ms,gpu_ms,pixel_hash,shadow_bytes\n";
   auto collect = [&](size_t i)
   {
     const size_t slot = i % 3;
@@ -334,7 +336,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
         hash = (hash ^ pixel) * 1099511628211ULL;
       std::cout << hash;
     }
-    std::cout << '\n';
+    std::cout << ',' << s.shadowBytes << '\n';
   };
   for (size_t i = 0; i < path.size(); ++i)
     @autoreleasepool
@@ -369,6 +371,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
                        rotation:simd_float3 {}
                           scale:(simd_float3{1, 1, 1})];
       Submit(h, building.scenes[s.level]);
+      if (run.split)
+        [h.draw setDynamicShadowModel:m];
       const auto queued = Clock::now();
       h.Encode(slot, camera);
       const auto encoded = Clock::now();
@@ -379,6 +383,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       s.encode  = ms(encoded - queued);
       s.draws   = [h.draw modelDrawCallCount];
       s.shadows = [h.draw shadowDrawCallCount];
+      s.shadowBytes = [h.draw memoryStats].shadowMapBytes;
       s.reused  = [h.draw lightStats].directionalShadowReused;
       if (run.verify)
       {
@@ -835,7 +840,7 @@ int main(int argc, char **argv)
             "--world-shadows | --cache-shadows] "
             "[--no-cull] [--frames N] [--capture new-directory] OR shaders town_a.json "
             "--cargo-replay OR shaders town.json --equipment-replay OR shaders town.json "
-            "--building-lod directory [--level 0|1|2] [--hz N] [--verify] [--world-shadows] "
+            "--building-lod directory [--level 0|1|2] [--hz N] [--verify] [--world-shadows | --split-shadows] "
             "[--hold-half]");
       Options opt;
       if (argc == 4 && std::string_view(argv[3]) == "--cargo-replay")

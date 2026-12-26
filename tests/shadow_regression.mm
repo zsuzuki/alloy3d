@@ -79,6 +79,45 @@ static void TestDirectionalCache(Harness &h, const std::filesystem::path &root)
   Check([h.draw memoryStats].shadowMapBytes == 4 + 256 * 256 * 4, "cached depth duplicated");
   Check(run(nil, false) == empty && run(nil, true) == empty && run(caster, false) == a,
         "removing or restoring a shadow caster failed");
+  // A static mask must survive moving, removing and restoring the dynamic caster.
+  auto mixed = [&](bool split, float fixed, bool visible, float x, unsigned expected)
+  {
+    shadow.mode = split ? Mode::CachedWorldSpace : Mode::WorldSpace;
+    [h.draw setDirectionalShadow:shadow];
+    auto result = h.Run(camera,
+                        [&]
+                        {
+                          submit(mask, fixed);
+                          if (split)
+                            [h.draw setDynamicShadowModel:caster];
+                          if (visible)
+                          {
+                            [h.draw setModelVisibility:(alloy3d::ModelVisibility3D{false, true})];
+                            Model(h.draw, caster, x);
+                            [h.draw setModelVisibility:alloy3d::ModelVisibility3D{}];
+                          }
+                        });
+    Check([h.draw shadowDrawCallCount] == expected, "wrong static / dynamic shadow work");
+    return result;
+  };
+  auto first   = mixed(false, .5f, true, -.7f, 2);
+  auto second  = mixed(false, .5f, true, -.2f, 2);
+  auto removed = mixed(false, .5f, false, 0, 1);
+  auto changed = mixed(false, .1f, true, -.7f, 2);
+  Check(first != second && first != removed && first != changed, "missing split shadow contrast");
+  Check(
+      mixed(true, .5f, true, -.7f, 2) == first && mixed(true, .5f, true, -.2f, 1) == second &&
+          mixed(true, .5f, false, 0, 0) == removed &&
+          ![h.draw lightStats].directionalShadowReused &&
+          mixed(true, .5f, true, -.7f, 1) == first && mixed(true, .1f, true, -.7f, 2) == changed &&
+          mixed(true, .1f, true, -.7f, 0) == changed && [h.draw lightStats].directionalShadowReused,
+      "split shadow map mismatch");
+  Check([h.draw memoryStats].shadowMapBytes == 4 + 2 * 256 * 256 * 4, "missing static depth");
+  [h.draw releaseUnusedMemory];
+  Check([h.draw memoryStats].shadowMapBytes == 4 + 256 * 256 * 4, "static depth retained");
+  Check(mixed(true, .5f, true, -.7f, 2) == first && run(caster, false) == a &&
+            [h.draw memoryStats].shadowMapBytes == 4 + 256 * 256 * 4,
+        "leaving split mode failed");
   auto cameraA = camera;
   camera.buildModelView({.7f, .5f, 4}, {0, 0, 0}, {0, 1, 0});
   auto moved  = run(caster, true);

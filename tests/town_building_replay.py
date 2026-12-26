@@ -21,6 +21,16 @@ def replay(*args):
 
 for mode in [[], ['--hold-half']]:
     selected = replay(*mode)
+    split = replay(*mode, '--split-shadows')
+    assert len(split) == len(selected)
+    for i, (full, overlay) in enumerate(zip(selected, split)):
+        assert full['pixel_hash'] == overlay['pixel_hash'], (mode, i)
+        assert full['reused'] == overlay['reused']
+        assert int(overlay['shadow_bytes']) - int(full['shadow_bytes']) == 2048**2 * 4
+        if i and selected[i-1]['door_s'] != full['door_s']:
+            assert int(overlay['shadow_draws']) == 9 < int(full['shadow_draws'])
+        else:
+            assert full['shadow_draws'] == overlay['shadow_draws']
     fixed = [replay(*mode, '--level', str(level), '--world-shadows') for level in range(3)]
     assert len(selected) == 85 and all(len(rows) == len(selected) for rows in fixed)
     assert [int(k) for k, _ in groupby(row['level'] for row in selected)] == [2, 1, 0, 1, 2]

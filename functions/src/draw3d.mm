@@ -354,6 +354,7 @@ class DirectionalShadowCache
   std::shared_ptr<std::atomic_bool> valid_;
 
 public:
+  bool eligible() const { return bool(valid_); }
   void invalidate() { valid_.reset(); }
   void clear()
   {
@@ -363,7 +364,7 @@ public:
   }
 
   bool matches(const std::vector<DrawModel3D> &draws, const simd_float4x4 &projection, float slope,
-               bool culling)
+               bool culling, MetalModel *exclude = nil)
   {
     auto   previous = std::move(valid_);
     bool   same     = previous && previous->load() && simd_equal(projection_, projection) &&
@@ -371,7 +372,7 @@ public:
     size_t count = 0, parts = 0;
     for (const auto &draw : draws)
     {
-      if (!draw.visibility.castShadow || draw.visibility.background ||
+      if (draw.model == exclude || !draw.visibility.castShadow || draw.visibility.background ||
           (!draw.instanceCount && draw.color.w < 1))
         continue;
       // Instance uniforms currently include the view matrix. Never reuse their
@@ -481,7 +482,8 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
                 map:(id<MTLTexture>)map
               slice:(NSUInteger)slice
               point:(bool)point
-            timings:(alloy3d::metal::PassTimings *)timings;
+            timings:(alloy3d::metal::PassTimings *)timings
+              split:(bool)split;
 @end
 
 // Validate before replacing an immutable 3D lighting texture. An empty upload
@@ -634,7 +636,9 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   float                        fogInverseRange_;
   id<MTLTexture>               shadowMaps_[3];
   NSUInteger                   shadowPage_;
-  DirectionalShadowCache       directionalCache_;
+  DirectionalShadowCache       directionalCache_, staticCache_;
+  id<MTLTexture>               staticDepth_;
+  MetalModel                   *dynamicShadowModel_; // borrowed for this frame
   id<MTLTexture>               shadowFallback_;
   id<MTLRenderPipelineState>   opaqueInstanceShadow_;
   id<MTLRenderPipelineState>   shadowPipelines_[3]; // primitive, model, instanced model
@@ -1086,6 +1090,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
     [shadowMaps_[i] release];
     [shadowPipelines_[i] release];
   }
+  [staticDepth_ release];
   [opaqueInstanceShadow_ release];
   [worldMaskPipeline_ release];
   [worldInstancePipeline_ release];
@@ -1719,12 +1724,27 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   sunlightSettings_.bakedDirection = simd_make_float3(direction.x, direction.y, direction.z);
 }
 
+- (void)setDynamicShadowModel:(MetalModel *)model
+{
+  dynamicShadowModel_ = model;
+}
+
+- (void)releaseStaticShadow
+{
+  staticCache_.clear();
+  [staticDepth_ release];
+  staticDepth_ = nil;
+}
+
 - (void)setDirectionalShadow:(const alloy3d::DirectionalShadow3D &)settings
 {
   alloy3d::BuildDirectionalShadowCamera3D(
       settings, lightDirection_); // validate before changing live settings
   if (shadowSettings_.mode != settings.mode || (!settings.enabled && shadowSettings_.enabled))
+  {
     directionalCache_.clear();
+    [self releaseStaticShadow];
+  }
   shadowSettings_ = settings;
 }
 
@@ -2259,7 +2279,8 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
                                                 map:map
                                               slice:slice
                                               point:true
-                                            timings:nullptr];
+                                            timings:nullptr
+                                              split:false];
                          });
   if (!ok)
   {
@@ -2300,12 +2321,15 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
     if (!replacement)
       throw std::bad_alloc();
     directionalCache_.invalidate();
+    [self releaseStaticShadow];
     [map release];
     map = replacement;
   }
   auto lightCamera = alloy3d::BuildDirectionalShadowCamera3D(shadowSettings_, lightDirection_);
   lightViewProjection_ =
       simd_mul(lightCamera.getProjectionMatrix(), lightCamera.getModelViewMatrix());
+  if (staticDepth_ && !dynamicShadowModel_)
+    [self releaseStaticShadow];
   if (!cached || nbPlanes_ || modelLighting_.shadowCasterDistance > 0)
     directionalCache_.invalidate();
   else if (directionalCache_.matches(drawModelList_, lightViewProjection_,
@@ -2317,13 +2341,64 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   }
   const auto view = camera->getModelViewMatrix();
   [self prepareInstances:view];
-  shadowReady_ = [self encodeDepth:commands
-                            camera:camera
-                             light:lightCamera
-                               map:map
-                             slice:0
-                             point:false
-                           timings:timings];
+  // The full cache still wins for stationary frames. On a miss, only
+  // eligible scalar world-space casters can use the two-map experiment.
+  if (dynamicShadowModel_ && directionalCache_.eligible() && !timings)
+  {
+    if (!staticDepth_)
+    {
+      auto desc        = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:map.pixelFormat
+                                                                            width:map.width
+                                                                           height:map.height
+                                                                        mipmapped:NO];
+      desc.storageMode = MTLStorageModePrivate;
+      desc.usage       = MTLTextureUsageRenderTarget;
+      staticDepth_     = [device_ newTextureWithDescriptor:desc];
+      if (!staticDepth_)
+        throw std::bad_alloc();
+    }
+    if (!staticCache_.matches(drawModelList_,
+                              lightViewProjection_,
+                              shadowSettings_.slopeScale,
+                              shadowCulling_,
+                              dynamicShadowModel_))
+    {
+      if (![self encodeDepth:commands
+                      camera:camera
+                       light:lightCamera
+                         map:staticDepth_
+                       slice:0
+                       point:false
+                     timings:nullptr
+                       split:true])
+        return;
+      staticCache_.encoded(commands);
+    }
+    // Always start from clean static depth; overlaying the previous result
+    // would leave the old door silhouette behind when it moves.
+    auto blit = [commands blitCommandEncoder];
+    if (!blit)
+      return;
+    [blit copyFromTexture:staticDepth_ toTexture:map];
+    [blit endEncoding];
+    shadowReady_ = [self encodeDepth:commands
+                              camera:camera
+                               light:lightCamera
+                                 map:map
+                               slice:0
+                               point:false
+                             timings:nullptr
+                               split:true];
+  }
+  else
+    shadowReady_ = [self encodeDepth:commands
+                              camera:camera
+                               light:lightCamera
+                                 map:map
+                               slice:0
+                               point:false
+                             timings:timings
+                               split:false];
   if (cached && shadowReady_)
     directionalCache_.encoded(commands);
 }
@@ -2335,7 +2410,9 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
               slice:(NSUInteger)slice
               point:(bool)point
             timings:(alloy3d::metal::PassTimings *)timings
+              split:(bool)split
 {
+  const bool overlay = split && map != staticDepth_;
   const bool cull      = point || shadowCulling_;
   auto      &drawCalls = point ? lightStats_.pointShadowDraws : shadowDrawCalls_;
   auto       viewProjection =
@@ -2346,7 +2423,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   auto pass                        = [MTLRenderPassDescriptor renderPassDescriptor];
   pass.depthAttachment.texture     = map;
   pass.depthAttachment.slice       = slice;
-  pass.depthAttachment.loadAction  = MTLLoadActionClear;
+  pass.depthAttachment.loadAction  = overlay ? MTLLoadActionLoad : MTLLoadActionClear;
   pass.depthAttachment.storeAction = MTLStoreActionStore;
   pass.depthAttachment.clearDepth  = 1;
   if (timings)
@@ -2382,6 +2459,8 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   for (const auto &draw : drawModelList_)
   {
     if (!draw.visibility.castShadow || draw.visibility.background)
+      continue;
+    if (split && (draw.model == dynamicShadowModel_) != overlay)
       continue;
     bool instanced = draw.instanceCount != 0;
     if (!instanced && draw.color.w < 1)
@@ -3327,6 +3406,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   // Depth and compute prepasses may be in flight even if color encoding failed.
   pointCache_.clear();
   directionalCache_.invalidate();
+  staticCache_.invalidate();
   if (shadowReady_ || reflected_ || backgroundRendered_ || lightStats_.updatedShadowFaces ||
       instanceReuse_.gpuCulling)
     pageIndex_ = (pageIndex_ + 1) % 3;
@@ -3343,6 +3423,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
 // Called after the host acquires a free frame slot, before adding any draws.
 - (void)beginFrame
 {
+  dynamicShadowModel_ = nil;
   instanceReuse_ = {};
   lights_.clear();
   lightsPrepared_     = false;
@@ -3404,6 +3485,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   grid_.clear();
   pointCache_.clear();
   directionalCache_.clear();
+  [self releaseStaticShadow];
   [fontRender_ clearRenderCache];
   [textTextureCache_ removeAllObjects];
   for (auto &pending : releasePending_)
@@ -3433,6 +3515,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
     }
   }
   stats.lightBufferBytes += grid_.buffer().length;
+  stats.shadowMapBytes += staticDepth_.width * staticDepth_.height * sizeof(float);
   auto point = pointCache_.texture();
   stats.shadowMapBytes += point.width * point.height * point.arrayLength * sizeof(float);
   stats.shadowMapBytes += shadowFallback_ ? sizeof(float) : 0;
