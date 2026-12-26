@@ -1,5 +1,6 @@
 #include "render_harness.h"
 #include "block_hlod.h"
+#include "occluding_walls.h"
 
 // No external town assets. Exercise the same packed vertex, material and
 // transparent sorting paths on small fixtures with exactly representable offsets.
@@ -10,6 +11,31 @@ static void Test(Harness &h, const std::filesystem::path &root)
   auto                    lit      = h.Load(root / "single_sided.glb");
   auto                    glass    = h.Load(root / "blend_blue.glb");
   auto                    mirrored = h.Load(root / "mirrored_node.glb");
+  {
+    std::vector<Wall> walls;
+    auto              placement = matrix_identity_float4x4;
+    AppendWalls(walls, lit, placement);
+    Check(walls.empty(), "small triangles used as walls");
+    placement.columns[0].x = placement.columns[1].y = 4;
+    placement.columns[3].z = -5;
+    auto masked = h.Load(root / "mask_checker.glb");
+    auto moving = h.Load(root / "animated_caster.glb");
+    for (auto model : {glass, mirrored, masked, moving})
+      AppendWalls(walls, model, placement);
+    [masked release];
+    [moving release];
+    Check(walls.empty(), "transparent, mirrored, masked or animated wall");
+    AppendWalls(walls, lit, placement);
+    Check(walls.size() == 1 && walls[0].points[0].z == -5, "missing transformed rigid wall");
+    alloy3d::CameraData camera;
+    camera.buildPerspective(.95f, 1.6f, .05f, 400);
+    camera.buildModelView({0, 0, 0}, {0, 0, -1}, {0, 1, 0});
+    SceneryDepth depth;
+    depth.begin(camera);
+    depth.add(walls[0]);
+    Check(depth.finish() && depth.hidden({{-.5f, -.5f, -12}, {.5f, .5f, -10}}),
+          "opaque face winding or position");
+  }
   std::array<Exterior, 4> inputs{{
       {opaque, {-.5f, 0, .75f}, 0},
       {opaque, {.5f, 0, .75f}, 0},

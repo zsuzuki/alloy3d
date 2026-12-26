@@ -1509,6 +1509,14 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
          simd_equal(jointMatrices_[0], matrix_identity_float4x4);
 }
 
+- (bool)getRigidTransform:(simd_float4x4 *)transform
+{
+  if (!rigidVertexStride_ || morph_ || skinIndex_ != NoIndex || jointMatrices_.size() != 1)
+    return false;
+  *transform = jointMatrices_.front();
+  return true;
+}
+
 - (NSInteger)hardwareCullParity
 {
   // A blended skin can change local orientation, even with positive joint determinants.

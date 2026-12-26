@@ -86,8 +86,14 @@ def compare(rows, reference):
     assert len(rows) == len(reference)
     for row, ref in zip(rows, reference):
         for field in ('sample', 'time_s', 'visit_cell', 'visit_shop', 'area', 'shop_doors',
-                      'shop_lamps', 'building_levels', 'hlod_mask', 'draws', 'pixel_hash'):
+                      'shop_lamps', 'building_levels', 'hlod_mask', 'pixel_hash'):
             assert row[field] == ref[field], (row['frame'], field, row[field], ref[field])
+        if 'occlusion_ms' in row:
+            assert int(row['draws']) <= int(ref['draws'])
+            if not int(row['hidden_placements']) and not int(row['hidden_hlods']):
+                assert row['draws'] == ref['draws']
+        else:
+            assert row['draws'] == ref['draws']
         if row['reused'] == '0':
             assert row['shadow_draws'] == ref['shadow_draws']
 
@@ -101,6 +107,21 @@ assert any(int(r['scenery_submitted_cells']) < 64 for r in filtered)
 assert any(int(r['scenery_submitted_cells']) > int(r['scenery_color_cells']) for r in filtered)
 assert len({int(r['scenery_shadow_cells']) for r in filtered}) == 1
 compare(filtered, baseline)
+assert 'occlusion_ms' not in filtered[0]
+occluded = replay(8, '--occlusion')
+compare(occluded, baseline)
+check_visits(occluded)
+assert any(int(r['hidden_hlods']) for r in occluded)
+assert any(int(r['draws']) < int(ref['draws']) and int(r['hidden_placements'])
+           for r, ref in zip(occluded, filtered) if r['area'] == 'inside')
+for r, ref in zip(occluded, filtered):
+    assert r['reused'] == ref['reused'] and r['shadow_draws'] == ref['shadow_draws']
+    assert float(r['occlusion_ms']) >= 0 and int(r['occlusion_bytes']) > 0
+    if r['area'] == 'overview':
+        assert r['draws'] == ref['draws'] and r['hidden_placements'] == r['hidden_hlods'] == '0'
+conflict = subprocess.run([exe, shaders, manifest, '--district', '8',
+                           '--occlusion', '--all-placements'], capture_output=True, text=True)
+assert conflict.returncode == 1 and 'occlusion requires' in conflict.stderr
 
 
 def check_timeline():
@@ -128,8 +149,11 @@ def check_timeline():
 check_timeline()
 
 
-def check_streamed(side, work, missing=None, data=root):
-    rows = replay(side, '--stream', data=data)
+def check_streamed(side, work, missing=None, data=root, occlusion=False):
+    flags = ['--occlusion'] if occlusion else []
+    rows = replay(side, '--stream', *flags, data=data)
+    if occlusion:
+        assert any(int(r['hidden_placements']) for r in rows)
     check_visits(rows, missing)
     for prev, row in zip(rows, rows[1:]):
         assert int(row['pending']) <= 4
@@ -178,6 +202,7 @@ with tempfile.TemporaryDirectory() as temp:
     assert too_many.returncode == 1 and 'select fewer district snapshots' in too_many.stderr
     assert not flags[-1].exists()
     check_streamed(8, work)
+    check_streamed(8, work, occlusion=True)
     for name in ('assets', 'building-distant', *folders):
         shutil.copytree(root / name, work / name)
     for missing in ('interior', 'equipment', 'far'):

@@ -29,14 +29,15 @@ def select_frames(rows):
     return [keep[i] for i in sorted(keep)]
 
 
-def replay(command, out, frames, levels):
+def replay(command, out, frames, levels, *, occlusion=False):
     trace = out / f'{levels}.txt'
     with trace.open('x') as f:
         for row in frames:
             print(row['sample'], row[levels], file=f)
     path = out / f'{levels}.csv'
     with path.open('x') as f:
-        status = subprocess.run([*command, '--lod-reference', trace], stdout=f).returncode
+        visibility = '--occlusion' if occlusion else '--all-placements'
+        status = subprocess.run([*command, visibility, '--lod-reference', trace], stdout=f).returncode
     if status:
         raise SystemExit(status)
     with path.open(newline='') as source:
@@ -46,7 +47,11 @@ def replay(command, out, frames, levels):
             fields = ('sample', 'time_s', 'area', 'visit_cell', 'visit_shop', 'shop_doors',
                       'shop_lamps', 'door_target_open')
             if levels == 'building_levels':
-                fields += ('draws', 'hlod_mask')
+                fields += ('hlod_mask',)
+                if occlusion:
+                    fields += ('draws', 'hidden_placements', 'hidden_hlods')
+                elif 'occlusion_ms' not in original:
+                    fields += ('draws',)
                 if original['reused'] == '0':
                     fields += ('shadow_draws',)
             if (not rendered['pixel_hash'] or rendered['building_levels'] != original[levels] or
@@ -74,10 +79,19 @@ def main():
     hz = 120 if paced else args.hz or 3
     command = [args.build / 'alloy3d_town_bench', args.build / 'shaders/shaders.metallib',
                args.town / 'assets/town.json', '--district', '8', '--hz', str(hz),
-               '--verify', '--world-shadows', '--all-placements']
+               '--verify', '--world-shadows']
     args.out.mkdir(parents=True)
     # Complete one run before starting the other. Do not time either replay.
     shown = list(replay(command, args.out, frames, 'building_levels'))
+    if 'occlusion' in run:
+        # Compare visibility at the actual LOD separately from any loading delay.
+        culled = args.out / 'occlusion'
+        culled.mkdir()
+        images = replay(command, culled, frames, 'building_levels', occlusion=True)
+        for i, actual in enumerate(images):
+            if actual != shown[i]:
+                raise ValueError(f"occlusion changed the image at frame {frames[i]['frame']}")
+        print(len(shown), 'occlusion images matched at the displayed LOD')
     wanted = list(replay(command, args.out, frames, 'requested_levels'))
     changed = 0
     with (args.out / 'comparison.csv').open('x', newline='') as output:

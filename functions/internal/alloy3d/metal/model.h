@@ -33,6 +33,8 @@ struct ResourceFootprint
 // Static node parity; zero requires per-fragment winding (skinned/degenerate).
 @property(readonly) NSInteger                hardwareCullParity;
 @property(readonly) bool                     hasIdentityTransform;
+// Copy the single rigid node transform without allocating a pose buffer.
+- (bool)getRigidTransform:(nonnull simd_float4x4 *)transform;
 @property(readonly) float                    occlusionStrength;
 @property(readonly) NSUInteger               indexCount;
 @property(readonly) MTLIndexType             indexType;

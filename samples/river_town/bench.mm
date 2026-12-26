@@ -6,6 +6,7 @@
 #include "block_hlod.h"
 #include "building_grid.h"
 #include "district.h"
+#include "occluding_walls.h"
 #include <alloy3d/shadow_camera.h>
 #include <bit>
 #include <atomic>
@@ -96,7 +97,7 @@ struct BuildingRun
   DistantEquipment            distant  = DistantEquipment::Live;
   unsigned                    grid     = 0;
   bool                        district = false, allPlacements = false;
-  bool                        timeline = false;
+  bool                        timeline = false, occlusion = false;
   bool                        separate = false, pace = false;
   bool                        prioritize = false, adaptive = false;
   bool                        distanceLimit = false;
@@ -160,12 +161,14 @@ BuildingRun ParseBuilding(int argc, char **argv)
       Check(flag == "--hz" || flag == "--verify" || flag == "--world-shadows" ||
                 flag == "--lod-reference" || flag == "--capture" || flag == "--stream" ||
                 flag == "--pace" || flag == "--settle" || flag == "--all-placements" ||
-                flag == "--timeline",
+                flag == "--timeline" || flag == "--occlusion",
             "unexpected district option");
     if (flag == "--verify" && !run.verify)
       run.verify = true;
     else if (run.district && flag == "--all-placements" && !run.allPlacements)
       run.allPlacements = true;
+    else if (run.district && flag == "--occlusion" && !run.occlusion)
+      run.occlusion = true;
     else if (run.district && flag == "--timeline" && !run.timeline)
       run.timeline = true;
     else if (flag == "--add-lod" && i + 2 < argc)
@@ -284,6 +287,7 @@ BuildingRun ParseBuilding(int argc, char **argv)
         "distance limit requires automatic LOD");
   Check(!run.pace || (run.grid && run.stream && run.hz && !run.verify),
         "paced grid requires --stream --hz without readback");
+  Check(!run.occlusion || !run.allPlacements, "occlusion requires district culling");
   Check(!run.timeline || !run.verify, "district timeline excludes readback");
   Check(!run.hlod || fullBlock, "block HLOD requires all four v1 building assets");
   Check(run.capture.empty() ||
@@ -434,13 +438,16 @@ NSDictionary *GridTown(NSDictionary *town, const BuildingRun &run)
   return result;
 }
 
-void Submit(Harness &h, std::span<const Placement> scene, bool visible = true, bool casts = true)
+void Submit(Harness &h, std::span<const Placement> scene, bool visible = true, bool casts = true,
+            uint64_t hidden = 0)
 {
   for (const auto &p : scene)
   {
-    if (!visible && !p.shadow)
+    const bool color = visible && !(hidden & 1);
+    hidden >>= 1;
+    if (!color && !(casts && p.shadow))
       continue;
-    [h.draw setModelVisibility:(alloy3d::ModelVisibility3D{visible, casts && p.shadow})];
+    [h.draw setModelVisibility:(alloy3d::ModelVisibility3D{color, casts && p.shadow})];
     const auto &i = p.transform;
     [h.draw drawModel:p.model.get()
              position:i.position
@@ -901,6 +908,112 @@ void VerifyEquipmentIsolation(MetalModel *first, MetalModel *copy, NSDictionary 
   binding.sync(initial);
 }
 
+// Build a fresh depth map for this camera. Cache only CPU positions from
+// active opaque building meshes, never the streamed MetalModel or its pose.
+struct DistrictOcclusion
+{
+  using Bounds                   = alloy3d::Bounds3D;
+  static constexpr size_t stride = river_town::DistrictPlacements;
+  static constexpr size_t count  = stride - river_town::Shops.size();
+  static_assert(count <= 64);
+  struct Source
+  {
+    unsigned                      level = river_town::BuildingLod::distant;
+    std::vector<river_town::Wall> faces;
+  };
+
+  river_town::SceneryDepth depth;
+  std::vector<Source>      sources;
+  std::vector<Bounds>      objects, blocks;
+  std::array<uint64_t, 64> hidden{};
+  uint64_t                 hiddenBlocks = 0;
+
+  DistrictOcclusion(std::span<const Placement> base, std::span<const Placement> hlods)
+      : sources(base.size() / stride * river_town::Shops.size())
+  {
+    objects.reserve(base.size() / stride * count);
+    for (size_t i = 0; i < base.size(); i += stride)
+      for (const auto &p : base.subspan(i, count))
+        objects.push_back(Scenery::extent({&p, 1}));
+    for (const auto &p : hlods)
+      blocks.push_back(Scenery::extent({&p, 1}));
+  }
+
+  size_t bytes() const
+  {
+    size_t size = sizeof(*this) + sources.capacity() * sizeof(Source) +
+                  (objects.capacity() + blocks.capacity()) * sizeof(Bounds);
+    for (const auto &s : sources)
+      size += s.faces.capacity() * sizeof(river_town::Wall);
+    return size;
+  }
+
+  size_t update(std::span<const Building> buildings, const Scenery &scenery,
+                const alloy3d::CameraData &camera, uint64_t grouped, uint64_t &visible)
+  {
+    const auto               eye = camera.getEyePosition();
+    const alloy3d::Frustum3D frustum(camera);
+    hidden.fill(0);
+    hiddenBlocks = 0;
+    bool started = false;
+    for (size_t i = 0; i < buildings.size(); ++i)
+    {
+      const auto &b      = buildings[i];
+      auto       &source = sources[i];
+      if (source.level != b.lod.active)
+        source = {};
+      // Ignore distant HLOD cells, small or offscreen occluders and all
+      // interactive equipment. The original color and shadow order is intact.
+      if (b.lod.active == river_town::BuildingLod::distant ||
+          river_town::DistanceSquared(eye, b.worldBounds) > 32 * 32 ||
+          !frustum.intersects(b.worldBounds))
+        continue;
+      if (source.level != b.lod.active)
+      {
+        source.level = b.lod.active;
+        for (const auto &p : b.scenes[b.lod.active])
+        {
+          const auto &t = p.transform;
+          if (p.model == b.equipment || t.rotation.x || t.rotation.z || simd_any(t.scale != 1))
+            continue;
+          auto m       = simd_matrix4x4(simd_quaternion(t.rotation.y, simd_float3{0, 1, 0}));
+          m.columns[3] = simd_make_float4(t.position, 1);
+          river_town::AppendWalls(source.faces, p.model.get(), m);
+        }
+      }
+      if (!started)
+      {
+        depth.begin(camera);
+        started = true;
+      }
+      for (const auto &face : source.faces)
+        depth.add(face);
+    }
+    if (!started || !depth.finish())
+      return 0;
+
+    size_t skipped = 0;
+    for (auto cells = visible; cells; cells &= cells - 1)
+    {
+      const size_t cell = std::countr_zero(cells);
+      if (depth.hidden(scenery.bounds[cell]))
+      {
+        visible &= ~(uint64_t{1} << cell);
+        skipped += count;
+        continue;
+      }
+      for (size_t j = 0; j < count; ++j)
+        if (depth.hidden(objects[cell * count + j]))
+          hidden[cell] |= uint64_t{1} << j;
+      skipped += std::popcount(hidden[cell]);
+    }
+    for (auto cells = grouped; cells; cells &= cells - 1)
+      if (depth.hidden(blocks[std::countr_zero(cells)]))
+        hiddenBlocks |= cells & -cells;
+    return skipped;
+  }
+};
+
 // The base scene remains in placement order. Each replacement owns only its
 // 2-4 components. No full-scene vector or per-building worker is needed.
 struct BuildingBlock
@@ -919,6 +1032,7 @@ struct BuildingBlock
   bool                    staticExterior = false;
   bool                    compact        = false;
   Scenery                 scenery;
+  std::unique_ptr<DistrictOcclusion> occlusion;
 
   BuildingBlock(Harness &h, NSDictionary *town, const Building::Scene &base, const BuildingRun &run,
                 river_town::EquipmentState &state)
@@ -1328,13 +1442,19 @@ struct BuildingBlock
         {
           const auto bit = uint64_t{1} << cell;
           if ((visible | scenery.casters) & bit)
-            Submit(h, range, visible & bit, scenery.casters & bit);
+            Submit(h,
+                   range,
+                   visible & bit,
+                   scenery.casters & bit,
+                   occlusion ? occlusion->hidden[cell] : 0);
         }
       }
       if (grouped && (grouped & (uint64_t{1} << cell)))
       {
         if (index % cellSize == 0)
-          Submit(h, {&hlods[cell], 1});
+          Submit(h,
+                 {&hlods[cell], 1},
+                 !occlusion || !(occlusion->hiddenBlocks & (uint64_t{1} << cell)));
         if (scene.size() == 2)
           Submit(h, {&scene.back(), 1});
       }
@@ -1429,6 +1549,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
   BuildingBlock                        block(h, town, base, run, state);
   if (run.district && !run.allPlacements)
     block.scenery.prepare(base, shadow);
+  if (run.occlusion && !block.scenery.bounds.empty())
+    block.occlusion = std::make_unique<DistrictOcclusion>(base, block.hlods);
   if (run.hlod && block.hlods.empty())
     std::cerr << "incompatible HLOD inputs, using individual buildings\n";
   const bool                           multiple = block.buildings.size() > 1;
@@ -1560,6 +1682,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     float                           height;
     double                          update, submit, encode, cpu;
     double                          cpuBegin, commitBegin, commitEnd;
+    double                           occlusionMs;
+    size_t                           hidden, hiddenBlocks, occlusionBytes;
   } samples[3]{};
   DelayedParts delayed;
   IntegrationBudget budget;
@@ -1592,6 +1716,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
   if (run.district)
     std::cout << ",visit_cell,placements,cpu_ms,gpu_interval_ms,peak_rss_bytes,"
                  "scenery_color_cells,scenery_shadow_cells,scenery_submitted_cells";
+  if (run.occlusion)
+    std::cout << ",occlusion_ms,hidden_placements,hidden_hlods,occlusion_bytes";
   if (run.pace)
     std::cout << ",pace_hz";
   if (run.adaptive)
@@ -1709,6 +1835,9 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       std::cout << ',' << count(s.visible) << ',' << count(block.scenery.casters) << ','
                 << count(s.visible | block.scenery.casters);
     }
+    if (run.occlusion)
+      std::cout << ',' << s.occlusionMs << ',' << s.hidden << ',' << s.hiddenBlocks << ','
+                << s.occlusionBytes;
     if (run.pace)
       std::cout << ',' << run.hz;
     if (run.adaptive)
@@ -1869,6 +1998,15 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
           }
         }
       s.visible = block.scenery.bounds.empty() ? 0 : block.scenery.visible(camera);
+      if (block.occlusion)
+      {
+        const auto started = Clock::now();
+        s.hidden =
+            block.occlusion->update(block.buildings, block.scenery, camera, s.grouped, s.visible);
+        s.hiddenBlocks   = std::popcount(block.occlusion->hiddenBlocks);
+        s.occlusionBytes = block.occlusion->bytes();
+        s.occlusionMs    = ms(Clock::now() - started);
+      }
       const auto updated = Clock::now();
       block.submit(h, base, s.grouped, s.visible);
       if (run.split)
@@ -2391,9 +2529,11 @@ int main(int argc, char **argv)
             "--world-shadows | --cache-shadows] "
             "[--no-cull] [--frames N] [--capture new-directory] OR shaders town_a.json "
             "--cargo-replay OR shaders town.json --equipment-replay OR shaders town.json "
-            "--district 2|4|8 [--all-placements] [--stream [--pace | --settle]] [--hz N] [--verify] "
+            "--district 2|4|8 [--all-placements | --occlusion] [--stream [--pace | --settle]] "
+            "[--hz N] [--verify] "
             "[--timeline] [--world-shadows] [--lod-reference file] [--capture new-directory] "
-            "OR shaders town.json --building-lod directory [--add-lod asset directory] [--level 0|1|2 | "
+            "OR shaders town.json --building-lod directory [--add-lod asset directory] [--level "
+            "0|1|2 | "
             "--distance-limit] [--hz N] "
             "[--verify] [--world-shadows | --split-shadows] "
             "[--hold-half | --bank | --visit | --grid 2|4|8 [--separate-assets] [--pace] "

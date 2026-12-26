@@ -1,6 +1,7 @@
 #include "building_visit.h"
 #include "building_grid.h"
 #include "district.h"
+#include "occlusion.h"
 #include <atomic>
 #include <chrono>
 #include <iostream>
@@ -15,6 +16,53 @@ void Check(bool pass, const char *message)
 {
   if (!pass)
     throw std::runtime_error(message);
+}
+
+void CheckOcclusion()
+{
+  SceneryDepth            depth;
+  alloy3d::CameraData     camera;
+  const alloy3d::Bounds3D center{{-.5f, -.5f, -12}, {.5f, .5f, -10}};
+  auto                    wall = [](float left, float right, float z, bool both = false) -> Wall
+  { return {{{{left, -6, z}, {right, -6, z}, {right, 6, z}, {left, 6, z}}}, both}; };
+  auto draw = [&](const Wall &face)
+  {
+    depth.begin(camera);
+    depth.add(face);
+    return depth.finish();
+  };
+  for (auto mode : {alloy3d::DepthMode::Forward, alloy3d::DepthMode::Reversed})
+  {
+    camera.buildPerspective(.95f, 1.6f, .05f, 400, mode);
+    camera.buildModelView({0, 0, 0}, {0, 0, -1}, {0, 1, 0});
+    Check(draw(wall(-6, 6, -5)) && depth.hidden(center), "solid wall");
+    Check(depth.hidden({{-1.e12f, -1.e12f, -12}, {1.e12f, 1.e12f, -10}}),
+          "bounds extending beyond every edge");
+    Check(draw(wall(-6, 1, -5)) && !depth.hidden({{-1, -1, -12}, {1.e12f, 1, -10}}),
+          "uncovered screen edge");
+    Check(draw(wall(-6, 6, -5)), "reset wall");
+    Check(!depth.hidden({}) && !depth.hidden({{-1, -1, -7}, {1, 1, -3}}) &&
+              !depth.hidden({{-1, -1, -7}, {1, 1, 1}}),
+          "invalid, crossing or near bounds");
+    Check(draw(wall(-6, 6, -10)) && !depth.hidden(center), "touching depth");
+    Check(!draw(wall(6, -6, -5)) && !depth.hidden(center), "back face");
+    Check(draw(wall(6, -6, -5, true)) && depth.hidden(center), "double sided wall");
+    depth.begin(camera);
+    depth.add(wall(-6, -.01f, -4));
+    depth.add(wall(.01f, 6, -5));
+    Check(depth.finish() && !depth.hidden(center) && depth.hidden({{3, 0, -12}, {4, 1, -11}}),
+          "narrow gap after opening");
+    auto partial        = wall(-6, 6, -5);
+    partial.points[2].z = -.01f;
+    Check(!draw(partial) && !depth.hidden(center), "partly clipped wall");
+    auto folded = wall(-6, 6, -5);
+    std::swap(folded.points[2], folded.points[3]);
+    Check(!draw(folded), "folded face");
+    camera.buildModelView({0, 0, 0}, {0, 0, 1}, {0, 1, 0});
+    Check(!draw(wall(-6, 6, -5)) && !depth.hidden(center), "stale camera");
+  }
+  camera.buildOrthographic(10, 1.6f, .05f, 400);
+  Check(!draw(wall(-6, 6, 5, true)), "unsupported orthographic projection");
 }
 
 void CheckTransitions()
@@ -659,6 +707,7 @@ int main()
   {
     CheckGrid();
     CheckDistrict();
+    CheckOcclusion();
     CheckTransitions();
     CheckCache();
     CheckBlock();

@@ -2,7 +2,7 @@
 
 [大規模描画のゴール](../../docs/large-scene-plan-ja.md#第5段階のゴール)の統合試験。`--district 8` で川、地面、橋、小物、樹木を含む実景1街区を8×8に複製する。1街区68配置、全体4,352配置、うち建物384棟。建物だけを密に並べて急接近する従来の [`--grid 8`](README.md#複数街区の合成負荷) もそのまま使える。
 
-現在の結果は[外観の予測読み込みと全速での比較](#次の外観だけを準備する)、[実時間走行と資源の確認](#予測読み込みを含む最終確認)を参照。遅れる区間は[CPU送信とGPU開始を照合する手順](#cpu送信とgpu開始を照合する)で調べる。途中の計測は変更ごとの効果を分けて追うために残している。
+[GPU実行前の待ちとHi-Zの比較](gpu-wait-ja.md)に、ドライバで長く待つ場面と、壁に隠れる固定物やHLODを省いた結果をまとめた。読み込みは[外観の予測](#次の外観だけを準備する)と[実時間走行での解放](#予測読み込みを含む最終確認)、計測は[CPU送信とGPU開始の照合](#cpu送信とgpu開始を照合する)を参照。
 
 ## 実行する
 
@@ -65,11 +65,13 @@ Apple M3 Ultra、Release。全段階を先読みし、投影サイズと実距�
 ```sh
 python3 -B samples/river_town/district.py "$b" "$t" "$out/budget"
 python3 -B samples/river_town/district.py "$b" "$t" "$out/compare" --compare-culling
+python3 -B samples/river_town/district.py "$b" "$t" "$out/occlusion" --compare-occlusion --timeline
 python3 -B samples/river_town/district.py "$b" "$t" "$out/dense" --hz 120
 python3 -B samples/river_town/district.py "$b" "$t" "$out/paced" --pace
 ```
 
-- 通常は先読み → 非同期 → 非同期 → 先読みで実行。既定は経路1秒あたり3点と各区間の端を含む2,449枚。高密度の移動は `--hz 60` などで比較する。先頭60枚を除き、全体、街区間の飛行、室内、表示LODの切替について、走行ごとの中央値、p95、p99、最大、各予算の超過数を `summary.json` に保存する。
+- 通常は先読み → 非同期 → 非同期 → 先読みで実行。既定は経路1秒あたり3点と各区間の端を含む2,449枚。高密度の移動は `--hz 60` などで比較する。先頭60枚を除き、全体、街区間の飛行、街路、室内、表示LODの切替について、走行ごとの中央値、p95、p99、最大、各予算の超過数を `summary.json` に保存する。
+- `--occlusion` は[今のカメラでの遮蔽判定](gpu-wait-ja.md#今のカメラで遮蔽を判定する)を追加する。`--compare-occlusion` で視錐台だけの場合と順逆で比べられる。
 - `cpu_ms` は3フレーム前の完了待ちとCSV出力を終えた後、フレームを開始してから送信するまでの時間。`gpu_ms` はMetalの開始から終了まで。`gpu_interval_ms` は同一キューで隣接する2枚のGPU終了時刻の差。前回の完了から次の実行開始までの空きも含む。`commit_interval_ms` はCPU側の送信間隔で、直前の送信以降の回収や出力も含む。これらを足し合わせない。
 - `init_ms` は街区を管理するオブジェクトの構築時間。共通の地形・小物は先にロードする。`first_frame_ms` は同じ起点から初回の完了通知まで。`peak_rss_bytes` は終点で取得したプロセスの最大RSSで、建物だけの参照資源とは別。
 - 24回の操作・入退場、点灯状態、経路の完走、解放を確認し、欠測・途中終了を拒否する。非同期の各走行でCPU処理・GPU実行・GPU完了間隔のp99がすべて8.33ms以内か、最低ラインの16.67ms以内かを判定する。初期化と建物の最大参照量は各方式の中央値を比較する。目標に未達なら終了コード1、Metalを利用できなければ77。外部データやマシンの速度に依存する予算は標準CTestには課さない。
@@ -100,6 +102,7 @@ python3 -B samples/river_town/district.py "$b" "$t" "$out/deadlines" --pace --ti
 
 - `summary.json` の各走行にある `timeline.all` と `timeline.over_120` は、それぞれ全体と8.33ms超過時の分布。`first_over_120` は超過が連続したときの最初の1枚と単発の超過だけを集計する。`worst` は最長の1枚、`longest_over_120` は連続超過枚数。全速では前のGPU完了から今回の完了までを測る。実時間では経路上の予定時刻からGPU完了までの `target_to_end_ms` を測り、p99も予算判定に含める。経路の区切りでは予定時刻の間隔が8.33msより短くなる。表示や入力からの遅延は測っていない。
 - `commit_call_ms` はCPUの `commit` 呼び出し時間。`commit_to_gpu_ms` はその復帰後に残るGPU開始までの時間で、さらに前のGPU実行との重なりを除いたものが `post_commit_gap_ms`。`driver_ms` はMetalが報告するCPU側のスケジューリング時間。`slot_wait_ms` はこのコマンドの完了を待った時間で、通常は3枚後のCPU処理に影響する。これらは重なり得るので合算しない。
+- `timeline.by_area` は飛行、街路、入口、室内などの場面ごとに、予算を判定した時間、送信後の待ちとドライバ処理を集計する。ドライバの時刻がないフレームも予算判定には含める。
 - 同じフレーム内で予算をどう使ったかは、起点から順番に `before_cpu_ms`（CPU開始まで）、`cpu_to_commit_ms`（送信呼び出しまで）、`previous_gpu_ms`（前のGPU実行の残り）、`to_driver_ms`（ドライバ開始まで）、`scheduling_ms`（ドライバ処理）、`after_scheduling_ms`（GPU開始まで）、`gpu_tail_ms`（GPU完了まで）で読む。各区間からそれまでの区間と重なる時間を除き、GPU開始以降は最後の区間にだけ含める。ドライバの時刻が欠けた場合は該当3区間を `unresolved_ms` にまとめる。別々のフレームのp99は足さない。
 
 全速の非同期走行（120Hz補間、M3 Ultra、Release、先頭60枚を除く91,181枚）では、CPU処理・GPU実行・完了間隔のp99が1.420 / 1.194 / 1.498ms。送信からGPU開始までのp99は0.499msだった。8.33msを超えたのは室内の1枚（`frame=83229`）。完了間隔24.152msのうち、前のGPU完了から `commit` までは0.142ms。呼び出しからドライバ開始まで0.014ms、ドライバ処理22.553ms、その終了からGPU開始まで0.659ms、GPU実行0.785msだった。3枚後には資源の再利用で22.089ms待った。元の[超過が多かった走行](#次の外観だけを準備する)にはドライバ時刻がないため、同じ原因だったとは判断できない。
@@ -117,6 +120,8 @@ python3 -B samples/river_town/district.py "$b" "$t" "$out/deadlines" --pace --ti
 ### 切替の前後を画像で調べる
 
 [district_images.py](district_images.py) は走行を終えた非同期CSVから、要求と表示が違う全フレームを選ぶ。ほかに最初と最後、扉が動きを止めた直後と方向が変わる直前の姿勢を残す。先読み・全件提出・影の毎回更新で2回再生し、表示した段階と要求した段階で画素検査値を比較する。
+
+`--occlusion` のCSVでは、表示した段階のまま遮蔽判定を加えてもう1回再生する。元の走行と除外数・命令数が一致し、同じLODを全件提出した場合と画素が一致することを確認する。読み込みに伴うLODの差と遮蔽判定の誤りを分けられる。
 
 ```sh
 python3 -B samples/river_town/district_images.py "$b" "$t" "$out/paced/1-stream.csv" "$out/quality"

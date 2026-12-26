@@ -1,9 +1,14 @@
 """Exercise the district acceptance rules without Metal, clocks or town assets."""
+import csv
+from pathlib import Path
+import subprocess
 import sys
+import tempfile
+from unittest.mock import patch
 
 sys.path.insert(0, sys.argv[1])
 from district import VISITS, summarize, timeline_spans
-from district_images import select_frames
+from district_images import replay, select_frames
 
 
 def check_frame_selection():
@@ -19,6 +24,42 @@ def check_frame_selection():
 
 
 check_frame_selection()
+
+
+def check_occlusion_replay():
+    original = dict(frame='7', sample='7', time_s='1', area='inside', visit_cell='0',
+                    visit_shop='baker', shop_doors='1', shop_lamps='1', door_target_open='1',
+                    building_levels='0', hlod_mask='3', reused='0', shadow_draws='3',
+                    occlusion_ms='0.1', hidden_hlods='1', hidden_placements='23', draws='7')
+
+    def run(args, stdout):
+        row = dict(original, pixel_hash='123')
+        if '--all-placements' in args:
+            row['draws'] = '12'
+        else:
+            assert '--occlusion' in args
+            row['hidden_placements'] = '23'
+        writer = csv.DictWriter(stdout, fieldnames=list(row))
+        writer.writeheader()
+        writer.writerow(row)
+        return subprocess.CompletedProcess(args, 0)
+
+    def check(occlusion):
+        with tempfile.TemporaryDirectory() as tmp, patch('district_images.subprocess.run', run):
+            images = replay([], Path(tmp), [original], 'building_levels', occlusion=occlusion)
+            assert list(images) == ['123']
+
+    check(False)
+    check(True)
+    original['hidden_placements'] = '24'
+    try:
+        check(True)
+    except ValueError:
+        return
+    raise AssertionError('accepted different occlusion decisions on replay')
+
+
+check_occlusion_replay()
 
 
 def check_timeline():
@@ -104,6 +145,24 @@ paced = summarize((dict(r, pace_hz='120') for r in rows), True, True)
 assert 'gpu_interval_ms' not in paced['times']['all'] and 'worst_p99_ms' not in paced
 assert 'longest_completion_interval' not in paced and 'completion_overruns' not in paced
 assert 'timeline' not in paced and 'timeline' not in run
+assert 'occlusion' not in run and 'occlusion_ms' not in run['times']['all']
+culled = [dict(r, occlusion_ms='0.1', hidden_placements='140', hidden_hlods='5',
+               hlod='20', draws='46', occlusion_bytes='240000') for r in rows]
+culled[0].update(occlusion_bytes='400000', occlusion_ms='10')
+culled[75].update(hidden_placements='0', hidden_hlods='0')
+trial = summarize(culled, True, False)
+assert trial['occlusion'] == dict(peak_bytes=400000, median_placements=140,
+                                  median_hlods=5, active_frames=len(culled)-61)
+assert trial['median_draws'] == 46 and trial['times']['all']['occlusion_ms']['maximum'] == .1
+for changes in ({'hidden_placements': '3969'}, {'hidden_hlods': '21'}, {'occlusion_ms': 'nan'},
+                {'occlusion_bytes': '-1'}):
+    bad = culled.copy()
+    bad[100] = dict(bad[100], **changes)
+    try:
+        summarize(bad, True, False)
+    except ValueError:
+        continue
+    raise AssertionError(f'accepted {changes}')
 
 
 def timed_route():
@@ -123,6 +182,13 @@ assert report['all']['target_to_end_ms']['over_120'] == 3
 assert report['over_120']['after_scheduling_ms']['median'] == 3
 assert report['first_over_120']['target_to_end_ms']['count'] == 2
 assert report['worst']['frame'] == 100 and report['longest_over_120'] == 2
+areas = report['by_area']
+assert areas['flight']['target_to_end_ms']['over_120'] == 3
+assert areas['flight']['commit_to_gpu_ms']['maximum'] == 4
+assert sum(s['driver_ms']['count'] for s in areas.values()) == len(timed) - 60
+timed[100] = dict(timed[100], kernel_begin_ms='', kernel_end_ms='')
+flight = summarize(timed, True, True)['timeline']['by_area']['flight']
+assert flight['driver_ms']['count'] == flight['target_to_end_ms']['count'] - 1
 
 # Exclude warmup, keep consecutive late frames separate and never wrap the last slot.
 steady = rows.copy()

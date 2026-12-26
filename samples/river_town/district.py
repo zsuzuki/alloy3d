@@ -99,7 +99,7 @@ def summarize(rows, stream, paced):
     areas = ('approach', 'entrance', 'exit')
     passed = {a: [] for a in areas}
     waits = dict(approach=0, entrance=0, overview=0)
-    samples = {name: {} for name in ('all', 'flight', 'inside', 'switch')}
+    samples = {name: {} for name in ('all', 'flight', 'street', 'inside', 'switch')}
     fields = ('cpu_ms', 'gpu_ms', 'update_ms', 'submit_ms', 'encode_ms')
     if not paced:
         fields += ('gpu_interval_ms', 'commit_interval_ms')
@@ -110,10 +110,13 @@ def summarize(rows, stream, paced):
     coarser = finer = 0
     slowest = None
     timeline = {'all': {}, 'over_120': {}, 'first_over_120': {}}
+    by_area = {}
     worst = None
     consecutive = longest = 0
     transitions, elapsed = [], 0.0
     submitted, color, shadow = [], [], []
+    hidden, blocks, draws = [], [], []
+    occlusion_peak = 0
     overviews = []
     for i, r in enumerate(rows):
         if (int(r['frame']) != i or int(r['sample']) != point or r['pixel_hash'] or
@@ -125,6 +128,18 @@ def summarize(rows, stream, paced):
             raise ValueError(f'invalid district timing frame {i}')
         if first is None:
             first = r
+            if 'occlusion_ms' in r:
+                fields += ('occlusion_ms',)
+        if 'occlusion_ms' in first:
+            skipped = int(r['hidden_placements'])
+            removed = int(r['hidden_hlods'])
+            size = int(r['occlusion_bytes'])
+            if not (0 <= skipped <= 64 * 62 and 0 <= removed <= int(r['hlod']) and size >= 0):
+                raise ValueError(f'invalid occlusion counters at frame {i}')
+            occlusion_peak = max(occlusion_peak, size)
+            if i >= WARMUP:
+                hidden.append(skipped)
+                blocks.append(removed)
         area = r['area']
         if r['passage'] == 'advance':
             point += 1
@@ -169,6 +184,10 @@ def summarize(rows, stream, paced):
                 longest = max(longest, consecutive)
                 if not worst or spans[budget] > worst[budget]:
                     worst = dict(frame=i, sample=int(r['sample']), area=area, **spans)
+                section = by_area.setdefault(area, {})
+                for key in (budget, 'commit_to_gpu_ms', 'driver_ms'):
+                    if key in spans:
+                        section.setdefault(key, []).append(spans[key])
                 for key, value in spans.items():
                     timeline['all'].setdefault(key, []).append(value)
                     if late:
@@ -178,8 +197,10 @@ def summarize(rows, stream, paced):
             submitted.append(combined)
             color.append(visible)
             shadow.append(casters)
+            if 'draws' in r:
+                draws.append(int(r['draws']))
             groups = ['all']
-            if area in ('flight', 'inside'):
+            if area in ('flight', 'street', 'inside'):
                 groups.append(area)
             if r['building_levels'] != prev['building_levels']:
                 groups.append('switch')
@@ -219,6 +240,12 @@ def summarize(rows, stream, paced):
                   first_frame_ms=float(first['first_frame_ms']),
                   initial_bytes=int(first['resident_bytes']), peak_bytes=peak,
                   peak_rss_bytes=int(prev['peak_rss_bytes']), times=stats)
+    if draws:
+        result['median_draws'] = median(draws)
+    if hidden:
+        result['occlusion'] = dict(peak_bytes=occlusion_peak, median_placements=median(hidden),
+                                   median_hlods=median(blocks), active_frames=sum(
+                                       a + b > 0 for a, b in zip(hidden, blocks)))
     if stream:
         result['loads'] = int(prev['loaded']) - int(first['loaded'])
         detail_ms, missed_detail = detail_wait(transitions)
@@ -239,6 +266,9 @@ def summarize(rows, stream, paced):
     if worst:
         result['timeline'] = {group: {k: timings(v) for k, v in data.items()}
                               for group, data in timeline.items()}
+        result['timeline']['by_area'] = {
+            area: {key: timings(values) for key, values in section.items()}
+            for area, section in by_area.items()}
         result['timeline'].update(worst=worst, longest_over_120=longest)
     return result
 
@@ -248,8 +278,13 @@ def main():
     parser.add_argument('build', type=Path)
     parser.add_argument('town', type=Path)
     parser.add_argument('out', type=Path, help='new directory for raw CSVs and summary.json')
-    parser.add_argument('--compare-culling', action='store_true',
-                        help='also submit all static scenery as the reference')
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument('--compare-culling', action='store_true',
+                           help='also submit all static scenery as the reference')
+    selection.add_argument('--occlusion', action='store_true',
+                           help='use current-camera CPU occlusion in addition to frustum culling')
+    selection.add_argument('--compare-occlusion', action='store_true',
+                           help='compare frustum culling with and without CPU occlusion')
     parser.add_argument('--timeline', action='store_true',
                         help='align CPU, driver and GPU timestamps and report deadline misses')
     rate = parser.add_mutually_exclusive_group()
@@ -258,7 +293,7 @@ def main():
     args = parser.parse_args()
     if args.hz is not None and not 3 <= args.hz <= 120:
         parser.error('--hz must be in 3..120')
-    if args.pace and args.compare_culling:
+    if args.pace and (args.compare_culling or args.compare_occlusion):
         parser.error('compare culling without pacing')
     hz = 120 if args.pace else args.hz or 3
     command = [args.build / 'alloy3d_town_bench', args.build / 'shaders/shaders.metallib',
@@ -272,6 +307,8 @@ def main():
     modes = ('preload', 'stream')
     if args.compare_culling:
         modes = ('all-preload', 'preload', 'all-stream', 'stream')
+    if args.compare_occlusion:
+        modes = ('frustum-preload', 'preload', 'frustum-stream', 'stream')
     order = ('stream',) if args.pace else modes + modes[::-1]
     for i, mode in enumerate(order):
         path = args.out / f'{i+1}-{mode}.csv'
@@ -279,6 +316,8 @@ def main():
         flags = ['--stream'] if stream else []
         if mode.startswith('all-'):
             flags.append('--all-placements')
+        if args.occlusion or (args.compare_occlusion and not mode.startswith('frustum-')):
+            flags.append('--occlusion')
         with path.open('x') as output:
             status = subprocess.run(command + flags, stdout=output,
                                     env=dict(os.environ, MTL_DEBUG_LAYER='0')).returncode
@@ -288,6 +327,8 @@ def main():
             run = summarize(csv.DictReader(source), stream, args.pace)
         if args.timeline and 'timeline' not in run:
             raise ValueError('missing command timeline')
+        if '--occlusion' in flags and 'occlusion' not in run:
+            raise ValueError('missing occlusion data')
         runs.setdefault(mode, []).append(run)
         times = run['times']['all']
         p99 = ' '.join(f"{k}={times[k]['p99']:.3f}" for k in BUDGET if k in times)
@@ -320,6 +361,10 @@ def main():
             checks['culling_active'] = all(
                 (r['scenery_cells']['submitted'] == 64) == mode.startswith('all-')
                 for mode, group in runs.items() for r in group)
+    if args.occlusion or args.compare_occlusion:
+        checks['occlusion_active'] = all(
+            r['occlusion']['active_frames'] > 0 for mode, group in runs.items()
+            if not mode.startswith('frustum-') for r in group)
     with (args.out / 'summary.json').open('x') as output:
         json.dump(dict(hz=hz, paced=args.pace, checks=checks, runs=runs), output,
                   indent=2, allow_nan=False)
