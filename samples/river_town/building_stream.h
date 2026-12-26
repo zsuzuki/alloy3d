@@ -5,12 +5,12 @@
 #include <cstdio>
 #include <filesystem>
 #include <memory>
-#include <set>
+#include <unordered_map>
 #include <thread>
 
 namespace river_town
 {
-// One cache per spindle. Workers own only the device and immutable file paths.
+// One cache for the block. The worker sees only the device and immutable asset records.
 // The owner thread binds the equipment and submits the active models.
 class BuildingStream
 {
@@ -20,17 +20,28 @@ public:
     alloy3d::Bounds3D bounds;
     size_t            parts, triangles;
   };
-  using Specs = std::array<Spec, BuildingLod::Count>;
+  struct Source
+  {
+    std::filesystem::path                root;
+    std::array<Spec, BuildingLod::Count> specs{};
+  };
 
 private:
   using Lod   = BuildingLod;
   using Cache = alloy3d::StreamingCache<MetalModel>;
-  using Path  = std::filesystem::path;
-  Cache        cache_;
-  NSHashTable *buffers_; // Borrowed from the verification run. Weak entries only.
-  Lod::Parts   previous_, failures_;
-  std::vector<std::weak_ptr<MetalModel>> live_;
-  size_t                                 bytes_ = 0;
+  Cache                   cache_;
+  NSHashTable            *buffers_; // Borrowed from the verification run. Weak entries only.
+  BuildingRequests        requests_;
+  std::vector<Lod::Parts> previous_, failures_;
+  // Diagnostic references only. These records must not keep Metal objects alive.
+  struct Generation
+  {
+    std::weak_ptr<MetalModel>                      model;
+    std::vector<alloy3d::metal::ResourceFootprint> resources;
+  };
+  std::vector<Generation>            live_;
+  std::unordered_map<void *, size_t> references_;
+  size_t                             bytes_ = 0;
 
   // Only examine a private, newly loaded model. The cache must never publish
   // an incomplete model, even if the general GLB loader can draw a fallback.
@@ -54,12 +65,14 @@ private:
     return nullptr;
   }
 
-  static Cache::Loader loader(id<MTLDevice> device, Path root, const Specs &specs)
+  static Cache::Loader loader(id<MTLDevice> device, std::vector<Source> sources)
   {
     auto owner = std::shared_ptr<void>((void *)[device retain], [](void *p) { [(id)p release]; });
-    return [owner, root = std::move(root), specs](uint32_t key) -> Cache::Ptr
+    return [owner, sources = std::move(sources)](uint32_t key) -> Cache::Ptr
     {
-      const auto path = root / Lod::files.at(key);
+      const auto &source = sources.at(key / Lod::Count);
+      const auto  part   = key % Lod::Count;
+      const auto  path   = source.root / Lod::files[part];
       if (!std::filesystem::is_regular_file(path))
         throw std::runtime_error("missing building GLB: " + path.string());
       Cache::Ptr  model;
@@ -69,7 +82,7 @@ private:
         model.reset([[MetalModel alloc] initWithFile:[NSString stringWithUTF8String:path.c_str()]
                                               device:(id<MTLDevice>)owner.get()],
                     [](MetalModel *m) { [m release]; });
-        error = validate(model.get(), key, specs.at(key));
+        error = validate(model.get(), part, source.specs[part]);
       }
       if (error)
         throw std::runtime_error(std::string(error) + ": " + path.string());
@@ -84,69 +97,86 @@ public:
     size_t            released = 0, bytes = 0, buffers = 0;
   };
 
-  BuildingStream(id<MTLDevice> device, const Path &root, const Specs &specs, NSHashTable *buffers)
-      : cache_(loader(device, root, specs)), buffers_(buffers)
+  BuildingStream(id<MTLDevice> device, const std::vector<Source> &sources, NSHashTable *buffers)
+      : cache_(loader(device, sources)), buffers_(buffers), requests_(sources.size()),
+        previous_(sources.size()), failures_(sources.size())
   {
-    // Only startup waits. Never stall the walk for a more detailed representation.
-    const Lod  initial;
+    // Prime each asset once, even if it has many placements.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    while (update(initial) != initial.desired())
+    for (;;)
     {
+      for (size_t asset = 0; asset < sources.size(); ++asset)
+        include(asset, Lod{});
+      update();
       if (!cache_.Failures().empty())
         throw std::runtime_error(cache_.Failures().begin()->second);
+      if (cache_.Residents().size() == requests_.count())
+        break;
       if (std::chrono::steady_clock::now() >= deadline)
-        throw std::runtime_error("timed out preparing initial building");
+        throw std::runtime_error("timed out preparing initial buildings");
       std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
   }
 
-  Cache::Ptr find(uint32_t key) const { return cache_.Find(key); }
-
-  Lod::Parts update(const Lod &lod)
+  Cache::Ptr find(size_t asset, Lod::Part part) const
   {
-    const auto ready = lod.updateCache(cache_);
-    Lod::Parts failed;
+    return cache_.Find(BuildingRequests::key(asset, part));
+  }
+
+  void       include(size_t asset, const Lod &lod) { requests_.include(asset, lod); }
+  Lod::Parts ready(size_t asset) const { return requests_.ready(asset); }
+  size_t     requestedCount() const { return requests_.count(); }
+
+  void update()
+  {
+    requests_.updateCache(cache_);
     for (const auto &[key, message] : cache_.Failures())
-    {
-      failed.set(key);
-      if (!failures_[key])
+      if (!failures_[key / Lod::Count][key % Lod::Count])
         std::fprintf(stderr, "%s\n", message.c_str());
-    }
-    failures_ = failed;
-    // Track integrated generations, including evicted ones pinned by submitted frames.
-    // Recount shared textures only on membership changes, never from the worker.
-    const auto added = ready & ~previous_;
-    previous_        = ready;
-    for (uint32_t key = 0; key < Lod::Count; ++key)
-      if (added[key])
-      {
-        const auto model = find(key);
-        if (buffers_)
+    std::ranges::fill(failures_, Lod::Parts{});
+    for (const auto &[key, message] : cache_.Failures())
+      failures_[key / Lod::Count].set(key % Lod::Count);
+    // Retire expired generations before adding new ones. A resource address
+    // can be reused. Count shared textures once, without rescanning other assets.
+    std::erase_if(live_,
+                  [&](const Generation &part)
+                  {
+                    if (!part.model.expired())
+                      return false;
+                    for (const auto &r : part.resources)
+                    {
+                      auto it = references_.find(r.identity);
+                      if (--it->second == 0)
+                      {
+                        bytes_ -= r.bytes;
+                        references_.erase(it);
+                      }
+                    }
+                    return true;
+                  });
+    for (const auto &[key, model] : cache_.Residents())
+      if (!previous_[key / Lod::Count][key % Lod::Count])
+        @autoreleasepool
+        {
+          auto &part = live_.emplace_back();
+          part.model = model;
           for (ModelPart *mesh in model.get().parts)
           {
-            [buffers_ addObject:mesh.vertexBuffer];
-            [buffers_ addObject:mesh.indexBuffer];
+            if (buffers_)
+            {
+              [buffers_ addObject:mesh.vertexBuffer];
+              [buffers_ addObject:mesh.indexBuffer];
+            }
+            for (const auto &r : [mesh resourceFootprints])
+            {
+              part.resources.push_back(r);
+              if (!references_[r.identity]++)
+                bytes_ += r.bytes;
+            }
           }
-        live_.push_back(model);
-      }
-    const auto dropped = std::erase_if(live_, [](const auto &part) { return part.expired(); });
-    if (added.any() || dropped)
-      @autoreleasepool
-      {
-        // resourceFootprints builds a temporary NSArray on first use. Drain it
-        // here even for startup models loaded outside the frame autorelease pool.
-        std::set<void *> seen;
-        bytes_ = 0;
-        for (const auto &part : live_)
-        {
-          auto model = part.lock();
-          for (ModelPart *mesh in model.get().parts)
-            for (auto resource : [mesh resourceFootprints])
-              if (seen.insert(resource.identity).second)
-                bytes_ += resource.bytes;
         }
-      }
-    return ready;
+    for (size_t asset = 0; asset < previous_.size(); ++asset)
+      previous_[asset] = ready(asset);
   }
 
   Snapshot snapshot() const

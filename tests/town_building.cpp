@@ -2,6 +2,7 @@
 #include <atomic>
 #include <chrono>
 #include <iostream>
+#include <mutex>
 #include <semaphore>
 
 using namespace river_town;
@@ -105,11 +106,18 @@ void CheckCache()
           throw std::runtime_error("simulated interior failure");
         return std::make_shared<unsigned>(key);
       });
-  Lod  lod;
+  Lod              lod;
+  BuildingRequests requests(1);
+  auto             update = [&]
+  {
+    requests.include(0, lod);
+    requests.updateCache(cache);
+    return requests.ready(0);
+  };
   auto settle = [&](Lod::Parts expected)
   {
     const auto deadline = std::chrono::steady_clock::now() + 3s;
-    while (lod.updateCache(cache) != expected || cache.Stats().pending)
+    while (update() != expected || cache.Stats().pending)
     {
       Check(std::chrono::steady_clock::now() < deadline, "cache did not settle");
       std::this_thread::sleep_for(1ms);
@@ -119,12 +127,12 @@ void CheckCache()
   settle(Lod::parts(2));
   auto equipment = cache.Find(Lod::Equipment);
   lod.request(.4f, false);
-  lod.handoff(lod.updateCache(cache));
+  lod.handoff(update());
   Check(started.try_acquire_for(3s), "shell did not start");
   lod.request(.1f, false);
-  lod.handoff(lod.updateCache(cache));
+  lod.handoff(update());
   lod.request(.4f, false);
-  lod.handoff(lod.updateCache(cache));
+  lod.handoff(update());
   resume.release();
   settle(Lod::parts(2) | Lod::parts(1));
   Check(lod.active == 1 && *cache.Find(Lod::Shell) == 2 && cache.Stats().discarded == 1,
@@ -133,14 +141,85 @@ void CheckCache()
   settle(Lod::parts(1));
   Check(lod.active == 1 && cache.Failures().contains(Lod::Interior), "failed interior handoff");
   for (int i = 0; i < 10; ++i)
-    lod.handoff(lod.updateCache(cache));
+    lod.handoff(update());
   Check(interiors == 1 && !cache.Find(Lod::Far), "unexpected retry or retained far");
   lod.request(.5f, false);
-  lod.handoff(lod.updateCache(cache));
+  lod.handoff(update());
   lod.request(1.f, false);
   settle(Lod::parts(0));
   Check(lod.active == 0 && interiors == 2 && cache.Find(Lod::Equipment) == equipment,
         "revisit did not recover or replaced equipment");
+}
+
+// More assets than outstanding jobs, with many placements sharing each asset.
+// A missed interior on one asset must not prevent another asset's handoff.
+void CheckBlock()
+{
+  using namespace std::chrono_literals;
+  constexpr size_t                  assets = 8;
+  BuildingRequests                  requests(assets);
+  std::array<Lod, 256>              placements;
+  std::mutex                        mutex;
+  std::thread::id                   worker;
+  std::atomic<bool>                 secondWorker = false;
+  const auto                        missing      = BuildingRequests::key(1, Lod::Interior);
+  alloy3d::StreamingCache<unsigned> cache(
+      [&](uint32_t key)
+      {
+        std::lock_guard lock(mutex);
+        if (worker == std::thread::id{})
+          worker = std::this_thread::get_id();
+        if (worker != std::this_thread::get_id())
+          secondWorker = true;
+        if (key == missing)
+          throw std::runtime_error("missing interior");
+        return std::make_shared<unsigned>(key);
+      });
+  auto settle = [&]
+  {
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    for (;;)
+    {
+      for (size_t i = 0; i < placements.size(); ++i)
+        requests.include(i % assets, placements[i]);
+      const auto before = cache.Stats();
+      requests.updateCache(cache);
+      const auto after = cache.Stats();
+      Check(after.pending <= 4 && after.loaded - before.loaded <= 1, "per-block budget exceeded");
+      if (!after.pending && after.resident + after.failed == requests.count())
+        break;
+      Check(std::chrono::steady_clock::now() < deadline, "block did not settle");
+      std::this_thread::sleep_for(1ms);
+    }
+    for (size_t i = 0; i < placements.size(); ++i)
+      placements[i].handoff(requests.ready(i % assets));
+  };
+
+  settle();
+  Check(cache.Stats().loaded == 2 * assets, "duplicate initial models");
+  for (size_t i = 0; i < assets; ++i)
+    placements[i].request(1.f, false);
+  placements[assets].request(.4f, false);
+  settle();
+  Check(!secondWorker && cache.Stats().loaded == 5 * assets - 1 &&
+            cache.Failures().contains(missing),
+        "shared loader or asset key mismatch");
+  Check(placements[0].active == 0 && placements[1].active == 2 && placements[assets].active == 1 &&
+            placements[2 * assets].active == 2,
+        "placement handoff was not independent");
+
+  auto shell = cache.Find(BuildingRequests::key(0, Lod::Shell));
+  placements[0].request(.1f, false);
+  settle();
+  settle(); // Recompute the union after the handoff.
+  Check(cache.Find(BuildingRequests::key(0, Lod::Shell)) == shell && shell &&
+            !cache.Find(BuildingRequests::key(0, Lod::Interior)) &&
+            cache.Find(BuildingRequests::key(2, Lod::Interior)),
+        "wrong shared eviction");
+  placements[assets].request(.1f, false);
+  settle();
+  settle();
+  Check(shell.use_count() == 1 && cache.Stats().evicted == 3, "retained unrequested shell");
 }
 
 void CheckVisits()
@@ -190,6 +269,7 @@ int main()
   {
     CheckTransitions();
     CheckCache();
+    CheckBlock();
     CheckVisits();
 
     std::vector<WalkPoint> walk    = {{0, {0, 1, 0}, {0, 2, 0}, 0},

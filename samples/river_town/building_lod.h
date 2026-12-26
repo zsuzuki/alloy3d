@@ -61,7 +61,7 @@ inline std::vector<WalkPoint> Resample(const std::vector<WalkPoint> &points, uns
   return result;
 }
 
-// Spindle only. Keys are in streaming priority order, independent of draw order.
+// Component types are in streaming priority order, independent of draw order.
 struct BuildingLod
 {
   enum Part : uint32_t
@@ -106,28 +106,51 @@ struct BuildingLod
   // must separately retain resources used by frames still in flight.
   Parts desired() const { return parts(active) | parts(requested); }
 
-  // Prime the initial far level before the first request/handoff pair.
-  template <class T> Parts updateCache(alloy3d::StreamingCache<T> &cache) const
-  {
-    const auto                  wanted = desired();
-    std::array<uint32_t, Count> keys;
-    size_t                      count = 0;
-    for (uint32_t key = 0; key < Count; ++key)
-      if (wanted[key])
-        keys[count++] = key;
-    cache.Update({keys.data(), count}, 1);
-    Parts ready;
-    for (const auto &[key, part] : cache.Residents())
-      ready.set(key);
-    return ready;
-  }
-
   void handoff(Parts ready)
   {
     if ((parts(active) & ~ready).any())
       throw std::logic_error("current building LOD was evicted before handoff");
     if ((parts(requested) & ~ready).none())
       active = requested;
+  }
+};
+
+// Collect every placement before updating the shared cache. A second Update
+// for a different building would cancel the first building's requests.
+class BuildingRequests
+{
+  using Lod = BuildingLod;
+  std::vector<Lod::Parts> wanted_, ready_;
+  std::vector<uint32_t>   keys_;
+
+public:
+  explicit BuildingRequests(size_t assets)
+  {
+    if (!assets || assets > UINT32_MAX / Lod::Count)
+      throw std::invalid_argument("invalid building asset count");
+    wanted_.resize(assets);
+    ready_.resize(assets);
+    keys_.reserve(assets * Lod::Count);
+  }
+
+  static uint32_t key(size_t asset, Lod::Part part) { return uint32_t(asset * Lod::Count + part); }
+  void            include(size_t asset, const Lod &lod) { wanted_.at(asset) |= lod.desired(); }
+  Lod::Parts      ready(size_t asset) const { return ready_.at(asset); }
+  size_t          count() const { return keys_.size(); }
+
+  template <class T> void updateCache(alloy3d::StreamingCache<T> &cache)
+  {
+    keys_.clear();
+    // Finish exteriors across the block before requesting detailed interiors.
+    for (uint32_t part = 0; part < Lod::Count; ++part)
+      for (size_t asset = 0; asset < wanted_.size(); ++asset)
+        if (wanted_[asset][part])
+          keys_.push_back(key(asset, Lod::Part(part)));
+    cache.Update(keys_, 1);
+    std::ranges::fill(wanted_, Lod::Parts{});
+    std::ranges::fill(ready_, Lod::Parts{});
+    for (const auto &[k, model] : cache.Residents())
+      ready_.at(k / Lod::Count).set(k % Lod::Count);
   }
 };
 

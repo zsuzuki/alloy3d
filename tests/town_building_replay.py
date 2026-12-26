@@ -164,6 +164,51 @@ def check_visits(selected):
         assert rows[0]['pixel_hash'] == rows[-1]['pixel_hash']
 
 
+def check_block():
+    # Use spindle geometry at the baker/lane transforms. The two asset IDs
+    # have the same v1 equipment contract. Never touch the production package.
+    source = root / 'building-lod'
+    with tempfile.TemporaryDirectory() as tmp:
+        other = Path(tmp)
+        for name in ['sizes.json', 'equipment.glb', 'shell.glb', 'visible.glb', 'far.glb',
+                     'interior.glb', *[p.name for p in source.glob('*.png')]]:
+            shutil.copyfile(source / name, other / name)
+        spec = json.loads((source / 'building-lod.json').read_text())
+        spec.update(asset='shop_house_02', placement='baker')
+        (other / 'building-lod.json').write_text(json.dumps(spec))
+        args = ('--add-lod', 'shop_house_02', other)
+        replay('--add-lod', 'warehouse_01', other, error='unexpected building asset')
+        reference = replay(*args, '--world-shadows')
+        rows = replay(*args, '--stream', '--settle')
+        assert rows[0]['loaded'] == rows[0]['resident'] == '4'
+        assert all(r['failed'] == '0' for r in rows)
+        levels = {r['building_levels'] for r in rows}
+        assert {'222', '000'} <= levels and any(s[1] != s[2] for s in levels)
+        for prev, row in zip(rows, rows[1:]):
+            assert 0 <= int(row['loaded']) - int(prev['loaded']) <= 1
+            changes = sum(a != b for a, b in zip(prev['building_levels'], row['building_levels']))
+            assert changes == int(row['rebuilt'])
+        parts = [{'equipment', 'shell', 'visible', 'interior'},
+                 {'equipment', 'shell', 'visible'}, {'equipment', 'far'}]
+        last = {r['time_s']: r for r in rows}
+        assert len(last) == len(reference) == 85
+        for ref in reference:
+            row = last[ref['time_s']]
+            for key in ('building_levels', 'draws', 'pixel_hash', 'lamp'):
+                assert row[key] == ref[key], (row['time_s'], key)
+            spindle, baker, lane = map(int, row['building_levels'])
+            assert int(row['resident']) == len(parts[spindle]) + len(parts[baker] | parts[lane])
+            assert row['released'] == row['evicted'] and row['pending'] == '0'
+        # Same filename, different asset. Only the two additional placements
+        # must keep their previous level when this interior is unavailable.
+        (other / 'interior.glb').unlink()
+        failed = replay(*args, '--stream', '--settle')
+        assert any(r['failed'] == '1' and r['level'] == '0' for r in failed)
+        assert all('0' not in r['building_levels'][1:] for r in failed)
+        assert failed[-1]['failed'] == '0'
+
+
+check_block()
 for mode in [[], ['--hold-half']]:
     selected = replay(*mode)
     split = replay(*mode, '--split-shadows')
