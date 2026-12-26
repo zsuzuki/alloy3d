@@ -8,6 +8,42 @@ static void Check(bool pass, const char *message)
   if (!pass)
     throw std::runtime_error(message);
 }
+static void CheckTreeLod()
+{
+  const open_world::TreeLodSettings lod{.1f, .1f};
+  const open_world::TreeHeight      height{7, 7};
+  alloy3d::ModelInstance            tree;
+  alloy3d::CameraData               camera;
+  camera.buildPerspective(.95f, 1, .1f, 1000);
+  const float pivot  = height.radius * camera.getProjectionMatrix().columns[1].y / lod.height;
+  auto        weight = [&](float distance)
+  {
+    camera.buildModelView({0, 7, distance}, {0, 7, 0}, {0, 1, 0});
+    return height.farWeight(camera, tree, lod);
+  };
+  // Approach, then back away. No dependence on prior frame or direction.
+  std::array<float, 41> path{};
+  for (int step = 0; step <= 40; ++step)
+  {
+    path[step] = weight(pivot * (1.2f - step * .01f));
+    Check(!step || path[step] <= path[step - 1], "approaching tree lost detail");
+  }
+  Check(path.front() == 1 && path.back() == 0 && std::abs(path[20] - .5f) < 1e-4f,
+        "tree transition has incorrect endpoints");
+  for (int step = 40; step >= 0; --step)
+    Check(weight(pivot * (1.2f - step * .01f)) == path[step], "return path changed LOD");
+  camera.buildPerspective(.5f, 1, .1f, 1000);
+  Check(weight(pivot) == 0, "zoom did not increase detail");
+  camera.buildPerspective(1.4f, 1, .1f, 1000);
+  Check(weight(pivot) == 1, "wide field did not reduce detail");
+  tree.scale = {2, 2, 2};
+  Check(weight(pivot) == 0, "tree scale was ignored");
+  tree.scale = {1, 1, 1};
+  camera.buildOrthographic(140, 1, .1f, 1000);
+  Check(weight(50) == weight(500) && std::abs(weight(50) - .5f) < 1e-4f,
+        "orthographic tree changed with distance");
+}
+
 static void CheckGrass(const open_world::World<int> &world, simd_float3 eye)
 {
   open_world::GrassWindow window, reference;
@@ -52,6 +88,7 @@ int main(int argc, char **argv)
   try
   {
     Check(argc == 2, "usage: navigation assets");
+    CheckTreeLod();
     open_world::World<int> world(argv[1],
                                  [](const auto &p)
                                  {

@@ -66,6 +66,14 @@ public:
           auto model = loader(path.string());
           return model && model->IsLoaded() ? model : nullptr;
         });
+    open_world::TreeLodSettings lod;
+    if (const char *value = std::getenv("ALLOY3D_WORLD_TREE_LOD"))
+      lod.height = open_world::LodNumber(value);
+    if (const char *value = std::getenv("ALLOY3D_WORLD_TREE_BAND"))
+      lod.band = open_world::LodNumber(value);
+    if (const char *value = std::getenv("ALLOY3D_WORLD_TREE_SHADOW"))
+      lod.shadowDistance = open_world::LodNumber(value);
+    world_->SetTreeLod(lod);
     eye_ = world_->landscape.Spawn();
     std::string error;
     riverShader_ = ctx.CreateModelMaterialShader(open_world::RiverMaterial, error);

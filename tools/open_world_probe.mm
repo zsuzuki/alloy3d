@@ -161,20 +161,39 @@ int main(int argc, char **argv)
   {
     try
     {
-      unsigned framesToReplay = 0;
-      bool     verify = false, passes = false;
+      unsigned                  framesToReplay = 0;
+      bool                      verify = false, passes = false;
+      open_world::ReplayOptions options;
       if (argc != 4)
       {
         Check(argc >= 6 && std::string_view(argv[4]) == "--replay",
               "usage: open_world_probe shaders assets output-prefix [--replay frames [--verify] "
-              "[--passes]]");
+              "[--passes] [--tree-lod height] [--tree-band fraction] [--tree-shadow metres] "
+              "[--fovy radians] [--capture-frame index]]");
+        std::unordered_set<std::string_view> flags;
         for (int arg = 6; arg < argc; ++arg)
         {
           const std::string_view flag(argv[arg]);
-          if (flag == "--verify" && !verify)
+          Check(flags.insert(flag).second, "duplicate replay option");
+          if (flag == "--verify")
             verify = true;
-          else if (flag == "--passes" && !passes)
+          else if (flag == "--passes")
             passes = true;
+          else if (flag == "--tree-lod" && arg + 1 < argc)
+            options.trees.height = open_world::LodNumber(argv[++arg]);
+          else if (flag == "--tree-band" && arg + 1 < argc)
+            options.trees.band = open_world::LodNumber(argv[++arg]);
+          else if (flag == "--tree-shadow" && arg + 1 < argc)
+            options.trees.shadowDistance = open_world::LodNumber(argv[++arg]);
+          else if (flag == "--fovy" && arg + 1 < argc)
+            options.fovy = open_world::LodNumber(argv[++arg]);
+          else if (flag == "--capture-frame" && arg + 1 < argc)
+          {
+            const auto value  = std::string_view(argv[++arg]);
+            const auto end    = value.data() + value.size();
+            const auto parsed = std::from_chars(value.data(), end, options.captureFrame.emplace());
+            Check(parsed.ec == std::errc{} && parsed.ptr == end, "invalid capture frame");
+          }
           else
             throw std::invalid_argument("unknown or duplicate replay option");
         }
@@ -183,6 +202,10 @@ int main(int argc, char **argv)
         Check(parsed.ec == std::errc{} && parsed.ptr == end && framesToReplay > 0 &&
                   framesToReplay <= 1000000,
               "invalid replay length (1..1000000)");
+        options.trees.validate();
+        Check(options.fovy > 0 && options.fovy < 3.14159265f, "invalid field of view");
+        Check(!options.captureFrame || (verify && *options.captureFrame < framesToReplay),
+              "capture requires --verify and a frame in replay range");
       }
       auto device = MTLCreateSystemDefaultDevice();
       if (!device)
@@ -213,7 +236,7 @@ int main(int argc, char **argv)
         [h.draw setFog:(alloy3d::Fog3D{true, {.48f, .66f, .79f}, 2000, 6000})];
         if (framesToReplay)
           open_world::Replay(
-              h, argv[2], argv[3], framesToReplay, verify, passes, waterShader, grassShader);
+              h, argv[2], argv[3], framesToReplay, verify, passes, options, waterShader, grassShader);
         else
           Circuit(h, argv[2], argv[3], waterShader, grassShader);
       }

@@ -10,8 +10,8 @@ import tempfile
 probe, shaders, assets = sys.argv[1:]
 
 
-def run(prefix, count, verify, passes=False):
-    cmd = [probe, shaders, assets, str(prefix), '--replay', str(count)]
+def run(prefix, count, verify, passes=False, extra=()):
+    cmd = [probe, shaders, assets, str(prefix), '--replay', str(count), *extra]
     if passes:
         cmd.append('--passes')
     result = subprocess.run(cmd + (['--verify'] if verify else []))
@@ -62,6 +62,12 @@ with tempfile.TemporaryDirectory() as tmp:
         result = subprocess.run([probe, shaders, assets, str(root / 'invalid'), '--replay', invalid],
                                 capture_output=True)
         assert result.returncode == 1 and b'invalid replay length' in result.stderr
+    for flags in [('--tree-lod', 'nan'), ('--tree-band', '.1'), ('--tree-shadow', '-1'),
+                  ('--tree-lod', '.1', '--tree-band', '1'), ('--fovy', '0'),
+                  ('--verify', '--capture-frame', '2'), ('--capture-frame', '0')]:
+        result = subprocess.run([probe, shaders, assets, str(root / 'invalid'), '--replay', '2',
+                                 *flags], capture_output=True)
+        assert result.returncode == 1 and not (root / 'invalid.csv').exists()
     a = run(root / 'a', 20, True)
     b = run(root / 'b', 20, True, passes=True)
     for i, (first, second) in enumerate(zip(a, b)):
@@ -70,3 +76,30 @@ with tempfile.TemporaryDirectory() as tmp:
         assert len({row[key] for row in a}) > 1, key
     for i, row in enumerate(run(root / 'timing', 2, False)):
         assert all(v == a[i][k] for k, v in row.items() if not k.endswith('_hash'))
+
+    lod = ['--tree-lod', '.14']
+    fade = lod + ['--tree-band', '.1']
+    hard = run(root / 'hard', 8, True, extra=lod)
+    mixed = run(root / 'mixed', 8, True, extra=fade + ['--capture-frame', '7'])
+    assert (root / 'mixed-7.bgra').stat().st_size == 2560 * 1600 * 4
+    assert mixed == run(root / 'repeat', 8, True, extra=fade)
+    low = run(root / 'low', 8, True, extra=fade + ['--tree-shadow', '0'])
+    assert any(int(row['tree_blend']) for row in mixed)
+    for base, h, m, s in zip(a, hard, mixed, low):
+        assert h['tree_blend'] == base['tree_blend'] == '0'
+        for row in [h, m, s]:
+            assert row['placements'] == base['placements']
+            assert (int(row['tree_near']) + int(row['tree_far']) - int(row['tree_blend'])
+                    == int(base['tree_near']) + int(base['tree_far']))
+        for key in ['tree_shadow_near', 'tree_shadow_far']:
+            assert h[key] == m[key] == base[key]
+        for key in ['tree_near', 'tree_far', 'tree_blend']:
+            assert s[key] == m[key]
+        assert s['tree_shadow_near'] == '0'
+        assert int(s['tree_shadow_far']) == int(m['tree_shadow_near']) + int(m['tree_shadow_far'])
+    zoom = run(root / 'zoom', 4, False, extra=lod + ['--fovy', '.5'])
+    wide = run(root / 'wide', 4, False, extra=lod + ['--fovy', '1.25'])
+    assert any(z['tree_near'] != w['tree_near'] for z, w in zip(zoom, wide))
+    for z, w in zip(zoom, wide):
+        for key in ['tree_shadow_near', 'tree_shadow_far']:
+            assert z[key] == w[key]

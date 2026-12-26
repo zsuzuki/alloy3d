@@ -1,6 +1,7 @@
 #pragma once
 #include "grass.h"
 #include "landscape.h"
+#include "tree_lod.h"
 #include <bitset>
 #include <alloy3d/model_instance.h>
 #include <alloy3d/model_wind.h>
@@ -76,6 +77,8 @@ public:
   struct FrameStats
   {
     size_t detailCells = 0, farCells = 0, placements = 0;
+    // Submitted candidates before the renderer's per-part frustum tests.
+    size_t treeNear = 0, treeFar = 0, treeBlend = 0, shadowNear = 0, shadowFar = 0;
   } frame;
 
 private:
@@ -86,6 +89,8 @@ private:
   Ptr                                                         grass_, river_, structures_, paths_;
   std::vector<alloy3d::ModelInstance>                         visibleGrass_;
   GrassWindow                                                 grassWindow_;
+  TreeLodSettings                                             treeLod_;
+  std::array<TreeHeight, 2>                                   treeHeights_{};
   std::bitset<Count>                                          buildingChunks_;
   std::unique_ptr<Stream>                                     stream_;
   std::array<std::vector<alloy3d::ModelInstance>, Assets * 3> batches_;
@@ -127,6 +132,41 @@ private:
     return result;
   }
 
+  void QueueTree(const Placement &p, const alloy3d::CameraData &camera, float distance, bool show,
+                 bool shadow)
+  {
+    // Color may use two complementary draws. The caster always uses
+    // one full-coverage placement, even outside the camera frustum.
+    const unsigned caster = p.kind + (distance > treeLod_.shadowDistance ? Kinds : 0);
+    if (show)
+    {
+      const float weight = treeLod_.height > 0
+                               ? treeHeights_[p.kind].farWeight(camera, p.instance, treeLod_)
+                               : float(distance > TreeLodSettings::legacyDistance);
+      if (weight > 0 && weight < 1)
+      {
+        auto tree     = p.instance;
+        tree.coverage = {0, 1 - weight};
+        batches_[Assets + p.kind].push_back(tree);
+        tree.coverage = {1 - weight, 1};
+        batches_[Assets + p.kind + Kinds].push_back(tree);
+        ++frame.treeBlend;
+      }
+      else
+      {
+        const unsigned color = p.kind + (weight == 1 ? Kinds : 0);
+        if (shadow && color == caster)
+        {
+          batches_[color].push_back(p.instance);
+          return;
+        }
+        batches_[Assets + color].push_back(p.instance);
+      }
+    }
+    if (shadow)
+      batches_[2 * Assets + caster].push_back(p.instance);
+  }
+
 public:
   World(std::filesystem::path root, Load load)
       : landscape(root), root_(std::move(root)), load_(std::move(load))
@@ -163,6 +203,22 @@ public:
     stream_ = std::make_unique<Stream>([this](unsigned key) { return LoadChunk(key); }, 4);
   }
   ~World() { stream_.reset(); }
+
+  void SetTreeLod(TreeLodSettings settings)
+  {
+    settings.validate();
+    std::array<TreeHeight, 2> heights{};
+    if (settings.height > 0)
+      for (unsigned i = 0; i < heights.size(); ++i)
+      {
+        alloy3d::Bounds3D bounds;
+        if (!shared_[i]->GetBounds(bounds) || !bounds.isValid() || bounds.min.y == bounds.max.y)
+          throw std::runtime_error("missing valley tree bounds");
+        heights[i] = {(bounds.max.y + bounds.min.y) * .5f, (bounds.max.y - bounds.min.y) * .5f};
+      }
+    treeHeights_ = heights;
+    treeLod_     = settings;
+  }
   void Update(simd_float3 eye, float dt)
   {
     eye_ = eye;
@@ -254,13 +310,25 @@ public:
           continue;
         for (const auto &p : chunk->buckets[b])
         {
-          const float    distance   = simd_length(p.instance.position - eye_);
-          const unsigned asset      = p.kind + (distance > 145 ? Kinds : 0);
-          const unsigned visibility = show ? (shadow ? 0 : 1) : 2;
-          batches_[visibility * Assets + asset].push_back(p.instance);
+          const float    distance = simd_length(p.instance.position - eye_);
+          const unsigned asset = p.kind + (distance > TreeLodSettings::legacyDistance ? Kinds : 0);
           ++frame.placements;
+          if (p.kind >= 2 || !treeLod_.enabled())
+          {
+            const unsigned visibility = show ? (shadow ? 0 : 1) : 2;
+            batches_[visibility * Assets + asset].push_back(p.instance);
+            continue;
+          }
+          QueueTree(p, camera, distance, show, shadow);
         }
       }
+    }
+    for (unsigned kind = 0; kind < 2; ++kind)
+    {
+      frame.treeNear += batches_[kind].size() + batches_[Assets + kind].size();
+      frame.treeFar += batches_[Kinds + kind].size() + batches_[Assets + Kinds + kind].size();
+      frame.shadowNear += batches_[kind].size() + batches_[2 * Assets + kind].size();
+      frame.shadowFar += batches_[Kinds + kind].size() + batches_[2 * Assets + Kinds + kind].size();
     }
     for (unsigned i = 0; i < batches_.size(); ++i)
       if (!batches_[i].empty())

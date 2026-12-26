@@ -4,6 +4,7 @@
 #include <bit>
 #include <fstream>
 #include <iomanip>
+#include <optional>
 #include <thread>
 
 namespace open_world
@@ -17,13 +18,21 @@ struct ReplayAsset
       : name(path.filename().string()), model(h.Load(path))
   {
   }
+  bool GetBounds(alloy3d::Bounds3D &bounds) const { return [model getBounds:&bounds]; }
   ~ReplayAsset() { [model release]; }
   ReplayAsset(const ReplayAsset &)            = delete;
   ReplayAsset &operator=(const ReplayAsset &) = delete;
 };
 
+struct ReplayOptions
+{
+  TreeLodSettings         trees;
+  float                   fovy = .95f;
+  std::optional<unsigned> captureFrame;
+};
+
 inline void Replay(Harness &h, const char *root, const char *prefix, unsigned frames, bool verify,
-                   bool passes, const alloy3d::ModelShaderPtr &water,
+                   bool passes, const ReplayOptions &options, const alloy3d::ModelShaderPtr &water,
                    const alloy3d::ModelShaderPtr &grass)
 {
   using Scene = World<ReplayAsset>;
@@ -35,7 +44,8 @@ inline void Replay(Harness &h, const char *root, const char *prefix, unsigned fr
   csv << std::setprecision(9)
       << "frame,seconds,x,y,z,yaw,resident,loaded,evicted,detail_cells,far_cells,placements,"
          "instances,shadow_only,draws,shadow_draws,update_ms,settle_ms,gather_ms,submit_ms,"
-         "encode_ms,gpu_ms,placement_hash,pixel_hash\n";
+         "encode_ms,gpu_ms,placement_hash,pixel_hash,tree_height,tree_band,tree_shadow_m,fovy,"
+         "tree_near,tree_far,tree_blend,tree_shadow_near,tree_shadow_far\n";
   using Timings = alloy3d::metal::PassTimings;
   std::unique_ptr<Timings> timings[3];
   std::ofstream            intervals;
@@ -55,6 +65,7 @@ inline void Replay(Harness &h, const char *root, const char *prefix, unsigned fr
                   return std::make_shared<ReplayAsset>(h, path);
                 }
               });
+  world.SetTreeLod(options.trees);
   struct Batch
   {
     const ReplayAsset                      *asset;
@@ -75,7 +86,7 @@ inline void Replay(Harness &h, const char *root, const char *prefix, unsigned fr
   } samples[3]{};
   constexpr uint64_t seed = 14695981039346656037ULL;
   auto mix     = [](uint64_t &hash, uint32_t value) { hash = (hash ^ value) * 1099511628211ULL; };
-  auto collect = [&](unsigned frame)
+  auto               collect = [&](unsigned frame)
   {
     const auto  slot = frame % 3;
     const auto &s    = samples[slot];
@@ -111,13 +122,26 @@ inline void Replay(Harness &h, const char *root, const char *prefix, unsigned fr
     if (verify)
     {
       uint64_t pixels = seed;
-      for (auto pixel : h.Read(slot))
+      const auto image = h.Read(slot);
+      for (auto pixel : image)
         mix(pixels, pixel);
+      if (options.captureFrame == frame)
+      {
+        const auto path = std::string(prefix) + "-" + std::to_string(frame) + ".bgra";
+        Check(!std::filesystem::exists(path), "replay snapshot exists");
+        std::ofstream file(path, std::ios::binary);
+        file.write(reinterpret_cast<const char *>(image.data()), image.size() * sizeof(uint32_t));
+        file.close();
+        Check(bool(file), "cannot save replay snapshot");
+      }
       csv << s.placements << ',' << pixels;
     }
     else
       csv << ',';
-    csv << '\n';
+    csv << ',' << options.trees.height << ',' << options.trees.band << ','
+        << options.trees.shadowDistance << ',' << options.fovy << ',' << s.scene.treeNear << ','
+        << s.scene.treeFar << ',' << s.scene.treeBlend << ',' << s.scene.shadowNear << ','
+        << s.scene.shadowFar << '\n';
   };
   for (unsigned frame = 0; frame < frames; ++frame)
     @autoreleasepool
@@ -132,7 +156,7 @@ inline void Replay(Harness &h, const char *root, const char *prefix, unsigned fr
       s.time             = float(frame) / 60;
       s.eye              = world.landscape.Tour(100 * s.time, s.yaw);
       alloy3d::CameraData camera;
-      camera.buildPerspective(.95f, float(h.size) / h.colors[slot].height, .25f, 7500);
+      camera.buildPerspective(options.fovy, float(h.size) / h.colors[slot].height, .25f, 7500);
       camera.buildModelView(s.eye,
                             s.eye + simd_float3{std::sin(s.yaw), std::sin(-.06f), -std::cos(s.yaw)},
                             {0, 1, 0});
