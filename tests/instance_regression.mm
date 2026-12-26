@@ -304,6 +304,87 @@ static void TestInstanceReuse(Harness &h, const std::filesystem::path &root)
   [single release];
 }
 
+static void TestWorldInstances(Harness &h, const std::filesystem::path &root)
+{
+  auto model = h.Load(root / "opaque_parts.glb");
+  [h.draw setFrustumCulling:true];
+  auto small = Placements(4);
+  // Two groups: camera changes select different IDs without changing the array.
+  for (size_t i = 2; i < small.size(); ++i)
+    small[i].position.x += 5;
+  std::vector<Instance> items(4099);
+  for (auto &item : items)
+    item.position.x = 20;
+  const size_t positions[] = {0, 4098, 65, 2048};
+  for (size_t i = 0; i < small.size(); ++i)
+    items[positions[i]] = small[i];
+  auto camera = [](int group)
+  {
+    alloy3d::CameraData c;
+    const float         x = group ? 5.f : 0.f;
+    c.buildModelView({x, 0, 0}, {x, 0, -1}, {0, 1, 0});
+    return c;
+  };
+  std::array<Pixels, 2> reference;
+  for (int i = 0; i < 2; ++i)
+  {
+    auto view    = camera(i);
+    reference[i] = h.Run(view, [&] { [h.draw drawModelInstances:model instances:small]; });
+    Visible(reference[i]);
+  }
+  Check(reference[0] != reference[1], "world reference lacks contrast");
+  Check([h.draw setWorldInstanceLibrary:h.library], "world instance pipeline");
+  auto submit = [&]
+  {
+    [h.draw drawModelInstances:model instances:std::span(items).first(128)];
+    [h.draw drawModelInstances:model instances:std::span(items).subspan(128)];
+  };
+  for (int frame = 0; frame < 12; ++frame)
+  {
+    const auto slot = frame % 3;
+    if (frame >= 3)
+      Check(h.Read(slot) == reference[(frame - 3) % 2], "world page overwritten or stale ID");
+    h.Begin(slot);
+    auto view = camera(frame % 2);
+    submit();
+    h.Encode(slot, view);
+    [h.commands[slot] commit];
+    const auto reuse = [h.draw instanceReuse];
+    Check(reuse.worldSpace && reuse.visibleIDs == 4 &&
+              reuse.baseUniforms == (frame < 3 ? 0 : items.size()),
+          "world prefix not reused");
+  }
+  for (int frame = 9; frame < 12; ++frame)
+    Check(h.Read(frame % 3) == reference[frame % 2], "world frame tail");
+
+  // Keep the view constant across a layout change on the same page.
+  auto view = camera(1);
+  for (int pass = 0; pass < 2; ++pass)
+  {
+    [h.draw setFrustumCulling:pass != 0];
+    for (int frame = 0; frame < 3; ++frame)
+    {
+      Check(h.Run(view, submit) == reference[1], "wrong layout on page reuse");
+      const auto reuse = [h.draw instanceReuse];
+      Check(reuse.worldSpace == (pass != 0) && !reuse.baseUniforms, "stale layout bit");
+    }
+  }
+  items[65].scale.x *= -1;
+  h.Run(view, submit);
+  Check(![h.draw instanceReuse].worldSpace, "mixed parity used world pipeline");
+  items[65].scale.x *= -1;
+  items[65].coverage = {0, .5f};
+  h.Run(view, submit);
+  Check(![h.draw instanceReuse].worldSpace, "partial coverage used solid shader");
+  [h.draw releaseUnusedMemory];
+  for (int frame = 0; frame < 3; ++frame)
+    h.Run(view, [] {});
+  Check(![h.draw memoryStats].instanceBufferBytes, "world pages not released");
+  [h.draw setWorldInstanceLibrary:nil];
+  [h.draw setFrustumCulling:false];
+  [model release];
+}
+
 static std::vector<simd_float4x4> Pose(MetalModel *model)
 {
   std::vector<simd_float4x4> result([model rigCount]);
@@ -517,6 +598,7 @@ int main(int argc, char **argv)
         TestNormals(h, argv[2]);
         TestInstances(h, argv[2]);
         TestInstanceReuse(h, argv[2]);
+        TestWorldInstances(h, argv[2]);
         TestOpaqueBatching(h, argv[2]);
         TestSharing(h, argv[3]);
         if (argc > 4 && std::strcmp(argv[4], "--benchmark") == 0)

@@ -26,7 +26,8 @@ typedef NS_ENUM(EnumBackingType, BufferIndex) {
   BufferIndexUniforms      = 2,
   BufferIndexJointMatrices = 3,
   BufferIndexInstances     = 4,
-  BufferIndexMaterial      = 5
+  BufferIndexMaterial      = 5,
+  BufferIndexVisibleIDs    = 6
 };
 
 typedef NS_ENUM(EnumBackingType, VertexAttribute) {

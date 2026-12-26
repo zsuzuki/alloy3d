@@ -41,5 +41,15 @@ with tempfile.TemporaryDirectory() as temp:
                 empty = row['pixel_hash']
             else:
                 assert row['pixel_hash'] != empty
+    for name, parts in [('normals', 1), ('opaque_parts', 2)]:
+        for extra in [[], ['--perspective', '--moving', '1'], ['--visible', '0'],
+                      ['--visible', '100'], ['--shadows'], ['--count', '4095']]:
+            args = ['--pan', '--batch', '103', *extra]
+            direct = run(name, *args)
+            world = run(name, '--world', *args)
+            enabled = '--shadows' not in extra and '--count' not in extra
+            assert int(world['world_space']) == enabled
+            assert int(world['visible_ids']) == (parts * int(world['inside']) if enabled else 0)
+            assert world['pixel_hash'] == direct['pixel_hash']
     run('normals', '--visible', '101', invalid=True)
     run('normals', '--batch', '0', invalid=True)

@@ -57,6 +57,7 @@ struct InstanceHistory
   std::vector<uint8_t>                validPages;
   simd_float4x4                       views[3]{};
   bool                                hasTransforms = false;
+  bool                                worldSpace[3]{};
 
   void finish(std::vector<alloy3d::ModelInstance> &current)
   {
@@ -554,6 +555,8 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   alloy3d::metal::InstanceReuse                        instanceReuse_;
   std::vector<size_t>                                 visibleInstances_;
   alloy3d::metal::VertexBuffer<ModelInstanceUniforms> instanceBuffers_[3];
+  alloy3d::metal::VertexBuffer<uint32_t>              visibleIDs_[3];
+  id<MTLRenderPipelineState>                          worldInstancePipeline_;
   NSUInteger                                          modelDrawCalls_;
   alloy3d::ModelLighting3D                            modelLighting_;
   std::vector<PunctualUniforms>                       lights_;
@@ -1052,6 +1055,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
     [shadowPipelines_[i] release];
   }
   [opaqueInstanceShadow_ release];
+  [worldInstancePipeline_ release];
   [fontRender_ release];
   [textTextureCache_ release];
   [pipelineState_ release];
@@ -1931,14 +1935,66 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   hemisphereSettings_.up = simd_make_float3(up.x, up.y, up.z);
 }
 
+- (bool)setWorldInstanceLibrary:(id<MTLLibrary>)library
+{
+  if (instancesPrepared_)
+    return false;
+  [worldInstancePipeline_ release];
+  worldInstancePipeline_ = nil;
+  if (!library)
+    return true;
+  NSError *error        = nil;
+  auto     desc         = [[[MTLRenderPipelineDescriptor alloc] init] autorelease];
+  desc.label            = @"Alloy3D world-space instance experiment";
+  desc.vertexFunction   = [[library newFunctionWithName:@"worldInstanceVert3d"] autorelease];
+  desc.fragmentFunction = [NewModelFragment(library, false, &error, true) autorelease];
+  if (!desc.vertexFunction || !desc.fragmentFunction)
+    return false;
+  desc.rasterSampleCount          = sampleCount_;
+  desc.depthAttachmentPixelFormat = desc.stencilAttachmentPixelFormat = depthFormat_;
+  desc.colorAttachments[0].pixelFormat                                = colorFormat_;
+  worldInstancePipeline_ = [device_ newRenderPipelineStateWithDescriptor:desc error:&error];
+  return worldInstancePipeline_ != nil;
+}
+
+// One prefix layout per page. Reject the whole frame if a consumer needs
+// view-relative uniforms, or the original ID cannot be represented in 32 bits.
+- (bool)canUseWorldInstances
+{
+  if (!worldInstancePipeline_ || !frustumCulling_ || shadowSettings_.enabled ||
+      modelLighting_.pointShadowCount || planar_.strength > 0 ||
+      modelInstances_.size() < InstanceHistory::threshold || modelInstances_.size() > UINT32_MAX)
+    return false;
+  size_t remaining = device_.maxBufferLength / sizeof(uint32_t);
+  for (const auto &draw : drawModelList_)
+  {
+    if (!draw.instanceCount)
+      continue;
+    if (draw.shader || draw.visibility.background || !draw.fullInstanceCoverage ||
+        !draw.instanceParity || draw.wind.strength > 0)
+      return false;
+    for (ModelPart *part in draw.model.parts)
+    {
+      if (part.alphaMode || !part.rigidVertexStride || !part.renderBounds.isValid() ||
+          (!part.doubleSided && ModelCullMode(part, draw.instanceParity) == MTLCullModeNone) ||
+          draw.instanceCount > remaining)
+        return false;
+      remaining -= draw.instanceCount;
+    }
+  }
+  return true;
+}
+
 - (void)prepareInstances:(simd_float4x4)view
 {
   if (instancesPrepared_)
     return;
   // A shadow pass or multiple parts can reuse the same uniforms. For single-part
   // color batches, only write uniforms for placements that survive culling.
+  const bool world          = worldInstancePipeline_ && [self canUseWorldInstances];
+  instanceReuse_.worldSpace = world;
   deferInstanceUniforms_ =
-      frustumCulling_ && !shadowSettings_.enabled && !modelLighting_.pointShadowCount &&
+      !world && frustumCulling_ && !shadowSettings_.enabled && !modelLighting_.pointShadowCount &&
       !modelInstances_.empty() &&
       std::none_of(drawModelList_.begin(),
                    drawModelList_.end(),
@@ -1958,8 +2014,9 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   const bool cache   = size >= InstanceHistory::threshold;
   if (!cache)
     history.previous.clear();
-  const bool compare  = cache && history.previous.size() == size;
-  const bool sameView = compare && !std::memcmp(&view, &history.views[pageIndex_], sizeof(view));
+  const bool compare   = cache && history.previous.size() == size;
+  const bool sameSpace = compare && history.worldSpace[pageIndex_] == world &&
+                         (world || !std::memcmp(&view, &history.views[pageIndex_], sizeof(view)));
   if (cache)
     history.validPages.resize((size + InstanceHistory::blockSize - 1) / InstanceHistory::blockSize);
 
@@ -1973,7 +2030,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
                                                     (end - first) * sizeof(alloy3d::ModelInstance));
     uint8_t    pages      = same ? history.validPages[block] : 0;
     const bool reuseWorld = same && needTransforms && history.hasTransforms;
-    const bool reuseBase  = !deferInstanceUniforms_ && sameView && (pages & pageBit);
+    const bool reuseBase  = !deferInstanceUniforms_ && sameSpace && (pages & pageBit);
     if (reuseWorld)
       instanceReuse_.worldTransforms += end - first;
     if (reuseBase)
@@ -1990,15 +2047,16 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
         if (writeWorld)
           instanceTransforms_[i] = transform;
         if (writeBase)
-          WriteInstance(instances[i], source, simd_mul(view, transform));
+          WriteInstance(instances[i], source, world ? transform : simd_mul(view, transform));
       }
     if (cache)
       history.validPages[block] = deferInstanceUniforms_ ? pages & ~pageBit : pages | pageBit;
     first = end;
   }
-  history.views[pageIndex_] = view;
-  history.hasTransforms     = needTransforms;
-  instanceUsed_             = count;
+  history.worldSpace[pageIndex_] = world;
+  history.views[pageIndex_]      = view;
+  history.hasTransforms          = needTransforms;
+  instanceUsed_                  = count;
   instancesPrepared_        = true;
 }
 
@@ -2739,7 +2797,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
         boundMaterial = material;
         hasMaterial = true;
       };
-      auto drawPart = [&](const DrawModel3D &dmodel, ModelPart *part, bool blend)
+      auto drawPart = [&](const DrawModel3D &dmodel, ModelPart *part, bool blend, bool world = false)
       {
         if (boundAnisotropy != dmodel.maxAnisotropy)
         {
@@ -2780,6 +2838,8 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
                                                                                   : int(blend)]
                                            : (instanced ? pipelineStateModelInstances_[mode]
                                                         : pipelineStateModel_[mode]);
+        if (world)
+          pipeline = worldInstancePipeline_;
         bindPipeline(pipeline, cullMode);
         if (shader)
           [renderEncoder setFragmentBytes:&parameters length:sizeof(parameters) atIndex:6];
@@ -2896,6 +2956,34 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
             const auto bounds = WindBounds(part.renderBounds, dmodel.wind);
             if (dmodel.instanceCount)
             {
+              if (instanceReuse_.worldSpace)
+              {
+                const auto offset = instanceReuse_.visibleIDs;
+                auto      &page   = visibleIDs_[pageIndex_];
+                uint32_t  *ids;
+                {
+                  SimpleGuard guard(modelLock_);
+                  ids = page.append(device_, offset, dmodel.instanceCount);
+                }
+                size_t count = 0;
+                for (size_t i = 0; i < dmodel.instanceCount; ++i)
+                {
+                  const auto index = dmodel.instanceOffset + i;
+                  if (frustum.intersects(bounds, instanceTransforms_[index]))
+                    ids[count++] = static_cast<uint32_t>(index);
+                }
+                if (count)
+                {
+                  [renderEncoder setVertexBuffer:page.buffer()
+                                          offset:offset * sizeof(uint32_t)
+                                         atIndex:BufferIndexVisibleIDs];
+                  instanceReuse_.visibleIDs += count;
+                  // IDs are absolute indices into the shared page, not batch-relative.
+                  DrawModel3D selected(dmodel, 0, count);
+                  drawPart(selected, part, false, true);
+                }
+                continue;
+              }
               visible.clear();
               for (size_t i = 0; i < dmodel.instanceCount; ++i)
               {
@@ -3096,6 +3184,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
     verticesPlane_[pageIndex_].releaseUnused();
     textVertices_[pageIndex_].releaseUnused();
     instanceBuffers_[pageIndex_].releaseUnused();
+    visibleIDs_[pageIndex_].releaseUnused();
     instanceHistory_.previous.clear();
     lightBuffers_[pageIndex_].releaseUnused();
     reflectedLights_[pageIndex_].releaseUnused();
@@ -3146,7 +3235,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   {
     stats.vertexBufferBytes +=
         vertices_[page].bytes() + verticesPlane_[page].bytes() + textVertices_[page].bytes();
-    stats.instanceBufferBytes += instanceBuffers_[page].bytes();
+    stats.instanceBufferBytes += instanceBuffers_[page].bytes() + visibleIDs_[page].bytes();
     stats.lightBufferBytes += lightBuffers_[page].bytes() + reflectedLights_[page].bytes();
     stats.planarReflectionBytes += reflection_[page].bytes();
     stats.releasePending |= releasePending_[page];

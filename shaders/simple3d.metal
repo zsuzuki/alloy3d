@@ -197,16 +197,14 @@ vertex v2f modelVert3d(device const uchar             *vertexData [[buffer(0)]],
   return o;
 }
 
-vertex v2f modelInstanceVert3d(device const uchar                  *vertexData [[buffer(0)]],
-                               device const Uniforms              &cameraData [[buffer(1)]],
-                               device const float4x4              *jointMatrices [[buffer(3)]],
-                               device const ModelInstanceUniforms *instances [[buffer(4)]],
-                               constant MaterialUniforms          &material [[buffer(5)]],
-                               uint vertexId [[vertex_id]], uint instanceId [[instance_id]])
+template <typename Placement>
+inline v2f TransformInstance(device const uchar *vertexData, device const Uniforms &cameraData,
+                             device const float4x4 *jointMatrices,
+                             const Placement &instance,
+                             constant MaterialUniforms &material, uint vertexId)
 {
   v2f                                 o{};
   const auto vd = ReadModelVertex(vertexData, vertexId, material.rigidVertexStride);
-  const device ModelInstanceUniforms &instance = instances[instanceId];
   float4                              position;
   float3                              normal;
   float                               orientation;
@@ -241,6 +239,48 @@ vertex v2f modelInstanceVert3d(device const uchar                  *vertexData [
                             vd.tangent.w * (o.mirrored ? -1.f : 1.f));
   return o;
 }
+
+vertex v2f modelInstanceVert3d(device const uchar                  *vertexData [[buffer(0)]],
+                               device const Uniforms              &cameraData [[buffer(1)]],
+                               device const float4x4              *jointMatrices [[buffer(3)]],
+                               device const ModelInstanceUniforms *instances [[buffer(4)]],
+                               constant MaterialUniforms          &material [[buffer(5)]],
+                               uint vertexId [[vertex_id]], uint instanceId [[instance_id]])
+{
+  const device auto &instance = instances[instanceId];
+  return TransformInstance(vertexData, cameraData, jointMatrices, instance, material, vertexId);
+}
+
+#ifndef ALLOY3D_CUSTOM_SURFACE
+// Same layout, but the persistent prefix stores world transforms. The CPU
+// compacts only the original placement indices in draw order for each part.
+vertex v2f worldInstanceVert3d(device const uchar                  *vertexData [[buffer(0)]],
+                               device const Uniforms              &cameraData [[buffer(1)]],
+                               device const float4x4              *jointMatrices [[buffer(3)]],
+                               device const ModelInstanceUniforms *instances [[buffer(4)]],
+                               constant MaterialUniforms          &material [[buffer(5)]],
+                               device const uint *visible [[buffer(6)]],
+                               uint vertexId [[vertex_id]], uint instanceId [[instance_id]])
+{
+  const device auto &instance = instances[visible[instanceId]];
+  // Match simd_mul's column order rather than re-associating the camera
+  // translation with the projection on near-coincident triangles.
+  float4x4 modelView;
+  const float4x4 view = cameraData.worldTransform;
+  for (uint i = 0; i < 4; ++i)
+  {
+    const float4 c = instance.modelView[i];
+    float4 col = view[0] * c.x;
+    col = fma(view[1], float4(c.y), col);
+    col = fma(view[2], float4(c.z), col);
+    modelView[i] = fma(view[3], float4(c.w), col);
+  }
+  ModelInstanceUniforms transformed = instance;
+  transformed.modelView = modelView;
+  transformed.normalTransform = cameraData.worldNormalTransform * instance.normalTransform;
+  return TransformInstance(vertexData, cameraData, jointMatrices, transformed, material, vertexId);
+}
+#endif
 
 fragment half4 simpleFrag3d(v2f in [[stage_in]], texture2d<half, access::sample> tex [[texture(0)]],
                             device const Uniforms &cameraData [[buffer(1)]])

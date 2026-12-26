@@ -14,7 +14,7 @@ using Clock = std::chrono::steady_clock;
 struct Options
 {
   unsigned    count = 10000, visible = 50, moving = 0, frames = 30, batch = 100000;
-  bool        shadows = false, cull = true, pan = false;
+  bool        shadows = false, cull = true, pan = false, world = false, perspective = false;
   std::string capture;
 };
 
@@ -22,7 +22,8 @@ Options Parse(int argc, char **argv)
 {
   Check(argc >= 3,
         "usage: alloy3d_instance_bench shaders model [--count N] [--batch N] [--visible %] "
-        "[--moving %] [--frames N] [--pan] [--shadows] [--no-cull] [--capture file.bgra]");
+        "[--moving %] [--frames N] [--pan] [--perspective] [--world] [--shadows] [--no-cull] "
+        "[--capture file.bgra]");
   Options opt;
   for (int i = 3; i < argc; ++i)
   {
@@ -47,6 +48,10 @@ Options Parse(int argc, char **argv)
       opt.moving = number(0, 100);
     else if (arg == "--frames")
       opt.frames = number(1, 10000);
+    else if (arg == "--perspective")
+      opt.perspective = true;
+    else if (arg == "--world")
+      opt.world = true;
     else if (arg == "--shadows")
       opt.shadows = true;
     else if (arg == "--no-cull")
@@ -104,6 +109,8 @@ void Run(id<MTLDevice> device, const char *shader, const char *file, const Optio
   Check(model.get().parts.count != 0, "missing parts");
   const auto visible = opt.count * opt.visible / 100, moving = opt.count * opt.moving / 100;
   auto       items = Grid(model.get(), opt.count, visible);
+  if (opt.world)
+    Check([h.draw setWorldInstanceLibrary:h.library], "world instance pipeline unavailable");
   [h.draw setFrustumCulling:opt.cull];
   [h.draw setShadowCulling:opt.cull];
   if (opt.shadows)
@@ -116,7 +123,10 @@ void Run(id<MTLDevice> device, const char *shader, const char *file, const Optio
     [h.draw setDirectionalShadow:shadow];
   }
   alloy3d::CameraData camera;
-  camera.buildOrthographic(2, 1, .1f, 10);
+  if (opt.perspective)
+    camera.buildPerspective(.62f, 1, .1f, 10);
+  else
+    camera.buildOrthographic(2, 1, .1f, 10);
   constexpr unsigned warmup   = 6;
   const auto         total    = warmup + opt.frames;
   size_t             expected = 0;
@@ -143,7 +153,10 @@ void Run(id<MTLDevice> device, const char *shader, const char *file, const Optio
       const auto slot = f % 3;
       h.Begin(slot);
       const float x = opt.pan ? .06f * std::sin(f * .11f) : 0;
-      camera.buildModelView({x, 0, 4}, {x, 0, 0}, {0, 1, 0});
+      if (opt.perspective)
+        camera.buildModelView({.45f + x, .32f, 4}, {0, 0, 0}, {0, 1, 0});
+      else
+        camera.buildModelView({x, 0, 4}, {x, 0, 0}, {0, 1, 0});
       const auto start = Clock::now();
       for (unsigned i = 0; i < moving; ++i)
         items[i].rotation.y = float(i % 71) * .075f + f * .03f;
@@ -183,7 +196,7 @@ void Run(id<MTLDevice> device, const char *shader, const char *file, const Optio
   std::cout << "count,batch,inside,moving,pan,cull,shadows,parts,triangles,draws,shadow_draws,"
                "instance_bytes,"
                "frames,update_ms,submit_ms,encode_ms,gpu_samples,gpu_ms,pixel_hash,encode_p95_ms,"
-               "gpu_p95_ms,reused_world,reused_base\n"
+               "gpu_p95_ms,reused_world,reused_base,world_space,visible_ids,perspective\n"
             << opt.count << ',' << std::min(opt.count, opt.batch) << ',' << visible << ',' << moving
             << ',' << opt.pan << ',' << opt.cull << ',' << opt.shadows << ','
             << model.get().parts.count << ',' << triangles << ',' << draws << ',' << shadows << ','
@@ -197,7 +210,8 @@ void Run(id<MTLDevice> device, const char *shader, const char *file, const Optio
   if (!gpu.empty())
     std::cout << gpu[(gpu.size() * 95 - 1) / 100];
   const auto reuse = [h.draw instanceReuse];
-  std::cout << ',' << reuse.worldTransforms << ',' << reuse.baseUniforms << '\n';
+  std::cout << ',' << reuse.worldTransforms << ',' << reuse.baseUniforms << ',' << reuse.worldSpace
+            << ',' << reuse.visibleIDs << ',' << opt.perspective << '\n';
 }
 } // namespace
 
