@@ -396,7 +396,9 @@ if(ALLOY3D_BUILD_MODEL_BENCH)
   if(ALLOY3D_TOWN_BUILD_DIR)
     add_test(NAME town_building_replay COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/town_building_replay.py"
       $<TARGET_FILE:alloy3d_town_bench> ${CMAKE_BINARY_DIR}/shaders/shaders.metallib "${ALLOY3D_TOWN_BUILD_DIR}")
-    set_tests_properties(town_building_replay PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77 TIMEOUT 120)
+    add_test(NAME town_six_buildings COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/town_six_buildings.py"
+      $<TARGET_FILE:alloy3d_town_bench> ${CMAKE_BINARY_DIR}/shaders/shaders.metallib "${ALLOY3D_TOWN_BUILD_DIR}")
+    set_tests_properties(town_building_replay town_six_buildings PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77 TIMEOUT 120)
   endif()
   set(ALLOY3D_TOWN_CARGO_DIR "" CACHE PATH "Optional external river town cargo-shadow directory")
   if(ALLOY3D_TOWN_CARGO_DIR)

@@ -33,6 +33,19 @@ struct WalkPoint
   size_t      shop  = 0; // Index into Shops for the three-store walk only.
 };
 
+// Repeatable far-range camera path for the v1 block. Approach the first
+// walk.json view from the west bank and return, using automatic LOD.
+inline std::vector<WalkPoint> BankWalk()
+{
+  std::vector<WalkPoint> points;
+  for (int i = 0; i <= 26; ++i)
+  {
+    const float x = -40.f + .5f * std::min(i, 26 - i);
+    points.push_back({.5f * i / 1.55f, {x, 1.755f, 0}, {5, 3, -6}, 0});
+  }
+  return points;
+}
+
 // Preserve the endpoints, including a final fractional sample interval.
 inline std::vector<WalkPoint> Resample(const std::vector<WalkPoint> &points, unsigned hz)
 {

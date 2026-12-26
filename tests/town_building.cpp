@@ -325,6 +325,20 @@ int main()
     CheckVisits();
     CheckShopWalk();
 
+    const auto bank = BankWalk();
+    Check(bank.size() == 27 && bank.front().eye.x == -40.f && bank[13].eye.x == -33.5f,
+          "unexpected far camera endpoints");
+    for (unsigned hz : {0u, 60u, 120u})
+    {
+      const auto path = Resample(bank, hz);
+      Check(simd_equal(path.front().eye, path.back().eye) &&
+                std::ranges::all_of(
+                    path,
+                    [](const auto &p)
+                    { return p.eye.x >= -40 && p.eye.x <= -33.5f && p.doorTime == 0; }),
+            "far camera left the bank");
+    }
+
     std::vector<WalkPoint> walk    = {{0, {0, 1, 0}, {0, 2, 0}, 0},
                                       {1, {4, 1, 0}, {4, 2, 0}, 0},
                                       {1.75f, {4, 1, 0}, {4, 2, 0}, .75f}};

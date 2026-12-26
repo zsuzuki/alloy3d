@@ -1,12 +1,12 @@
 # Alloy3D 開発の引き継ぎ
 
-**Phase 5.2b の雑貨店1棟は Step 3（入口の準備待ち・退出・再訪）まで検証済み。複数棟の共通キューと棟別の描画リストを実装し、3店舗への入退店・再訪・読み込み失敗時の動作を確認。街区HLODは未実施。** 初回の記録は本体 `main` の `378111e` が基準。開発方針は [AGENTS.md](../AGENTS.md)、以後の進捗は [大規模描画の開発計画](large-scene-plan-ja.md) とGit履歴を確認する。
+**Phase 5.2b の雑貨店1棟は Step 3（入口の準備待ち・退出・再訪）まで検証済み。全6棟で部材の共有・非同期読み込み・解放を検証し、街区HLOD導入前の比較基準を計測済み。入退店と再訪は3店舗まで。街区HLODは未実施。** 初回の記録は本体 `main` の `378111e` が基準。開発方針は [AGENTS.md](../AGENTS.md)、以後の進捗は [大規模描画の開発計画](large-scene-plan-ja.md) とGit履歴を確認する。
 
 ## 最初の10分
 
 1. 本体で `git status -sb`、`git log -5 --oneline` を確認する。記録時点は作業ツリーに変更なし、`origin/main` より51コミット先行、未push。これはこの文書を追加する前の数。別の環境ではリモートだけで同じ内容が得られるとは限らない。`git merge-base --is-ancestor 378111e HEAD` で基準を含むか確認する。見つからなくても勝手にリセットしない。
-2. `git -C ../alloy3d-river-town status -sb` で制作側も確認する。記録時のHEADは `938e4d4` で、雑貨店の生成スクリプト・経路・文書には未コミットの作業がある。実データはローカルの `build/` に生成済み。**本体の担当は制作側を変更しない。** 別環境で不足している場合は制作担当から提供を受けるか、外部データ不要の試験から進める。
-3. [街のベンチと最新の実測](../samples/river_town/README.md) を読む。`samples/river_town/bench.mm` の `Building` と `ReplayBuilding()`、`building_lod.h` の `BuildingLod`、`tests/town_building.cpp` と `tests/town_building_replay.py` を確認する。
+2. `git --no-optional-locks -C ../alloy3d-river-town status -sb` で制作側も確認する。6棟計測時のHEADは `8b947a8` で、薬草店・倉庫の生成スクリプトと文書には未コミットの変更がある。計測にはローカルの `build/` から照合済みの出力をコピーして使った。**本体の担当は制作側を変更しない。** 別環境で不足している場合は制作担当から提供を受けるか、外部データ不要の試験から進める。
+3. [街のベンチと最新の実測](../samples/river_town/README.md) を読む。`samples/river_town/bench.mm` の `Building` と `ReplayBuilding()`、`building_lod.h` の `BuildingLod`、`tests/town_building.cpp`、`tests/town_building_replay.py`、`tests/town_six_buildings.py` を確認する。
 4. 下記の手順で変更前の基準を再現する。履歴をたどるなら `7076bfd`（設備状態）→ `6f09bd9`（部材別LOD）→ `378111e`（影の分離試験）。既定の経路を残したまま新しい方式を比較できるようにする。
 
 ## 雑貨店の部材ストリーミングと次の実装
@@ -33,6 +33,7 @@
 
 6. **[複数棟のストリーミング](../samples/river_town/README.md#複数棟のストリーミング)を実装。** `--add-lod shop_house_02 ディレクトリ` で `baker` と `lane` をまとめて置換する。部材はアセット単位で共有し、設備の操作とLODは配置単位で分ける。自動試験は雑貨店を複製した合成3棟でも動く。
 7. **[3店舗への入退店と再訪](../samples/river_town/README.md#3店舗への入退店と再訪)を検証。** 制作側の `8b947a8` でパン屋が確定。`--add-lod shop_house_02 ディレクトリ --visit` は `baker` → `spindle` → `lane` を2周する。入店は訪問先の必要部材だけで判断し、失敗した店内を飛ばして次の店舗へ進む。対岸では両アセットの遠景・設備だけに戻るまで待つ。実景の60Hz補間4走行は入口待ちなし。初期化の中央値は先読み5.878ms、非同期2.251ms。GPU時間はほぼ同じで、切替時の送信間隔は延びた。
+8. **[全6棟の個別LOD比較](../samples/river_town/README.md#全6棟の個別lod比較)を追加。** 4種類の部材を使い、通常往復では雑貨店を操作し、対岸の `--bank` では全棟を遠景に保つ。非同期走行の実際の表示LODを `--lod-reference` で再生し、60Hz補間3,595枚の画素検査値が一致した。[measure.py](../samples/river_town/measure.py) で詳細固定・自動先読み・自動非同期を比較できる。通常往復で初期化は先読み16.545ms、非同期7.865ms。対岸の個別LODで通常命令の中央値は214回。
 
 ### 完了の判断基準
 
@@ -64,12 +65,23 @@ ctest --test-dir build -j 3 --output-on-failure
 t="$PWD/../alloy3d-river-town/build"
 (cd "$t" && shasum -a 256 -c ../layout/harbour-v1.sha256)
 (cd "$t/building-lod" && shasum -a 256 -c assets.sha256)
-if test -d "$t/building-lod-shop_house_02"; then
-  (cd "$t/building-lod-shop_house_02" && shasum -a 256 -c assets.sha256)
-fi
+for asset in shop_house_02 shop_house_03 warehouse_01; do
+  if test -d "$t/building-lod-$asset"; then
+    (cd "$t/building-lod-$asset" && shasum -a 256 -c assets.sha256)
+  fi
+done
 ```
 
-初回街区20件と各部材セット12件を照合する。パン屋の対応表があれば `town_building_replay` は実物での入退店試験も実行する。差があれば生成や上書きをせず、版と制作状況を確認する。次の例は標準設定と分けてビルドする。片方しかない場合は該当する指定だけを使う。
+初回街区20件と各部材セット12件を照合する。6棟計測時の `assets.sha256` 自体のSHA-256は次のとおり。
+
+| アセット | SHA-256 |
+|---|---|
+| `shop_house_01` | `32ef6a7be30f63011af7e39c8d75b6256c721d70171bc332b49e27e069ee9deb` |
+| `shop_house_02` | `d243205dfca906d8b7914571caa5b227ffa587629f7c58270afc4a1b3557902d` |
+| `shop_house_03` | `0bc42d9eaeb90fa91daad13a1e9e0f5b609f58092ed2dc69522a5adb2a743efa` |
+| `warehouse_01` | `4512e81b574f53610b8418af6cdc0f2fe78badcd1613e1f470cee56563390b0e` |
+
+パン屋の対応表があれば `town_building_replay` は実物での入退店試験も実行する。差があれば生成や上書きをせず、版と制作状況を確認する。次の例は標準設定と分けてビルドする。片方しかない場合は該当する指定だけを使う。
 
 ```sh
 b=build/town-tests
@@ -80,7 +92,7 @@ ctest --test-dir "$b" -R '^town_|^shadow_regression$' --output-on-failure
 ctest --test-dir "$b" -j 3 --output-on-failure
 ```
 
-前者の指定で `town_building_replay`、後者で `town_cargo_replay` と `town_equipment_replay` が増える。記録時は両方を有効にして**全62件成功、スキップなし、60.13秒**。記録はローカルの `build/shop-lod/fulltests.log`。テスト数や所要時間を固定の合格条件にはしない。
+前者の指定で `town_building_replay` と `town_six_buildings`、後者で `town_cargo_replay` と `town_equipment_replay` が増える。6棟試験は4種類の部材ディレクトリが揃わない場合にスキップする。記録時は両方を有効にして**全63件成功、スキップなし、40.88秒**。テスト数や所要時間を固定の合格条件にはしない。
 
 ### 街の再生と速度比較
 
@@ -172,7 +184,7 @@ walk --hz 60 --level 0 > "$out/fixed2.csv"
 
 次の順序は、性能の支配要因と制作側の進捗に応じて見直す。
 
-1. 現在の3店舗の入退店は初回街区の固定経路。全6棟への展開に向けた次の部材候補は `shop_house_03`（`herbs`）、`warehouse_01`（`wharf`、`east_store`）。大量配置の合成試験は本体側で生成し、実景と区別する。
-2. 街区HLODは静的な外観だけを集約する。入室可能な建物を基本とし、橋・路地・開口を残す。扉・灯火・水面・可動荷物を焼き込まない。集約対象の配置IDを記録し、個別表示と同時に描かない。[場面の設計](large-scene-samples-ja.md)・[資産の分担](river-town-assets-ja.md)
+1. 次は3店舗の入退店・再訪を薬草店 `herbs`、倉庫 `wharf` と `east_store` に広げる。部材は4種類とも揃った。倉庫は3方向の扉と `store_lamp` を持つ。同じ部材を共有する2棟で設備の状態を独立に保てることも確認する。大量配置の合成試験は本体側で生成し、実景と区別する。
+2. 街区HLODは静的な外観だけを集約する。入室可能な建物を基本とし、橋・路地・開口を残す。透明なガラスの描画順を保つ。扉・灯火・水面・可動荷物を焼き込まない。集約対象の配置IDを記録し、個別表示と同時に描かない。[場面の設計](large-scene-samples-ja.md)・[資産の分担](river-town-assets-ja.md)
 3. 実景でのGPU選別、区画単位の永続配置更新、テクスチャ常駐管理を測定する。影の分離は負荷条件が変わったときに再評価する。
 4. Phase 6の室内外の可視判定・Hi-Zは未実施。Apple GPUでの深度保存・追加パスの費用を含め、通常・逆深度、MSAA、開口、急旋回、遮蔽物の消失を検証する。不確かな場合は描画する。

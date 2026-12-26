@@ -30,6 +30,7 @@ struct BuildingRun
   int                         level     = -1;
   unsigned                    hz        = 0;
   unsigned                    partDelay = 0;
+  bool                        bank      = false;
   bool                        stream = false, loadStats = false, settle = false, visit = false;
   bool                        verify = false, redraw = false, holdHalf = false, split = false;
 };
@@ -51,7 +52,10 @@ BuildingRun ParseBuilding(int argc, char **argv)
       Check(!asset.empty() && !root.empty() && run.additions.emplace(asset, root).second,
             "expected unique additional asset and directory");
     }
-    else if (flag == "--visit-reference" && run.reference.empty() && i + 1 < argc)
+    else if (flag == "--bank" && !run.bank)
+      run.bank = true;
+    else if ((flag == "--lod-reference" || flag == "--visit-reference") && run.reference.empty() &&
+             i + 1 < argc)
     {
       run.reference = argv[++i];
       Check(!run.reference.empty(), "empty reference path");
@@ -95,6 +99,8 @@ BuildingRun ParseBuilding(int argc, char **argv)
     else
       throw std::invalid_argument("invalid building option");
   }
+  Check(!run.bank || (!run.visit && !run.holdHalf),
+        "bank walk requires closed doors without visits");
   Check(!run.partDelay || run.level < 0, "part delay requires automatic LOD");
   Check(!run.stream || (run.level < 0 && !run.partDelay),
         "stream requires automatic LOD without simulated delay");
@@ -106,9 +112,10 @@ BuildingRun ParseBuilding(int argc, char **argv)
         "shop visits require exactly the two bakeries in addition to spindle");
   Check(run.additions.empty() || (!run.split && !run.partDelay),
         "additional buildings cannot use split shadows or simulated delay");
-  Check(run.reference.empty() ||
-            (run.visit && !run.additions.empty() && run.redraw && run.verify && !run.stream),
-        "visit reference requires three shops, --verify --world-shadows and preload");
+  Check(
+      run.reference.empty() ||
+          (!run.additions.empty() && run.redraw && run.verify && !run.stream && run.level < 0),
+      "LOD reference requires multiple buildings, --verify --world-shadows and automatic preload");
   return run;
 }
 
@@ -644,28 +651,29 @@ struct BuildingBlock
 
 // Re-render the exact camera samples and observed LODs, including repeated
 // entrance frames and skipped interiors. No cache, waits or shadow reuse.
-std::vector<std::string> VisitReference(const Path &file, std::vector<river_town::WalkPoint> &path)
+struct LodSample
+{
+  size_t      point;
+  std::string levels;
+};
+
+std::vector<LodSample> LodReference(const Path &file, size_t points, size_t buildings)
 {
   std::ifstream input(file);
-  Check(bool(input), "cannot read visit reference");
-  std::vector<std::string>           levels;
-  std::vector<river_town::WalkPoint> samples;
-  size_t                             previous = 0;
+  Check(bool(input), "cannot read LOD reference");
+  std::vector<LodSample> samples;
   while (input >> std::ws && !input.eof())
   {
-    size_t      index;
-    std::string row;
-    Check((input >> index >> row) && index < path.size() && index >= previous &&
-              row.size() == river_town::Shops.size() &&
-              row.find_first_not_of("012") == std::string::npos,
-          "invalid visit sample or LOD");
-    samples.push_back(path[index]);
-    levels.push_back(row);
-    previous = index;
+    LodSample row;
+    Check((input >> row.point >> row.levels) && row.point < points &&
+              (samples.empty() || row.point >= samples.back().point) &&
+              row.levels.size() == buildings &&
+              row.levels.find_first_not_of("012") == std::string::npos,
+          "invalid sample or building LOD");
+    samples.push_back(std::move(row));
   }
-  Check(!levels.empty() && input.eof(), "incomplete visit reference");
-  path = std::move(samples);
-  return levels;
+  Check(!samples.empty() && input.eof(), "incomplete LOD reference");
+  return samples;
 }
 
 void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionary *town,
@@ -722,6 +730,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       stops[k] = &*it;
     }
   }
+  else if (run.bank)
+    points = BankWalk();
   else
     for (NSDictionary *f in frames)
     {
@@ -748,12 +758,12 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
                         Vector(f[@"target"]),
                         run.holdHalf ? duration * .5f : time});
     }
-  auto                     path = tour        ? ShopWalk(duration, run.hz)
-                                  : run.visit ? VisitWalk(points, markers, duration, run.hz)
-                                              : Resample(points, run.hz);
-  std::vector<std::string> reference;
+  auto                   path = tour        ? ShopWalk(duration, run.hz)
+                                : run.visit ? VisitWalk(points, markers, duration, run.hz)
+                                            : Resample(points, run.hz);
+  std::vector<LodSample> reference;
   if (!run.reference.empty())
-    reference = VisitReference(run.reference, path);
+    reference = LodReference(run.reference, path.size(), block.buildings.size());
   shadow.mode = run.redraw ? alloy3d::DirectionalShadowMode3D::WorldSpace
                            : alloy3d::DirectionalShadowMode3D::CachedWorldSpace;
   [h.draw setDirectionalShadow:shadow];
@@ -767,7 +777,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     std::array<float, Shops.size()> doors;
     std::array<bool, Shops.size()>  lamps;
     size_t                          readyParts, point;
-    std::string                     levels;
+    std::string                     levels, requests;
+    size_t                          buildingTriangles;
     size_t                          rebuilt;
     BuildingStream::Snapshot        resources;
     size_t                          triangles, levelBytes;
@@ -793,7 +804,13 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
   if (run.stream && run.verify)
     std::cout << ",live_buffers";
   if (multiple)
-    std::cout << ",building_levels,rebuilt";
+  {
+    std::cout << ",building_levels,rebuilt,building_triangles";
+    if (!tour)
+      std::cout << ",sample";
+    if (run.stream)
+      std::cout << ",requested_levels";
+  }
   if (run.loadStats || run.stream)
     std::cout << ",init_ms,first_frame_ms,commit_interval_ms";
   std::cout << '\n';
@@ -848,7 +865,13 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
         std::cout << ',' << s.resources.buffers;
     }
     if (multiple)
-      std::cout << ',' << s.levels << ',' << s.rebuilt;
+    {
+      std::cout << ',' << s.levels << ',' << s.rebuilt << ',' << s.buildingTriangles;
+      if (!tour)
+        std::cout << ',' << s.point;
+      if (run.stream)
+        std::cout << ',' << s.requests;
+    }
     if (run.loadStats || run.stream)
     {
       if (i == 0)
@@ -858,9 +881,10 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     }
     std::cout << '\n';
   };
-  size_t point = 0, framesDrawn = 0;
-  auto   waitingSince = Clock::now();
-  for (; point < path.size(); ++framesDrawn)
+  size_t       point = 0, framesDrawn = 0;
+  auto         waitingSince = Clock::now();
+  const size_t length       = reference.empty() ? path.size() : reference.size();
+  for (; point < length; ++framesDrawn)
     @autoreleasepool
     {
       const size_t i = framesDrawn;
@@ -868,8 +892,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
         collect(i - 3);
       const auto slot      = i % 3;
       auto      &s         = samples[slot];
-      s.point              = point;
-      const auto &p        = path[point];
+      s.point              = reference.empty() ? point : reference[point].point;
+      const auto &p        = path[s.point];
       const auto &previous = samples[(i + 2) % 3];
       h.Begin(slot);
       auto       camera   = MakeCamera(p.eye, p.target);
@@ -903,12 +927,19 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
           b.lod.active = run.level < 0 ? b.lod.requested : unsigned(run.level);
       if (!reference.empty())
         for (size_t k = 0; k < block.buildings.size(); ++k)
-          block.buildings[k].lod.active = reference[point][k] - '0';
+          block.buildings[k].lod.active = reference[point].levels[k] - '0';
       if (multiple)
       {
         s.levels.clear();
+        s.requests.clear();
+        s.buildingTriangles = 0;
         for (const auto &b : block.buildings)
+        {
           s.levels.push_back(char('0' + b.lod.active));
+          s.buildingTriangles += b.triangles[b.lod.active];
+          if (run.stream)
+            s.requests.push_back(char('0' + b.lod.requested));
+        }
       }
       s.level      = lod.active;
       s.triangles  = building.triangles[s.level];
@@ -1452,7 +1483,7 @@ int main(int argc, char **argv)
             "--cargo-replay OR shaders town.json --equipment-replay OR shaders town.json "
             "--building-lod directory [--add-lod asset directory] [--level 0|1|2] [--hz N] "
             "[--verify] [--world-shadows | --split-shadows] "
-            "[--hold-half | --visit [--visit-reference file]] [--part-delay N | --stream "
+            "[--hold-half | --bank | --visit] [--lod-reference file] [--part-delay N | --stream "
             "[--settle]] [--load-stats]");
       Options opt;
       if (argc == 4 && std::string_view(argv[3]) == "--cargo-replay")
