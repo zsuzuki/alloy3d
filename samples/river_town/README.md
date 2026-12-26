@@ -93,6 +93,36 @@ town --equipment-replay > build/equipment-replay.csv
 
 これは既存のLOD 0での再読み込み試験。簡略版と詳細版の実際の切替、非同期読み込み、歩行・衝突判定、ディスクへのセーブはまだ行わない。
 
+## 雑貨店の部材別LODと往復経路
+
+制作側の `build/assets/town.json` と `build/building-lod/{building-lod.json,walk.json}`、5部材と共有画像を使用する。初回街区の `spindle` 1棟だけを置換する。検査用の結合GLBは不要。
+
+```sh
+# 冒頭の town 関数と t を使用。85地点で正しさを確認。
+town --building-lod "$t/building-lod" --verify > build/walk.csv
+town --building-lod "$t/building-lod" --hold-half --verify > build/half.csv
+# 時刻で線形補間。速度比較は読み戻しなしで順序を入れ替えて行う。
+town --building-lod "$t/building-lod" --hz 60 --level 0 > build/near.csv
+town --building-lod "$t/building-lod" --hz 60 > build/auto.csv
+
+cmake -S . -B build -DALLOY3D_BUILD_TESTS=ON -DALLOY3D_BUILD_MODEL_BENCH=ON \
+  -DALLOY3D_TOWN_BUILD_DIR="$PWD/$t"
+cmake --build build --target alloy3d_town_bench alloy3d_town_building
+ctest --test-dir build -R '^town_building' --output-on-failure
+```
+
+- `--building-lod` は独立した再生モード。部材を全て先読みし、対応表の順に各段階の提出リストを構築する。元の雑貨店は読み込まない。全段階で同じ `equipment.glb` と設備状態を共有。色と影は同じ段階を使い、LOD変更時は影を更新する。
+- 画面高に対する投影高さは常に組み立てたLOD 0の境界で計算。接近時は0.30で2→1、1.00で1→0、離脱時は0.85未満で0→1、0.26未満で1→2。原点から水平9m未満では詳細を優先する。これは初回の雑貨店用の試験値。比較時は `--level 0|1|2` で全経路を固定できる。固定2での入店は比較専用。
+- `--hz 1..120` は経路の時刻、目、注視点、扉のクリップ時刻を補間する頻度で、表示回数ではない。終点を含める。入力の扉が動き始めたら試験用に店の灯火だけを点灯し、復路も維持する。`--hold-half` は全経路で半開・点灯を維持する描画試験で、通行可能かは判定しない。
+- CSVの `triangles` は選択中の建物の全三角形、`level_bytes` はその段階が参照するMetal資源、`resident_bytes` は5部材全体の資源（いずれも重複除外）。命令数と時間は街区全体。`--verify` で全フレームのBGRA検査値と影の再利用条件を確認し、`--world-shadows` で毎回影を描き直す。固定3方式の該当段階と自動方式を外部試験で照合する。
+- `town_building` は外部データ不要。切替境界の往復、準備待ち、急接近と離脱、補間終点を検査。準備待ちは利用可能な段階を模擬したCPU試験で、実際の非同期ロードや現在地での進入制限は未対応。
+
+### 初回の往復結果
+
+M3 Ultra、Release、1440×900、2x MSAA、影2048角。通常と半開固定の各85地点で、自動方式と同じ段階を固定して影を毎回描き直す方式の画素検査値が全て一致。60Hz補間の3,595枚も自動方式の影再利用あり・なしで一致した。選択枚数はLOD 2が546、1が2,102、0が947。影の更新は初回、切替4回、開扉中55回の計60回。
+
+速度は検証レイヤーと読み戻しなし、3枚並行。LOD 0固定→自動→自動→固定の順に測定し、各走行の先頭60枚を除いた各7,070枚の中央値。通常命令350→343、CPU命令登録0.1425→0.1390ms、GPU全体0.1094→0.1095ms。自動方式で遠景となる同じ時刻に限ると通常命令555→510、CPU命令登録0.1983→0.1829ms。1棟の置換では街全体のGPU時間に明確な改善はない。遠景は11,405→3,879三角形だが、5部材の常駐量は8,546,256バイトで、遠景だけでも7,511,058バイトを参照する。
+
 ## パーツ間で配置行列とMetal設定を再利用した結果
 
 Apple M3 Ultra、Release、各条件を旧・新・新・旧の順で実行。各走行15視点、視点ごとに準備10枚と計測60枚。以下は各版30個の視点別中央値をさらに集計したCPU命令登録時間。配置は固定し、描画順も変えない。

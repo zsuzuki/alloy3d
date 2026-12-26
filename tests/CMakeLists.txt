@@ -374,6 +374,10 @@ add_test(NAME open_world_streaming COMMAND alloy3d_open_world_probe
   ${CMAKE_BINARY_DIR}/shaders/shaders.metallib ${OPEN_WORLD_ASSETS} ${CMAKE_BINARY_DIR}/open-world-preview)
 set_tests_properties(open_world_streaming PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77 TIMEOUT 120)
 
+add_executable(alloy3d_town_building town_building.cpp)
+target_include_directories(alloy3d_town_building PRIVATE ../samples/river_town ../include)
+add_test(NAME town_building COMMAND alloy3d_town_building)
+
 add_executable(alloy3d_town_equipment town_equipment.cpp)
 target_include_directories(alloy3d_town_equipment PRIVATE ../samples/river_town)
 add_test(NAME town_equipment COMMAND alloy3d_town_equipment)
@@ -388,6 +392,12 @@ if(ALLOY3D_BUILD_MODEL_BENCH)
     $<TARGET_FILE:alloy3d_town_bench> ${CMAKE_BINARY_DIR}/shaders/shaders.metallib
     ${CMAKE_SOURCE_DIR}/assets/tests/materials/unlit.glb)
   set_tests_properties(town_bench PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77 TIMEOUT 90)
+  set(ALLOY3D_TOWN_BUILD_DIR "" CACHE PATH "Optional external river town build with assets and building-lod")
+  if(ALLOY3D_TOWN_BUILD_DIR)
+    add_test(NAME town_building_replay COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/town_building_replay.py"
+      $<TARGET_FILE:alloy3d_town_bench> ${CMAKE_BINARY_DIR}/shaders/shaders.metallib "${ALLOY3D_TOWN_BUILD_DIR}")
+    set_tests_properties(town_building_replay PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77 TIMEOUT 120)
+  endif()
   set(ALLOY3D_TOWN_CARGO_DIR "" CACHE PATH "Optional external river town cargo-shadow directory")
   if(ALLOY3D_TOWN_CARGO_DIR)
     add_test(NAME town_cargo_replay COMMAND alloy3d_town_bench
