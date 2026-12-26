@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <unordered_map>
 #include <thread>
@@ -24,6 +25,7 @@ public:
   {
     std::filesystem::path                root;
     std::array<Spec, BuildingLod::Count> specs{};
+    std::function<void(const std::shared_ptr<MetalModel> &)> validateEquipment;
   };
 
 private:
@@ -32,6 +34,7 @@ private:
   Cache                   cache_;
   NSHashTable            *buffers_; // Borrowed from the verification run. Weak entries only.
   BuildingRequests        requests_;
+  size_t                  sharedEquipment_;
   std::vector<Lod::Parts> previous_, failures_;
   // Diagnostic references only. These records must not keep Metal objects alive.
   struct Generation
@@ -83,6 +86,8 @@ private:
                                               device:(id<MTLDevice>)owner.get()],
                     [](MetalModel *m) { [m release]; });
         error = validate(model.get(), part, source.specs[part]);
+        if (!error && part == Lod::Equipment && source.validateEquipment)
+          source.validateEquipment(model);
       }
       if (error)
         throw std::runtime_error(std::string(error) + ": " + path.string());
@@ -116,16 +121,17 @@ public:
     size_t            released = 0, bytes = 0, buffers = 0;
   };
 
-  BuildingStream(id<MTLDevice> device, const std::vector<Source> &sources, NSHashTable *buffers)
+  BuildingStream(id<MTLDevice> device, const std::vector<Source> &sources, NSHashTable *buffers,
+                 unsigned initialLevel = 2, size_t sharedEquipment = 0)
       : cache_(loader(device, sources)), buffers_(buffers), requests_(sources.size()),
-        previous_(sources.size()), failures_(sources.size())
+        sharedEquipment_(sharedEquipment), previous_(sources.size()), failures_(sources.size())
   {
     // Prime each asset once, even if it has many placements.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     for (;;)
     {
       for (size_t asset = 0; asset < sources.size(); ++asset)
-        include(asset, Lod{});
+        include(asset, Lod{initialLevel, initialLevel});
       update();
       if (!cache_.Failures().empty())
         throw std::runtime_error(cache_.Failures().begin()->second);
@@ -159,6 +165,8 @@ public:
 
   void update(size_t limit = 1)
   {
+    for (size_t asset = 0; asset < sharedEquipment_; ++asset)
+      requests_.keepEquipment(asset);
     requests_.updateCache(cache_, limit);
     for (const auto &[key, message] : cache_.Failures())
       if (!failures_[key / Lod::Count][key % Lod::Count])

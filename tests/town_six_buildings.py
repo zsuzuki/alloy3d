@@ -25,6 +25,8 @@ assert set(ids) == {'spindle', 'baker', 'lane', 'herbs', 'wharf', 'east_store'} 
 assets = [p['asset'] for p in places]
 levels = {a: json.loads((d / 'building-lod.json').read_text())['levels'] for a, d in folders.items()}
 sizes = {a: json.loads((d / 'sizes.json').read_text())['displays'] for a, d in folders.items()}
+far_only = {a: json.loads((d / 'sizes.json').read_text())['components']['far.glb']['triangles']
+            for a, d in folders.items()}
 
 
 def replay(*args, overrides=None, error=None, manifest=root / 'assets/town.json'):
@@ -44,20 +46,25 @@ def replay(*args, overrides=None, error=None, manifest=root / 'assets/town.json'
     return rows
 
 
-def check_stream(rows, expected):
+def check_stream(rows, expected, distant=None):
     # Never assume how many frames the worker needs, or that it displays
     # every intermediate level. The current display must be fully resident.
     blocks = int(rows[0].get('blocks', 1))
     sets = int(rows[0].get('asset_sets', 1))
-    assert rows[0]['loaded'] == rows[0]['resident'] == str(8 * sets)
+    initial = 8 * sets if not distant else 4 * sets + (4 if distant == 'shared' else 0)
+    assert rows[0]['loaded'] == rows[0]['resident'] == str(initial)
+    triangles = {(a, str(k)): sizes[a][f'lod{k}']['triangles'] for a in folders for k in range(3)}
+    if distant:
+        for a in folders:
+            triangles[a, '3'] = far_only[a] if distant == 'omit' else triangles[a, '2']
     assert list(dict.fromkeys(int(r['sample']) for r in rows)) == list(range(len(expected)))
     for i, row in enumerate(rows):
         active = row['building_levels']
-        assert len(active) == 6 * blocks and set(active) <= set('012')
+        assert len(active) == 6 * blocks and set(active) <= set('0123' if distant else '012')
         assert row['requested_levels'] == expected[int(row['sample'])]['building_levels']
         assert row['level'] == active[ids.index(row.get('visit_shop', 'spindle'))]
         assert int(row['building_triangles']) == sum(
-            sizes[a][f'lod{k}']['triangles'] for a, k in zip(assets * blocks, active))
+            triangles[a, k] for a, k in zip(assets * blocks, active))
         assert int(row['loaded']) - int(row['evicted']) == int(row['resident'])
         assert int(row['released']) <= int(row['evicted']) and int(row['pending']) <= 4
         if i:
@@ -353,7 +360,7 @@ def check_grid(rows, side, separate):
         assert int(r['blocks']) == blocks and int(r['asset_sets']) == (blocks if separate else 1)
         levels = r['building_levels']
         assert len(levels) == blocks * 6 and r.get('failed', '0') == '0'
-        mask = sum(1 << i for i in range(blocks) if levels[6*i:6*i+6] == '222222')
+        mask = sum(1 << i for i in range(blocks) if set(levels[6*i:6*i+6]) <= {'2', '3'})
         if 'hlod' in r:
             assert int(r['hlod_mask']) == mask
             assert int(r['hlod']) == bin(mask).count('1') and r['hlod_parts'] == '13'
@@ -362,6 +369,8 @@ def check_grid(rows, side, separate):
 
 
 replay('--grid', '3', error='expected grid side')
+replay('--distant', 'omit', error='distant equipment requires')
+replay('--grid', '2', '--hlod', '--distant', 'shared', error='distant equipment requires')
 replay('--prioritize', error='priority requires')
 replay('--adaptive', error='adaptive integration requires')
 replay('--level', '0', '--distance-limit', error='distance limit requires automatic LOD')
@@ -434,6 +443,34 @@ with tempfile.TemporaryDirectory() as tmp:
             capped = replay(*route, '--hlod', '--hz', '10', '--distance-limit')
             assert len(dense) == 101 and dense[47]['time_s'] == '4.7'
             assert [r['pixel_hash'] for r in dense] == [r['pixel_hash'] for r in capped]
+            frozen = replay(*route, '--hlod', '--hz', '10', '--distance-limit', '--distant', 'shared')
+            for key in ('pixel_hash', 'reused'):
+                assert [r[key] for r in frozen] == [r[key] for r in capped]
+            for mode in ('omit', 'shared'):
+                distant = (*route, '--distant', mode)
+                options = (*distant, '--hlod', '--distance-limit')
+                expected = replay(*options, '--world-shadows')
+                check_grid(expected, side, False)
+                assert expected[0]['building_levels'] == expected[-1]['building_levels'] == '3'*384
+                assert set(expected[10]['building_levels']) == set('0123')
+                if mode == 'shared':
+                    for key in ('pixel_hash', 'draws', 'shadow_draws', 'building_triangles'):
+                        assert [r[key] for r in limited] == [r[key] for r in expected]
+                else:
+                    assert expected[0]['pixel_hash'] != limited[0]['pixel_hash']
+                    assert int(expected[0]['draws']) < int(limited[0]['draws'])
+                flags = (*options, '--stream', '--prioritize', '--adaptive')
+                rows = replay(*flags)
+                check_grid(rows, side, False)
+                check_stream(rows, expected, mode)
+                compare_observed(rows, trace, route=distant)
+                rows = replay(*flags, '--separate-assets', '--settle')
+                check_grid(rows, side, True)
+                check_stream(rows, expected, mode)
+                compare(settled(rows), expected)
+                assert int(rows[-1]['released']) == int(rows[-1]['evicted']) > 0
+                for field in ('live_buffers', 'resident_bytes', 'resident'):
+                    assert rows[-1][field] == rows[0][field]
         for separate in (False, True):
             inputs = (*route, '--separate-assets') if separate else route
             # Replaying the observed levels with one shared prototype also
@@ -456,3 +493,27 @@ with tempfile.TemporaryDirectory() as tmp:
                     assert int(rows[-1]['released']) == int(rows[-1]['evicted']) > 0
                     for field in ('live_buffers', 'resident_bytes', 'resident'):
                         assert rows[-1][field] == rows[0][field]
+
+    # Simulate both a missing file and a model with valid geometry but a broken
+    # door clip. No equipment is needed for the first frame in omit mode.
+    baker = 'shop_house_02'
+    source = folders[baker]
+    broken = Path(tmp) / baker
+    broken.mkdir()
+    for path in source.iterdir():
+        if path.is_file() and path.name != 'equipment.glb':
+            shutil.copyfile(path, broken / path.name)
+    options = ('--grid', '2', '--hlod', '--distance-limit', '--stream', '--settle')
+    replay(*options, '--distant', 'shared', overrides={baker: broken}, error='missing building GLB')
+    for missing in (True, False):
+        if not missing:
+            data = (source / 'equipment.glb').read_bytes()
+            assert b'Door_01_Open' in data
+            (broken / 'equipment.glb').write_bytes(data.replace(b'Door_01_Open', b'Door_01_Lost'))
+        failed = replay(*options, '--distant', 'omit', overrides={baker: broken})
+        compare_observed(failed, trace, route=('--grid', '2', '--distant', 'omit'))
+        assert failed[0]['failed'] == failed[-1]['failed'] == '0'
+        assert any(r['failed'] == '1' for r in failed)
+        for row in settled(failed):
+            for asset, active, wanted in zip(assets * 4, row['building_levels'], row['requested_levels']):
+                assert active == ('3' if asset == baker else wanted)

@@ -258,6 +258,40 @@ void CheckDistanceLimit()
   Check(lod.active == 0 && !lod.desired()[Lod::Far], "late far exterior replaced detail");
 }
 
+void CheckDistantEquipment()
+{
+  Lod  lod{Lod::distant, Lod::distant};
+  auto farOnly = Lod::parts(Lod::distant);
+  auto request = [&](float distance) { lod.request(2.f, true, distance * distance, true); };
+  Check(farOnly.count() == 1 && farOnly[Lod::Far], "unexpected distant equipment");
+  request(91);
+  Check(lod.desired() == farOnly, "restored equipment too early");
+  request(90);
+  lod.handoff(farOnly);
+  Check(lod.requested == 2 && lod.active == Lod::distant && lod.desired() == Lod::parts(2),
+        "switched without equipment");
+  request(110);
+  lod.handoff(Lod::parts(2));
+  Check(lod.active == 2, "lost pending equipment in hysteresis band");
+  request(111);
+  lod.handoff(Lod::parts(2));
+  Check(lod.active == Lod::distant && lod.desired() == farOnly, "retained distant equipment");
+  request(5);
+  lod.handoff(Lod::Parts().set().reset(Lod::Equipment));
+  Check(lod.active == Lod::distant && lod.requested == 0, "partial close-up");
+  request(112);
+  lod.handoff(Lod::Parts().set());
+  Check(lod.active == Lod::distant && lod.desired() == farOnly, "late equipment after retreat");
+  request(5);
+  lod.handoff(Lod::Parts().set());
+  Check(lod.active == 0 && lod.desired() == Lod::parts(0), "direct approach");
+  request(120);
+  lod.handoff(Lod::parts(0));
+  Check(lod.active == 0 && lod.desired().all(), "retired detail before far exterior");
+  lod.request(2.f, true, 120.f * 120.f);
+  Check(lod.requested == 2, "distant equipment must be opt-in");
+}
+
 void CheckIntegrationBudget()
 {
   using namespace std::chrono_literals;
@@ -499,6 +533,7 @@ int main()
     CheckBlock();
     CheckPriority();
     CheckDistanceLimit();
+    CheckDistantEquipment();
     CheckIntegrationBudget();
     CheckVisits();
     CheckShopWalk(false);

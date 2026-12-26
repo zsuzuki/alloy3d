@@ -18,6 +18,8 @@ MODES = {'detail': ['--level', '0'], 'preload': [], 'stream': ['--stream'],
          'limited': ['--stream', '--prioritize', '--adaptive', '--distance-limit'],
          'limited-hlod': ['--stream', '--prioritize', '--adaptive', '--distance-limit', '--hlod'],
          'preload-hlod': ['--hlod'], 'stream-hlod': ['--stream', '--hlod']}
+for equipment in ('omit', 'shared'):
+    MODES[equipment + '-hlod'] = MODES['limited-hlod'] + ['--distant', equipment]
 ROUTES = {'walk': [], 'bank': ['--bank']}
 WARMUP = 60
 
@@ -29,6 +31,7 @@ def distribution(values):
 
 
 def far_mask(levels):
+    levels = levels.replace('3', '2')
     return sum(1 << i for i in range(len(levels)//6) if levels[6*i:6*i+6] == '222222')
 
 
@@ -73,7 +76,7 @@ def report(writer, route, mode, runs, target=None):
     if '--stream' in MODES[mode]:
         writer.writerow([route, mode, 'loads_after_start', *distribution(
             int(run[-1]['loaded']) - int(run[0]['loaded']) for run in runs)])
-        for level in '012':
+        for level in ('0123' if '--distant' in MODES[mode] else '012'):
             writer.writerow([route, mode, f'requested_lod{level}', *distribution(
                 row['requested_levels'].count(level) for row in rows)])
     if target is not None:
@@ -129,6 +132,8 @@ def report(writer, route, mode, runs, target=None):
                 sum(float(r['commit_interval_ms']) > 1000/budget for r in run[WARMUP:])
                 for run in runs)])
         if '--stream' in MODES[mode]:
+            for field in ('resident', 'resident_bytes'):
+                record('initial_' + field, first, field)
             longest, missed = zip(*(detail_wait(run) for run in runs))
             writer.writerow([route, mode, 'longest_detail_wait_ms', *distribution(longest)])
             writer.writerow([route, mode, 'missed_detail_requests', *distribution(missed)])
@@ -173,6 +178,8 @@ def main():
                         help='compare streaming policies with per-block assets on the grid')
     parser.add_argument('--distance-limit', action='store_true',
                         help='compare projected LOD with and without the distance cap on --grid or --visit')
+    parser.add_argument('--distant', action='store_true',
+                        help='compare live, omitted and shared equipment on a distance-limited HLOD grid')
     parser.add_argument('--pace', action='store_true',
                         help='measure only real-time grid approach delay at 120 Hz')
     args = parser.parse_args()
@@ -182,8 +189,10 @@ def main():
         parser.error('use --distance-limit with --grid or --visit without --schedule')
     if args.schedule and not args.grid:
         parser.error('use --schedule with --grid')
-    if args.pace and not (args.grid and (args.schedule or args.distance_limit)):
-        parser.error('use --pace with --grid and either --schedule or --distance-limit')
+    if args.distant and (not args.grid or args.schedule or args.distance_limit):
+        parser.error('use --distant with --grid without --schedule or --distance-limit')
+    if args.pace and not (args.grid and (args.schedule or args.distance_limit or args.distant)):
+        parser.error('use --pace with --grid and --schedule, --distance-limit or --distant')
     routes = {'visit': ['--visit']} if args.visit else ROUTES
     orders = ([('preload', 'stream'), ('stream', 'preload')] if args.visit else
               [('detail', 'preload', 'stream'), ('preload', 'stream', 'detail')])
@@ -195,13 +204,17 @@ def main():
         orders = [('preload', 'preload-hlod', 'stream', 'stream-hlod'),
                   ('stream-hlod', 'stream', 'preload-hlod', 'preload')]
     target = None
-    if args.grid and (args.schedule or args.distance_limit):
+    if args.grid and (args.schedule or args.distance_limit or args.distant):
         name = f'grid{args.grid}-separate'
-        routes = {name: routes[name]}
+        if not args.distant or args.pace:
+            routes = {name: routes[name]}
         town = json.loads((args.town / 'assets/town.json').read_text())
         ids = [p['id'] for p in town['placements'] if p['enterable']]
         target = blocks // 2 * 6 + ids.index('baker')
-    if args.schedule or args.distance_limit:
+    if args.distant:
+        order = ('limited-hlod', 'omit-hlod', 'shared-hlod')
+        orders = [order] if args.pace else [order, order[::-1]]
+    elif args.schedule or args.distance_limit:
         modes = ('both', 'limited') if args.distance_limit else ('stream', 'priority', 'adaptive', 'both')
         order = tuple(m + ('-hlod' if args.hlod else '') for m in modes)
         orders = [order] if args.pace else [order, order[::-1]]
@@ -248,11 +261,12 @@ def main():
                             r['pixel_hash'] or r.get('failed', '0') != '0' or
                             len(r['building_levels']) != 6*blocks for r in rows):
                         raise ValueError(f'invalid timing run: {path}')
+                    far_level = '3' if '--distant' in MODES[mode] else '2'
                     if args.grid and (len(rows) != 10*hz + 1 or any(
                             (args.pace and r.get('pace_hz') != str(hz)) or
                             int(r['blocks']) != blocks or
                             int(r['asset_sets']) != (blocks if '--separate-assets' in flags else 1) or
-                            (float(r['time_s']) < 3 and r['building_levels'] != '222222'*blocks)
+                            (float(r['time_s']) < 3 and r['building_levels'] != far_level * (6*blocks))
                             for r in rows)):
                         raise ValueError(f'invalid grid: {path}')
                     if '--hlod' in MODES[mode] and any(

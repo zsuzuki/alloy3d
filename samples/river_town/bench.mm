@@ -28,8 +28,16 @@ struct Placement
   bool     shadow;
 };
 
+enum class DistantEquipment
+{
+  Live,
+  Omit,
+  Shared
+};
+
 struct BuildingRun
 {
+  DistantEquipment            distant  = DistantEquipment::Live;
   unsigned                    grid     = 0;
   bool                        separate = false, pace = false;
   bool                        prioritize = false, adaptive = false;
@@ -72,6 +80,12 @@ BuildingRun ParseBuilding(int argc, char **argv)
       run.adaptive = true;
     else if (flag == "--distance-limit" && !run.distanceLimit)
       run.distanceLimit = true;
+    else if (flag == "--distant" && i + 1 < argc && run.distant == DistantEquipment::Live)
+    {
+      std::string_view mode(argv[++i]);
+      Check(mode == "omit" || mode == "shared", "expected distant equipment omit or shared");
+      run.distant = mode == "omit" ? DistantEquipment::Omit : DistantEquipment::Shared;
+    }
     else if (flag == "--hlod" && !run.hlod)
       run.hlod = true;
     else if (flag == "--capture" && run.capture.empty() && i + 1 < argc)
@@ -141,6 +155,9 @@ BuildingRun ParseBuilding(int argc, char **argv)
   Check(!run.separate || run.grid, "separate assets require a grid");
   Check(!run.prioritize || run.stream, "priority requires --stream");
   Check(!run.adaptive || run.stream, "adaptive integration requires --stream");
+  Check(run.distant == DistantEquipment::Live ||
+            (run.grid && run.hlod && (run.distanceLimit || !run.reference.empty())),
+        "distant equipment requires grid HLOD and distance limit");
   Check(!run.distanceLimit || (run.level < 0 && run.reference.empty()),
         "distance limit requires automatic LOD");
   Check(!run.pace || (run.grid && run.stream && run.hz && !run.verify),
@@ -466,12 +483,13 @@ struct Building
   size_t                       index, slot;
   Lod                          lod;
   alloy3d::Bounds3D            worldBounds;
-  std::array<Scene, 3>         scenes;
-  std::array<size_t, 3>        triangles{}, levelBytes{};
-  Model                        equipment;
+  std::array<Scene, 4>                        scenes;
+  std::array<size_t, 4>                       triangles{}, levelBytes{};
+  Model                                       equipment, frozen;
   float                        centerY, radius;
   river_town::BuildingState   &state;
-  river_town::EquipmentBinding binding;
+  std::optional<river_town::EquipmentBinding> binding;
+  NSDictionary                *definitions; // Borrowed from the manifest for the replay.
   float                        doorTime = 0;
 
   // Keep manifest order for both the color and shadow passes. The cache's
@@ -479,13 +497,17 @@ struct Building
   template <class Lookup> void assemble(unsigned level, Lookup lookup)
   {
     auto &scene = scenes[level];
-    scene.reserve(asset.names[level].size());
+    const auto &names = asset.names[std::min(level, 2u)];
+    scene.reserve(names.size());
     std::set<void *> active;
     triangles[level] = levelBytes[level] = 0;
-    for (const auto &name : asset.names[level])
+    for (const auto &name : names)
     {
+      if (name == asset.equipmentFile && level == Lod::distant && !frozen)
+        continue;
       auto p  = placement;
-      p.model = name == asset.equipmentFile ? equipment : lookup(name);
+      p.model =
+          name == asset.equipmentFile ? (level == Lod::distant ? frozen : equipment) : lookup(name);
       Check(bool(p.model), "missing resident building component");
       for (ModelPart *mesh in p.model.get().parts)
       {
@@ -513,17 +535,36 @@ struct Building
     // Mesh buffers and textures are shared. Poses and switches belong to a placement.
     auto prototype =
         stream ? stream->find(slot, Lod::Equipment) : asset.models.at(asset.equipmentFile);
-    return reuse ? Model([prototype.get() newInstance], [](MetalModel *m) { [m release]; })
-                 : prototype;
+    if (!reuse)
+      return prototype;
+    // Keep the cache generation alive while a retired instance is still in flight.
+    auto copy = [prototype.get() newInstance];
+    return Model(copy, [prototype](MetalModel *m) { [m release]; });
+  }
+
+  void restoreEquipment(const river_town::BuildingStream &stream)
+  {
+    equipment = makeEquipment(&stream, true);
+    Check(bool(equipment), "cannot instantiate equipment");
+    binding.emplace(equipment, definitions, state);
+    binding->sync(state);
   }
 
   Building(const BuildingAsset &source, const Placement &p, size_t i, size_t assetIndex,
            const river_town::BuildingStream *stream, bool reuse, river_town::BuildingState &initial,
-           NSDictionary *definitions)
-      : asset(source), placement(p), index(i), slot(assetIndex),
-        equipment(makeEquipment(stream, reuse)), state(initial),
-        binding(equipment, definitions, state)
+           NSDictionary *items, DistantEquipment mode, Model shared)
+      : asset(source), placement(p), index(i), slot(assetIndex), frozen(std::move(shared)),
+        state(initial), definitions(items)
   {
+    if (stream && mode != DistantEquipment::Live)
+      lod.active = lod.requested = Lod::distant;
+    else
+    {
+      equipment = makeEquipment(stream, reuse);
+      binding.emplace(equipment, definitions, state);
+      if (mode == DistantEquipment::Shared)
+        frozen = equipment; // Preloaded reference uses the placement's own closed pose.
+    }
     const auto &bounds = asset.bounds;
     const auto &t      = placement.transform;
     auto        matrix = simd_matrix4x4(simd_quaternion(t.rotation.y, simd_float3{0, 1, 0}));
@@ -534,7 +575,7 @@ struct Building
     if (stream)
       assembleStreamed(*stream);
     else
-      for (unsigned level = 0; level < 3; ++level)
+      for (unsigned level = 0; level < (mode == DistantEquipment::Live ? 3u : 4u); ++level)
         assemble(level, [&](const std::string &name) { return asset.models.at(name); });
   }
 
@@ -558,20 +599,23 @@ struct Building
     lights -= lamp;
     lamp = time > 0;
     lights += lamp;
-    binding.sync(state);
+    binding->sync(state);
     return true;
   }
 
   float request(const alloy3d::CameraData &camera, simd_float3 eye, bool inPassage,
-                bool distanceLimit)
+                const BuildingRun &run)
   {
     auto center = placement.transform.position;
     center.y += centerY;
     const float height = alloy3d::ProjectedHeight3D(camera, center, radius);
     const auto  offset = eye - placement.transform.position;
     const float distanceSquared =
-        distanceLimit && !inPassage ? river_town::DistanceSquared(eye, worldBounds) : 0.f;
-    lod.request(height, inPassage || std::hypot(offset.x, offset.z) < 9.f, distanceSquared);
+        run.distanceLimit && !inPassage ? river_town::DistanceSquared(eye, worldBounds) : 0.f;
+    lod.request(height,
+                inPassage || std::hypot(offset.x, offset.z) < 9.f,
+                distanceSquared,
+                run.distant != DistantEquipment::Live);
     return height;
   }
 };
@@ -643,6 +687,28 @@ struct BuildingBlock
         const auto  slot  = assets.size();
         const auto &asset = assets.emplace_back(
             h, items, run, root, expected, sources[slot], resident, residentBytes);
+        if (run.stream && run.distant != DistantEquipment::Live)
+        {
+          // Reject incompatible equipment before handoff, even when the
+          // first load happens mid-walk. Never read live state on the worker.
+          if (set)
+            sources[slot].validateEquipment = sources[slot % types].validateEquipment;
+          else
+          {
+            auto it = std::ranges::find_if(
+                state, [&](const auto &entry) { return entry.second.asset == asset.id; });
+            Check(it != state.end(), "missing equipment state");
+            NSDictionary *itemsForAsset =
+                town[@"equipment"][[NSString stringWithUTF8String:asset.id.c_str()]];
+            sources[slot].validateEquipment = [itemsForAsset, initial = it->second](const Model &m)
+            {
+              for (ModelPart *part in m.get().parts)
+                Check(part.alphaMode != 2, "transparent equipment incompatible with HLOD");
+              river_town::EquipmentBinding probe(m, itemsForAsset, initial);
+              probe.sync(initial);
+            };
+          }
+        }
         if (!set)
           Check(slots.emplace(asset.id, slot).second, "duplicate building asset");
       };
@@ -653,9 +719,16 @@ struct BuildingBlock
     auto buffers = run.verify && run.stream ? [NSHashTable weakObjectsHashTable] : nil;
     @autoreleasepool
     {
+      const bool distant = run.distant != DistantEquipment::Live;
+      const bool shared  = run.distant == DistantEquipment::Shared && run.stream;
       if (run.stream)
-        stream = std::make_unique<Stream>(h.device, sources, buffers);
+        stream = std::make_unique<Stream>(h.device,
+                                          sources,
+                                          buffers,
+                                          distant ? river_town::BuildingLod::distant : 2,
+                                          shared ? types : 0);
       std::vector<MetalModel *> first(assets.size());
+      std::vector<Model>        frozen(types);
       for (size_t i = 0; i < base.size(); ++i)
       {
         if (base[i].model)
@@ -664,14 +737,30 @@ struct BuildingBlock
         auto         &initial     = state.at(id);
         const auto    slot = slots.at(initial.asset) + (run.separate ? i / cellSize * types : 0);
         NSDictionary *definitions = town[@"equipment"][items[i][@"asset"]];
-        auto         &building    = buildings.emplace_back(assets[slot],
-                                                           base[i],
-                                                           i,
-                                                           slot,
-                                                           stream.get(),
-                                                           first[slot] != nullptr,
-                                                           initial,
-                                                           definitions);
+        if (distant)
+          Check(std::ranges::none_of(initial.lamps, [](const auto &l) { return l.second; }) &&
+                    std::ranges::none_of(
+                        initial.doors,
+                        [](const auto &d)
+                        { return d.second.targetOpen() || d.second.fraction() != 0; }),
+                "distant equipment requires closed doors and unlit lamps");
+        auto &proxy = frozen[slot % types];
+        if (shared && !proxy)
+        {
+          proxy = stream->find(slot % types, river_town::BuildingLod::Equipment);
+          river_town::EquipmentBinding binding(proxy, definitions, initial);
+          binding.sync(initial);
+        }
+        auto &building = buildings.emplace_back(assets[slot],
+                                                base[i],
+                                                i,
+                                                slot,
+                                                stream.get(),
+                                                first[slot] != nullptr,
+                                                initial,
+                                                definitions,
+                                                run.distant,
+                                                proxy);
         for (const auto &[name, on] : initial.lamps)
           lights += on;
         if (id == "spindle")
@@ -682,12 +771,12 @@ struct BuildingBlock
         }
         // The grid repeats spindle too. Restore the prototype's authored
         // switches before probing the isolation of any later instance.
-        if (id != "spindle" || run.grid)
+        if (building.binding && (id != "spindle" || run.grid))
         {
-          building.binding.sync(initial);
+          building.binding->sync(initial);
           if (run.verify && first[slot])
             VerifyEquipmentIsolation(
-                first[slot], building.equipment.get(), definitions, building.binding, initial);
+                first[slot], building.equipment.get(), definitions, *building.binding, initial);
         }
         if (!first[slot])
           first[slot] = building.equipment.get();
@@ -698,6 +787,8 @@ struct BuildingBlock
       @autoreleasepool
       {
         prepareBlocks(items, resident, run);
+        Check(run.distant == DistantEquipment::Live || !hlods.empty(),
+              "distant experiment requires compatible HLOD");
       }
   }
 
@@ -719,7 +810,7 @@ struct BuildingBlock
         for (size_t i = 0; i < cellSize; ++i)
         {
           const auto &b     = buildings[cell * cellSize + i];
-          const auto &scene = b.scenes[2];
+          const auto &scene = b.scenes[b.lod.active];
           if (!cell)
           {
             auto id = river_town::Name(items[b.index][@"id"]);
@@ -731,10 +822,13 @@ struct BuildingBlock
             ids += id;
           }
           // Do not move glass past another transparent submission in a depth tie.
-          if (!b.placement.shadow || scene.size() != 2 || scene.back().model != b.equipment ||
+          const auto &modelEquipment =
+              b.lod.active == river_town::BuildingLod::distant ? b.frozen : b.equipment;
+          if (!b.placement.shadow || scene.size() != (modelEquipment ? 2u : 1u) ||
+              (modelEquipment && scene.back().model != modelEquipment) ||
               b.index != buildings.front().index + cell * cellSize + i)
             return;
-          for (ModelPart *part in b.equipment.get().parts)
+          for (ModelPart *part in modelEquipment.get().parts)
             if (part.alphaMode == 2)
               return;
           const auto &t = b.placement.transform;
@@ -769,7 +863,7 @@ struct BuildingBlock
     for (size_t i = 0; i < hlods.size(); ++i)
     {
       auto cell = std::span(buildings).subspan(i * cellSize, cellSize);
-      if (std::ranges::all_of(cell, [](const Building &b) { return b.lod.active == 2; }))
+      if (std::ranges::all_of(cell, [](const Building &b) { return b.lod.active >= 2; }))
         mask |= uint64_t{1} << i;
     }
     return mask;
@@ -796,6 +890,13 @@ struct BuildingBlock
       b.lod.handoff(stream->ready(b.slot));
       if (prior != b.lod.active)
       {
+        if (prior == river_town::BuildingLod::distant)
+          b.restoreEquipment(*stream);
+        else if (b.lod.active == river_town::BuildingLod::distant)
+        {
+          b.binding.reset();
+          b.equipment.reset();
+        }
         if (frame)
           retired[(frame - 1) % 3].push_back(std::move(b.scenes[prior]));
         b.scenes[prior].clear();
@@ -833,6 +934,8 @@ struct BuildingBlock
   {
     for (const auto &b : buildings)
     {
+      if (b.lod.active == river_town::BuildingLod::distant)
+        continue;
       const auto &t = b.placement.transform;
       [h.draw submitModelLights:b.equipment.get()
                        position:t.position
@@ -850,7 +953,8 @@ struct BuildingBlock
       {
         if (index % cellSize == 0)
           Submit(h, {&hlods[cell], 1});
-        Submit(h, {&scene.back(), 1}); // Keep this placement's equipment.
+        if (scene.size() == 2)
+          Submit(h, {&scene.back(), 1});
       }
       else
         Submit(h, scene);
@@ -868,7 +972,7 @@ struct LodSample
   std::string levels;
 };
 
-std::vector<LodSample> LodReference(const Path &file, size_t points, size_t buildings)
+std::vector<LodSample> LodReference(const Path &file, size_t points, size_t buildings, bool distant)
 {
   std::ifstream input(file);
   Check(bool(input), "cannot read LOD reference");
@@ -879,7 +983,7 @@ std::vector<LodSample> LodReference(const Path &file, size_t points, size_t buil
     Check((input >> row.point >> row.levels) && row.point < points &&
               (samples.empty() || row.point >= samples.back().point) &&
               row.levels.size() == buildings &&
-              row.levels.find_first_not_of("012") == std::string::npos,
+              row.levels.find_first_not_of(distant ? "0123" : "012") == std::string::npos,
           "invalid sample or building LOD");
     samples.push_back(std::move(row));
   }
@@ -970,8 +1074,9 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     Check([m setAnimationName:walk[@"clip"]], "missing walk clip");
   // A tour may visit another shop first. Apply spindle's initial switches
   // before submitting any frame, including when streaming the equipment.
-  stops[0]->binding.sync(spindle);
-  const float            duration = [m currentAnimationDuration];
+  if (!run.grid)
+    stops[0]->binding->sync(spindle);
+  const float            duration = run.grid ? 0.f : [m currentAnimationDuration];
   std::vector<WalkPoint> points;
   VisitMarkers           markers;
   if (tour)
@@ -1033,7 +1138,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
                                             : Resample(points, run.hz);
   std::vector<LodSample> reference;
   if (!run.reference.empty())
-    reference = LodReference(run.reference, path.size(), block.buildings.size());
+    reference = LodReference(
+        run.reference, path.size(), block.buildings.size(), run.distant != DistantEquipment::Live);
   shadow.mode = run.redraw ? alloy3d::DirectionalShadowMode3D::WorldSpace
                            : alloy3d::DirectionalShadowMode3D::CachedWorldSpace;
   [h.draw setDirectionalShadow:shadow];
@@ -1217,7 +1323,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       for (auto &b : block.buildings)
       {
         const float height =
-            b.request(camera, p.eye, &b == &building && NeedsInterior(p.area), run.distanceLimit);
+            b.request(camera, p.eye, &b == &building && NeedsInterior(p.area), run);
         if (&b == &building)
           s.height = height;
       }
@@ -1317,8 +1423,16 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       s.reused      = [h.draw lightStats].directionalShadowReused;
       if (run.verify)
       {
+        // Only the preloaded shared reference reuses the exact same
+        // equipment instance across the 2/3 boundary.
+        auto sameCaster = [&](char a, char b)
+        {
+          return a == b ||
+                 (!run.stream && run.distant == DistantEquipment::Shared && a >= '2' && b >= '2');
+        };
         const bool changed = i == 0 || moved ||
-            (multiple ? previous.levels != s.levels : previous.level != s.level);
+                             (multiple ? !std::ranges::equal(previous.levels, s.levels, sameCaster)
+                                       : previous.level != s.level);
         Check(s.reused == (!run.redraw && !changed) && s.reused == (s.shadows == 0),
               "incorrect building shadow invalidation");
       }
@@ -1786,7 +1900,8 @@ int main(int argc, char **argv)
             "--building-lod directory [--add-lod asset directory] [--level 0|1|2 | "
             "--distance-limit] [--hz N] "
             "[--verify] [--world-shadows | --split-shadows] "
-            "[--hold-half | --bank | --visit | --grid 2|4|8 [--separate-assets] [--pace]] [--hlod] "
+            "[--hold-half | --bank | --visit | --grid 2|4|8 [--separate-assets] [--pace] "
+            "[--distant omit|shared]] [--hlod] "
             "[--capture directory] "
             "[--lod-reference file] [--part-delay N | --stream "
             "[--settle] [--prioritize] [--adaptive]] [--load-stats]");

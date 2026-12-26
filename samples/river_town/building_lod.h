@@ -79,6 +79,7 @@ inline std::vector<WalkPoint> Resample(const std::vector<WalkPoint> &points, uns
 // Component types are in streaming priority order, independent of draw order.
 struct BuildingLod
 {
+  static constexpr unsigned distant = 3;
   enum Part : uint32_t
   {
     Equipment,
@@ -94,6 +95,8 @@ struct BuildingLod
   static Parts parts(unsigned level)
   {
     Parts result;
+    if (level == distant)
+      return result.set(Far);
     result.set(Equipment);
     if (level == 2)
       return result.set(Far);
@@ -102,9 +105,12 @@ struct BuildingLod
 
   unsigned requested = 2, active = 2;
   // Hysteresis follows the camera even while a previous request is pending.
-  void request(float height, bool preferDetail, float distanceSquared = 0)
+  void request(float height, bool preferDetail, float distanceSquared = 0,
+               bool deferEquipment = false)
   {
     const auto previous = requested;
+    if (requested == distant)
+      requested = 2;
     if (preferDetail || height >= 1.f)
       requested = 0;
     else if (requested != 0 || height < .85f)
@@ -118,12 +124,16 @@ struct BuildingLod
     }
     // The distance cap can only reduce detail. Use the previous request,
     // not the worker-dependent displayed level, for both hysteresis bands.
-    const float middle = previous == 2 ? 44.f : 50.f;
+    const float middle = previous >= 2 ? 44.f : 50.f;
     const float detail = previous == 0 ? 22.f : 16.f;
     if (distanceSquared > middle * middle)
       requested = 2;
     else if (requested == 0 && distanceSquared > detail * detail)
       requested = 1;
+    // Start restoring equipment well before the middle-distance exterior.
+    const float restore = previous == distant ? 90.f : 110.f;
+    if (deferEquipment && distanceSquared > restore * restore)
+      requested = distant;
   }
 
   // The next cache update drops obsolete parts after handoff. The renderer
@@ -217,6 +227,7 @@ public:
   }
 
   static uint32_t key(size_t asset, Lod::Part part) { return uint32_t(asset * Lod::Count + part); }
+  void            keepEquipment(size_t asset) { wanted_.at(asset).set(Lod::Equipment); }
   void            include(size_t asset, const Lod &lod, LoadPriority priority = {3, 0})
   {
     wanted_.at(asset) |= lod.desired();
