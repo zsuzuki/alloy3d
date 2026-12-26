@@ -26,6 +26,7 @@ typedef NS_ENUM(NSInteger, DrawText3DAlign) {
 namespace alloy3d::metal
 {
 class PostProcess;
+class PassTimings;
 }
 enum class ScenePhase
 {
@@ -45,6 +46,10 @@ enum class ScenePhase
 - (void)encodePlanarReflection:(nonnull id<MTLCommandBuffer>)commands
                         camera:(nonnull alloy3d::CameraData *)camera
                         target:(nonnull id<MTLTexture>)target;
+- (void)encodePlanarReflection:(nonnull id<MTLCommandBuffer>)commands
+                        camera:(nonnull alloy3d::CameraData *)camera
+                        target:(nonnull id<MTLTexture>)target
+                       timings:(alloy3d::metal::PassTimings *_Nullable)timings;
 - (void)setModelScreenSpace:(const alloy3d::ModelScreenSpace3D &)settings;
 - (void)setModelSoftParticles:(float)distance;
 - (void)setSceneColor:(nullable id<MTLTexture>)color depth:(nullable id<MTLTexture>)depth;
@@ -167,6 +172,9 @@ enum class ScenePhase
 // Encode before the color pass, using the same queue, camera and current frame page.
 - (void)encodeShadowMap:(nonnull id<MTLCommandBuffer>)commands
                  camera:(nonnull alloy3d::CameraData *)camera;
+- (void)encodeShadowMap:(nonnull id<MTLCommandBuffer>)commands
+                 camera:(nonnull alloy3d::CameraData *)camera
+                timings:(alloy3d::metal::PassTimings *_Nullable)timings;
 - (NSUInteger)shadowDrawCallCount;
 
 - (void)discardFrame;

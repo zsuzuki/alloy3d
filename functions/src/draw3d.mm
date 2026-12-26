@@ -15,6 +15,7 @@
 #import <alloy3d/metal/memory_cache.h>
 #include <alloy3d/metal/normal_matrix.h>
 #include <alloy3d/metal/post_process.h>
+#include <alloy3d/metal/pass_timings.h>
 #import <alloy3d/metal/texture.h>
 #include <alloy3d/metal/vertex_buffer.h>
 #include <alloy3d/shadow_camera.h>
@@ -321,7 +322,8 @@ simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_
               light:(const alloy3d::CameraData &)lightCamera
                 map:(id<MTLTexture>)map
               slice:(NSUInteger)slice
-              point:(bool)point;
+              point:(bool)point
+            timings:(alloy3d::metal::PassTimings *)timings;
 @end
 
 // Validate before replacing an immutable 3D lighting texture. An empty upload
@@ -1599,6 +1601,14 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
 - (void)encodePlanarReflection:(id<MTLCommandBuffer>)commands
                         camera:(alloy3d::CameraData *)camera target:(id<MTLTexture>)target
 {
+  [self encodePlanarReflection:commands camera:camera target:target timings:nullptr];
+}
+
+- (void)encodePlanarReflection:(id<MTLCommandBuffer>)commands
+                        camera:(alloy3d::CameraData *)camera
+                        target:(id<MTLTexture>)target
+                       timings:(alloy3d::metal::PassTimings *)timings
+{
   auto &targets = reflection_[pageIndex_];
   if (planar_.strength == 0)
   {
@@ -1635,7 +1645,9 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   }
   [self prepareInstances:camera->getModelViewMatrix()];
   [self prepareLightList:camera->getEyePosition()];
-  auto pass    = targets.pass(reflected.getClearDepth());
+  auto pass = targets.pass(reflected.getClearDepth());
+  if (timings)
+    timings->attach(pass, alloy3d::metal::PassTimings::Reflection);
   auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
   if (!encoder)
     return;
@@ -1928,7 +1940,8 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
                                               light:light
                                                 map:map
                                               slice:slice
-                                              point:true];
+                                              point:true
+                                            timings:nullptr];
                          });
   if (!ok)
   {
@@ -1939,6 +1952,13 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
 }
 
 - (void)encodeShadowMap:(id<MTLCommandBuffer>)commands camera:(alloy3d::CameraData *)camera
+{
+  [self encodeShadowMap:commands camera:camera timings:nullptr];
+}
+
+- (void)encodeShadowMap:(id<MTLCommandBuffer>)commands
+                 camera:(alloy3d::CameraData *)camera
+                timings:(alloy3d::metal::PassTimings *)timings
 {
   shadowReady_     = false;
   shadowDrawCalls_ = 0;
@@ -1972,7 +1992,8 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
                              light:lightCamera
                                map:map
                              slice:0
-                             point:false];
+                             point:false
+                           timings:timings];
 }
 
 - (bool)encodeDepth:(id<MTLCommandBuffer>)commands
@@ -1981,6 +2002,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
                 map:(id<MTLTexture>)map
               slice:(NSUInteger)slice
               point:(bool)point
+            timings:(alloy3d::metal::PassTimings *)timings
 {
   const bool cull      = point || shadowCulling_;
   auto      &drawCalls = point ? lightStats_.pointShadowDraws : shadowDrawCalls_;
@@ -1995,7 +2017,9 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   pass.depthAttachment.loadAction  = MTLLoadActionClear;
   pass.depthAttachment.storeAction = MTLStoreActionStore;
   pass.depthAttachment.clearDepth  = 1;
-  auto encoder                     = [commands renderCommandEncoderWithDescriptor:pass];
+  if (timings)
+    timings->attach(pass, alloy3d::metal::PassTimings::Directional);
+  auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
   if (!encoder)
     return false;
   encoder.label = point ? @"Alloy3D point shadow" : @"Alloy3D directional shadow";

@@ -23,7 +23,8 @@ struct ReplayAsset
 };
 
 inline void Replay(Harness &h, const char *root, const char *prefix, unsigned frames, bool verify,
-                   const alloy3d::ModelShaderPtr &water, const alloy3d::ModelShaderPtr &grass)
+                   bool passes, const alloy3d::ModelShaderPtr &water,
+                   const alloy3d::ModelShaderPtr &grass)
 {
   using Scene = World<ReplayAsset>;
   using Clock = std::chrono::steady_clock;
@@ -35,6 +36,17 @@ inline void Replay(Harness &h, const char *root, const char *prefix, unsigned fr
       << "frame,seconds,x,y,z,yaw,resident,loaded,evicted,detail_cells,far_cells,placements,"
          "instances,shadow_only,draws,shadow_draws,update_ms,settle_ms,gather_ms,submit_ms,"
          "encode_ms,gpu_ms,placement_hash,pixel_hash\n";
+  using Timings = alloy3d::metal::PassTimings;
+  std::unique_ptr<Timings> timings[3];
+  std::ofstream            intervals;
+  if (passes)
+  {
+    intervals.open(std::string(prefix) + "-passes.csv");
+    Check(bool(intervals), "cannot create pass CSV");
+    intervals << std::setprecision(9) << "frame,pass,status,span_ms,vertex_ms,fragment_ms\n";
+    for (auto &slot : timings)
+      slot = std::make_unique<Timings>(h.device);
+  }
   Scene world(root,
               [&](const auto &path)
               {
@@ -70,6 +82,23 @@ inline void Replay(Harness &h, const char *root, const char *prefix, unsigned fr
     auto        cmd  = h.commands[slot];
     [cmd waitUntilCompleted];
     Check(cmd.status == MTLCommandBufferStatusCompleted, "replay GPU command failed");
+    if (passes)
+    {
+      const auto            results = timings[slot]->resolve();
+      constexpr const char *names[] = {
+          "directional", "reflection", "scene", "transparent", "composite"};
+      static_assert(std::size(names) == Timings::Count);
+      for (size_t i = 0; i < results.size(); ++i)
+      {
+        const auto &r = results[i];
+        intervals << frame << ',' << names[i] << ',' << r.status << ',';
+        if (std::string_view(r.status) == "ok")
+          intervals << r.spanMs << ',' << r.vertexMs << ',' << r.fragmentMs;
+        else
+          intervals << ",,";
+        intervals << '\n';
+      }
+    }
     csv << frame << ',' << s.time << ',' << s.eye.x << ',' << s.eye.y << ',' << s.eye.z << ','
         << s.yaw << ',' << s.stream.resident << ',' << s.stream.loaded << ',' << s.stream.evicted
         << ',' << s.scene.detailCells << ',' << s.scene.farCells << ',' << s.scene.placements << ','
@@ -150,7 +179,7 @@ inline void Replay(Harness &h, const char *root, const char *prefix, unsigned fr
         [h.draw drawModelInstances:b.asset->model instances:b.instances];
       }
       const auto encode = Clock::now();
-      h.Encode(slot, camera);
+      h.Encode(slot, camera, {}, timings[slot].get());
       s.encode = ms(Clock::now() - encode);
       [h.commands[slot] commit];
       s.gather     = ms(submit - gather);
@@ -186,6 +215,11 @@ inline void Replay(Harness &h, const char *root, const char *prefix, unsigned fr
     }
   for (unsigned frame = frames > 3 ? frames - 3 : 0; frame < frames; ++frame)
     collect(frame);
+  if (passes)
+  {
+    intervals.close();
+    Check(bool(intervals), "cannot write pass CSV");
+  }
   csv.close();
   Check(bool(csv), "cannot write replay CSV");
 }

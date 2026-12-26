@@ -4,6 +4,7 @@
 #import <alloy3d/metal/draw3d.h>
 #include <alloy3d/metal/normal_matrix.h>
 #include <alloy3d/metal/post_process.h>
+#include <alloy3d/metal/pass_timings.h>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -117,7 +118,8 @@ struct Harness
     [draw beginFrame];
   }
   void Encode(int slot, alloy3d::CameraData &camera,
-              const std::function<void(id<MTLRenderCommandEncoder>)> &after = {})
+              const std::function<void(id<MTLRenderCommandEncoder>)> &after = {},
+              alloy3d::metal::PassTimings *timings = nullptr)
   {
     auto pass                            = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture     = colors[slot];
@@ -136,10 +138,13 @@ struct Harness
     pass.stencilAttachment.texture    = depth;
     pass.stencilAttachment.loadAction = MTLLoadActionClear;
     commands[slot]                    = [[queue commandBuffer] retain];
-    [draw encodeShadowMap:commands[slot] camera:&camera];
-    [draw encodePlanarReflection:commands[slot] camera:&camera target:pass.colorAttachments[0].texture];
+    [draw encodeShadowMap:commands[slot] camera:&camera timings:timings];
+    [draw encodePlanarReflection:commands[slot] camera:&camera
+                          target:pass.colorAttachments[0].texture timings:timings];
     auto scenePass = post ? post->begin(pass, slot, &camera) : pass;
-    auto encoder   = [commands[slot] renderCommandEncoderWithDescriptor:scenePass];
+    if (timings)
+      timings->attach(scenePass, alloy3d::metal::PassTimings::Scene);
+    auto encoder = [commands[slot] renderCommandEncoderWithDescriptor:scenePass];
     const bool split = post && post->sceneEffects();
     if (post && post->volumeEnabled())
       [draw configurePostProcess:post.get() camera:camera];
@@ -149,14 +154,18 @@ struct Harness
       [encoder endEncoding];
       post->captureScene(commands[slot], slot, camera);
       [draw setSceneColor:post->sceneColor(slot) depth:post->sceneDepth(slot)];
-      encoder =
-          [commands[slot] renderCommandEncoderWithDescriptor:post->transparentPass(pass, slot)];
+      auto transparent = post->transparentPass(pass, slot);
+      if (timings)
+        timings->attach(transparent, alloy3d::metal::PassTimings::Transparent);
+      encoder = [commands[slot] renderCommandEncoderWithDescriptor:transparent];
       [draw render:encoder camera:&camera phase:ScenePhase::Transparent];
     }
     if (post)
     {
       [encoder endEncoding];
       post->prepare(commands[slot], slot);
+      if (timings)
+        timings->attach(pass, alloy3d::metal::PassTimings::Composite);
       encoder = [commands[slot] renderCommandEncoderWithDescriptor:pass];
       post->encode(encoder, slot);
     }
@@ -176,13 +185,14 @@ struct Harness
                mipmapLevel:0];
     return result;
   }
-  Pixels Run(alloy3d::CameraData &camera, const std::function<void()> &submit)
+  Pixels Run(alloy3d::CameraData &camera, const std::function<void()> &submit,
+             alloy3d::metal::PassTimings *timings = nullptr)
   {
     Begin(0);
     auto t0 = std::chrono::steady_clock::now();
     submit();
     auto t1 = std::chrono::steady_clock::now();
-    Encode(0, camera);
+    Encode(0, camera, {}, timings);
     auto t2  = std::chrono::steady_clock::now();
     submitMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
     encodeMs = std::chrono::duration<double, std::milli>(t2 - t1).count();

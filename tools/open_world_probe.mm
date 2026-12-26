@@ -162,11 +162,22 @@ int main(int argc, char **argv)
     try
     {
       unsigned framesToReplay = 0;
+      bool     verify = false, passes = false;
       if (argc != 4)
       {
-        Check((argc == 6 || (argc == 7 && std::string_view(argv[6]) == "--verify")) &&
-                  std::string_view(argv[4]) == "--replay",
-              "usage: open_world_probe shaders assets output-prefix [--replay frames [--verify]]");
+        Check(argc >= 6 && std::string_view(argv[4]) == "--replay",
+              "usage: open_world_probe shaders assets output-prefix [--replay frames [--verify] "
+              "[--passes]]");
+        for (int arg = 6; arg < argc; ++arg)
+        {
+          const std::string_view flag(argv[arg]);
+          if (flag == "--verify" && !verify)
+            verify = true;
+          else if (flag == "--passes" && !passes)
+            passes = true;
+          else
+            throw std::invalid_argument("unknown or duplicate replay option");
+        }
         const auto end    = argv[5] + std::strlen(argv[5]);
         const auto parsed = std::from_chars(argv[5], end, framesToReplay);
         Check(parsed.ec == std::errc{} && parsed.ptr == end && framesToReplay > 0 &&
@@ -202,7 +213,7 @@ int main(int argc, char **argv)
         [h.draw setFog:(alloy3d::Fog3D{true, {.48f, .66f, .79f}, 2000, 6000})];
         if (framesToReplay)
           open_world::Replay(
-              h, argv[2], argv[3], framesToReplay, argc == 7, waterShader, grassShader);
+              h, argv[2], argv[3], framesToReplay, verify, passes, waterShader, grassShader);
         else
           Circuit(h, argv[2], argv[3], waterShader, grassShader);
       }

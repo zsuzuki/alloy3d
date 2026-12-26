@@ -26,7 +26,7 @@ static void Morphs(MetalModel *model)
   };
   [model setAnimationIndex:0];
   [model setAnimationTime:0];
-  auto revision = part.shadowRevision;
+  auto       revision          = part.shadowRevision;
   const auto originalResources = [part resourceFootprints].size();
   Check([part vertexBufferForPage:0] == part.vertexBuffer, "zero pose buffer");
   [model setAnimationTime:1];
@@ -75,27 +75,43 @@ static void Street(Harness &h, MetalModel *panel)
   poles[0].scale    = {.32f, .95f, 1};
   poles[1].scale    = {-.38f, .95f, 1};
   float far         = 0;
-  auto  render      = [&](float gain, bool reflect, bool ground, bool cull, auto surface)
+  using Timings     = alloy3d::metal::PassTimings;
+  auto render       = [&](float    gain,
+                          bool     reflect,
+                          bool     ground,
+                          bool     cull,
+                          auto     surface,
+                          Timings *timings = nullptr)
   {
-    return h.Run(camera,
-                 [&]
-                 {
-                   Check([h.draw setModelShader:surface parameters:{0, 0, 0, 0}], "set shader");
-                   [h.draw setFrustumCulling:cull];
-                   [h.draw setPlanarReflection:{gain, 0, .5f, 0, 0, far}];
-                   [h.draw setModelVisibility:{true, false, false, ground, false}];
-                   [h.draw drawModel:panel
-                            position:{0, 0, 0}
-                            rotation:{-1.57079633f, 0, 0}
-                               scale:{6, 6, 6}
-                               color:{1, 1, 1, 1}];
-                   [h.draw setModelVisibility:{true, false, false, false, reflect}];
-                   [h.draw drawModelInstances:panel instances:poles];
-                 });
+    return h.Run(
+        camera,
+        [&]
+        {
+          Check([h.draw setModelShader:surface parameters:{0, 0, 0, 0}], "set shader");
+          [h.draw setFrustumCulling:cull];
+          [h.draw setPlanarReflection:{gain, 0, .5f, 0, 0, far}];
+          [h.draw setModelVisibility:{true, false, false, ground, false}];
+          [h.draw drawModel:panel
+                   position:{0, 0, 0}
+                   rotation:{-1.57079633f, 0, 0}
+                      scale:{6, 6, 6}
+                      color:{1, 1, 1, 1}];
+          [h.draw setModelVisibility:{true, false, false, false, reflect}];
+          [h.draw drawModelInstances:panel instances:poles];
+        },
+        timings);
   };
   auto dry = render(0, true, true, false, group);
   Check([h.draw memoryStats].planarReflectionBytes == 0, "disabled target allocated");
-  auto   wet   = render(1, true, true, false, group);
+  auto    wet = render(1, true, true, false, group);
+  Timings timings(h.device);
+  Check(wet == render(1, true, true, false, group, &timings), "pass timing changed reflection");
+  const auto active = timings.resolve();
+  for (auto pass : {Timings::Reflection, Timings::Scene, Timings::Composite})
+    Check(std::string_view(active[pass].status) != "unused", "missing render pass sample");
+  Check(dry == render(0, true, true, false, group, &timings), "pass timing changed dry street");
+  Check(std::string_view(timings.resolve()[Timings::Reflection].status) == "unused",
+        "stale reflection sample");
   size_t added = 0, changedAbove = 0;
   for (size_t i = 0; i < wet.size(); ++i)
   {

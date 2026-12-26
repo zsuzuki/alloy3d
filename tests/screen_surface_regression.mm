@@ -22,28 +22,38 @@ int main(int argc, char **argv)
                         "c,float4 p){m.normal=normalize(float3(.9238795,0,-.3826834));return m;}"
                                   diagnostics:error];
         Check(bool(shader), error.c_str());
-        auto run = [&](alloy3d::ModelScreenSpace3D settings, bool centered)
+        using Timings = alloy3d::metal::PassTimings;
+        auto run =
+            [&](alloy3d::ModelScreenSpace3D settings, bool centered, Timings *timings = nullptr)
         {
-          return h.Run(camera,
-                       [&]
-                       {
-                         [h.draw setModelShader:{} parameters:{}];
-                         [h.draw setModelScreenSpace:alloy3d::ModelScreenSpace3D{}];
-                         [h.draw drawModel:model
-                                  position:{centered ? 0.f : .6f, 0, .8f}
-                                  rotation:{}
-                                     scale:{centered ? 2.f : .6f, 2, 1}
-                                     color:{1, 0, 0, 1}];
-                         [h.draw setModelShader:shader parameters:{}];
-                         [h.draw setModelScreenSpace:settings];
-                         [h.draw drawModel:model
-                                  position:{0, 0, .2f}
-                                  rotation:{}
-                                     scale:{1, 1, 1}
-                                     color:{0, 0, 1, .9f}];
-                       });
+          return h.Run(
+              camera,
+              [&]
+              {
+                [h.draw setModelShader:{} parameters:{}];
+                [h.draw setModelScreenSpace:alloy3d::ModelScreenSpace3D{}];
+                [h.draw drawModel:model
+                         position:{centered ? 0.f : .6f, 0, .8f}
+                         rotation:{}
+                            scale:{centered ? 2.f : .6f, 2, 1}
+                            color:{1, 0, 0, 1}];
+                [h.draw setModelShader:shader parameters:{}];
+                [h.draw setModelScreenSpace:settings];
+                [h.draw drawModel:model
+                         position:{0, 0, .2f}
+                         rotation:{}
+                            scale:{1, 1, 1}
+                            color:{0, 0, 1, .9f}];
+              },
+              timings);
         };
-        auto   baseline = run({}, true), refracted = run({1, 0, 0, 1.8f, .15f}, true);
+        auto    baseline = run({}, true), refracted = run({1, 0, 0, 1.8f, .15f}, true);
+        Timings timings(device);
+        Check(run({1, 0, 0, 1.8f, .15f}, true, &timings) == refracted,
+              "pass timing changed refraction");
+        const auto active = timings.resolve();
+        for (auto pass : {Timings::Scene, Timings::Transparent, Timings::Composite})
+          Check(std::string_view(active[pass].status) != "unused", "missing split pass sample");
         size_t center = 128 * 256 + 128;
         Check(((refracted[center] >> 16) & 255) > ((baseline[center] >> 16) & 255) + 30,
               "refraction did not use opaque scene color");
