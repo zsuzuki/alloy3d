@@ -375,7 +375,8 @@ add_test(NAME open_world_streaming COMMAND alloy3d_open_world_probe
 set_tests_properties(open_world_streaming PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77 TIMEOUT 120)
 
 add_executable(alloy3d_town_building town_building.cpp)
-target_include_directories(alloy3d_town_building PRIVATE ../samples/river_town ../include)
+target_include_directories(alloy3d_town_building PRIVATE ../samples/river_town)
+target_link_libraries(alloy3d_town_building PRIVATE Alloy3D::functions)
 add_test(NAME town_building COMMAND alloy3d_town_building)
 
 add_executable(alloy3d_town_hlod town_hlod.mm)

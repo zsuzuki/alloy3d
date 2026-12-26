@@ -1,6 +1,7 @@
 """Measure the six v1 placements. Keep timing and GPU readback in separate runs."""
 import argparse
 import csv
+import json
 import math
 import os
 from pathlib import Path
@@ -8,6 +9,8 @@ from statistics import median
 import subprocess
 
 MODES = {'detail': ['--level', '0'], 'preload': [], 'stream': ['--stream'],
+         'priority': ['--stream', '--prioritize'],
+         'priority-hlod': ['--stream', '--prioritize', '--hlod'],
          'preload-hlod': ['--hlod'], 'stream-hlod': ['--stream', '--hlod']}
 ROUTES = {'walk': [], 'bank': ['--bank']}
 WARMUP = 60
@@ -46,11 +49,31 @@ def detail_wait(run):
     return longest, missed + len(starts)
 
 
-def report(writer, route, mode, runs):
+def approach(run, index):
+    start = next(i for i, r in enumerate(run) if r['requested_levels'][index] == '0')
+    for i in range(start, len(run)):
+        if run[i]['requested_levels'][index] != '0':
+            break
+        if run[i]['building_levels'][index] == '0':
+            return i - start, sum(float(r['commit_interval_ms']) for r in run[start+1:i+1])
+    raise ValueError('first bakery never reached the requested detail')
+
+
+def report(writer, route, mode, runs, target=None):
     rows = [row for run in runs for row in run[WARMUP:]]
     changes = [row for run in runs for prev, row in zip(run, run[1:])
                if row['building_levels'] != prev['building_levels']]
     first = [run[0] for run in runs]
+    if target is not None:
+        frames, delay = zip(*(approach(run, target) for run in runs))
+        writer.writerow([route, mode, 'approach_frames', *distribution(frames)])
+        writer.writerow([route, mode, 'approach_ms', *distribution(delay)])
+        if 'pace_hz' in first[0]:
+            # Intentional sleeps must never enter throughput statistics.
+            longest, missed = zip(*(detail_wait(run) for run in runs))
+            writer.writerow([route, mode, 'longest_detail_wait_ms', *distribution(longest)])
+            writer.writerow([route, mode, 'missed_detail_requests', *distribution(missed)])
+            return
 
     def record(label, source, field):
         if source:
@@ -125,9 +148,15 @@ def main():
     parser.add_argument('--hlod', action='store_true', help='compare individual and grouped far exteriors')
     parser.add_argument('--grid', type=int, choices=(2, 4, 8),
                         help='compare shared and per-block assets on a synthetic grid')
+    parser.add_argument('--schedule', action='store_true',
+                        help='compare streaming policies with per-block assets on the grid')
+    parser.add_argument('--pace', action='store_true',
+                        help='measure only real-time approach delay at 120 Hz with --schedule')
     args = parser.parse_args()
     if args.grid and args.visit:
         parser.error('the grid uses its own route')
+    if (args.schedule and not args.grid) or (args.pace and not args.schedule):
+        parser.error('use --grid with --schedule and optional --pace')
     routes = {'visit': ['--visit']} if args.visit else ROUTES
     orders = ([('preload', 'stream'), ('stream', 'preload')] if args.visit else
               [('detail', 'preload', 'stream'), ('preload', 'stream', 'detail')])
@@ -138,9 +167,21 @@ def main():
     if args.hlod or args.grid:
         orders = [('preload', 'preload-hlod', 'stream', 'stream-hlod'),
                   ('stream-hlod', 'stream', 'preload-hlod', 'preload')]
+    target = None
+    if args.schedule:
+        name = f'grid{args.grid}-separate'
+        routes = {name: routes[name]}
+        town = json.loads((args.town / 'assets/town.json').read_text())
+        ids = [p['id'] for p in town['placements'] if p['enterable']]
+        target = blocks // 2 * 6 + ids.index('baker')
+        order = tuple(m + ('-hlod' if args.hlod else '') for m in ('stream', 'priority'))
+        orders = [order] if args.pace else [order, order[::-1]]
+    hz = 120 if args.pace else 60
     cmd = [args.build / 'alloy3d_town_bench', args.build / 'shaders/shaders.metallib',
            args.town / 'assets/town.json', '--building-lod', args.town / 'building-lod',
-           '--hz', '60', '--load-stats']
+           '--hz', str(hz), '--load-stats']
+    if args.pace:
+        cmd.append('--pace')
     for asset in ('shop_house_02', 'shop_house_03', 'warehouse_01'):
         cmd.extend(['--add-lod', asset, args.town / f'building-lod-{asset}'])
     args.out.mkdir(parents=True)
@@ -178,7 +219,8 @@ def main():
                             r['pixel_hash'] or r.get('failed', '0') != '0' or
                             len(r['building_levels']) != 6*blocks for r in rows):
                         raise ValueError(f'invalid timing run: {path}')
-                    if args.grid and (len(rows) != 601 or any(
+                    if args.grid and (len(rows) != 10*hz + 1 or any(
+                            (args.pace and r.get('pace_hz') != str(hz)) or
                             int(r['blocks']) != blocks or
                             int(r['asset_sets']) != (blocks if '--separate-assets' in flags else 1) or
                             (float(r['time_s']) < 3 and r['building_levels'] != '222222'*blocks)
@@ -193,7 +235,7 @@ def main():
                             r['building_levels'] != '222222' for r in rows):
                         raise ValueError(f'not all six buildings stayed at LOD 2: {path}')
                     runs.append(rows)
-                report(writer, route, mode, runs)
+                report(writer, route, mode, runs, target)
 
 
 if __name__ == '__main__':

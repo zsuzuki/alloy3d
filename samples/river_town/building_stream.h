@@ -142,7 +142,10 @@ public:
     return cache_.Find(BuildingRequests::key(asset, part));
   }
 
-  void       include(size_t asset, const Lod &lod) { requests_.include(asset, lod); }
+  void include(size_t asset, const Lod &lod, LoadPriority priority = {3, 0})
+  {
+    requests_.include(asset, lod, priority);
+  }
   Lod::Parts ready(size_t asset) const { return requests_.ready(asset); }
   bool       failed(size_t asset, unsigned level) const
   {

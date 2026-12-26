@@ -223,6 +223,67 @@ void CheckBlock()
   Check(shell.use_count() == 1 && cache.Stats().evicted == 3, "retained unrequested shell");
 }
 
+void CheckPriority()
+{
+  alloy3d::CameraData camera;
+  camera.buildPerspective(1, 1, .05f, 350);
+  camera.buildModelView({0, 0, 0}, {0, 0, -1}, {0, 1, 0});
+  WalkPoint               now{1, {}, {0, 0, -1}, 0};
+  const BuildingView      still(camera, now, now);
+  const BuildingView      moving(camera, now, {.9f, {-10, 0, 0}, now.target, 0});
+  const alloy3d::Bounds3D front{{-1, -1, -21}, {1, 1, -19}}, side{{13, -1, -1}, {15, 1, 1}};
+  Check(still.priority(front, false) < still.priority(side, false) &&
+            still.priority(side, true) < still.priority(front, false) &&
+            moving.priority(side, false) < moving.priority(front, false) &&
+            moving.predicted.x == 12,
+        "visibility, entrance or approach priority");
+
+  // Serialize loads so that scheduling never depends on the worker's speed.
+  using namespace std::chrono_literals;
+  BuildingRequests                  requests(3);
+  alloy3d::StreamingCache<unsigned> cache(
+      [](uint32_t key) { return std::make_shared<unsigned>(key); }, 1);
+  Lod  detail{0, 2}, middle{1, 2};
+  auto settle = [&](bool prime)
+  {
+    const auto            deadline = std::chrono::steady_clock::now() + 3s;
+    std::vector<unsigned> order;
+    do
+    {
+      if (prime)
+        for (unsigned i = 0; i < 3; ++i)
+          requests.include(i, Lod{});
+      else
+      {
+        requests.include(0, detail, {2, 500});
+        requests.include(1, middle, {1, 100});
+        requests.include(0, middle, {1, 1});
+        requests.include(2, detail, {0, 20});
+      }
+      const auto before = cache.Stats().loaded;
+      requests.updateCache(cache);
+      if (!prime && cache.Stats().loaded != before)
+        for (const auto &[key, model] : cache.Residents())
+          if (key % Lod::Count >= Lod::Shell && std::ranges::find(order, key) == order.end())
+            order.push_back(key);
+      Check(std::chrono::steady_clock::now() < deadline, "priority requests stalled");
+      std::this_thread::sleep_for(1ms);
+    } while (cache.Stats().resident != requests.count());
+    return order;
+  };
+  settle(true);
+  const auto key = BuildingRequests::key;
+  Check(settle(false) == std::vector<unsigned>{key(2, Lod::Shell),
+                                               key(2, Lod::Visible),
+                                               key(2, Lod::Interior),
+                                               key(0, Lod::Shell),
+                                               key(0, Lod::Visible),
+                                               key(1, Lod::Shell),
+                                               key(1, Lod::Visible),
+                                               key(0, Lod::Interior)},
+        "shared part priority order");
+}
+
 void CheckVisits()
 {
   using Area = VisitArea;
@@ -355,6 +416,7 @@ int main()
     CheckTransitions();
     CheckCache();
     CheckBlock();
+    CheckPriority();
     CheckVisits();
     CheckShopWalk(false);
     CheckShopWalk(true);

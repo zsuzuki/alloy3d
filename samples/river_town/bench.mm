@@ -12,6 +12,7 @@
 #include <fstream>
 #include <map>
 #include <numbers>
+#include <optional>
 #include <thread>
 
 namespace
@@ -31,6 +32,7 @@ struct BuildingRun
 {
   unsigned                    grid     = 0;
   bool                        separate = false, pace = false;
+  bool                        prioritize = false;
   size_t                      cells() const { return grid ? grid * grid : 1; }
   Path                        folder, reference, capture;
   std::map<std::string, Path> additions;
@@ -63,6 +65,8 @@ BuildingRun ParseBuilding(int argc, char **argv)
       run.separate = true;
     else if (flag == "--pace" && !run.pace)
       run.pace = true;
+    else if (flag == "--prioritize" && !run.prioritize)
+      run.prioritize = true;
     else if (flag == "--hlod" && !run.hlod)
       run.hlod = true;
     else if (flag == "--capture" && run.capture.empty() && i + 1 < argc)
@@ -130,6 +134,7 @@ BuildingRun ParseBuilding(int argc, char **argv)
   Check(!run.grid || (fullBlock && !run.visit && !run.bank && !run.holdHalf && run.level < 0),
         "grid requires all four assets and its own automatic walk");
   Check(!run.separate || run.grid, "separate assets require a grid");
+  Check(!run.prioritize || run.stream, "priority requires --stream");
   Check(!run.pace || (run.grid && run.stream && run.hz && !run.verify),
         "paced grid requires --stream --hz without readback");
   Check(!run.hlod || fullBlock, "block HLOD requires all four v1 building assets");
@@ -439,6 +444,7 @@ struct Building
   const Placement             &placement;
   size_t                       index, slot;
   Lod                          lod;
+  alloy3d::Bounds3D            worldBounds;
   std::array<Scene, 3>         scenes;
   std::array<size_t, 3>        triangles{}, levelBytes{};
   Model                        equipment;
@@ -498,6 +504,13 @@ struct Building
         binding(equipment, definitions, state)
   {
     const auto &bounds = asset.bounds;
+    if (stream)
+    {
+      const auto &t      = placement.transform;
+      auto        matrix = simd_matrix4x4(simd_quaternion(t.rotation.y, simd_float3{0, 1, 0}));
+      matrix.columns[3]  = simd_make_float4(t.position, 1);
+      worldBounds        = bounds.transformed(matrix);
+    }
     centerY            = (bounds.min.y + bounds.max.y) * .5f;
     radius             = (bounds.max.y - bounds.min.y) * .5f;
     if (stream)
@@ -741,13 +754,19 @@ struct BuildingBlock
     return mask;
   }
 
-  size_t update(size_t frame)
+  size_t update(size_t frame, const std::optional<river_town::BuildingView> &view,
+                const Building *entrance)
   {
     // All submissions use one ordered Metal queue. Keep only superseded
     // patches until the last frame that submitted them has completed.
     retired[frame % 3].clear();
     for (const auto &b : buildings)
-      stream->include(b.slot, b.lod);
+    {
+      if (view && b.lod.requested != b.lod.active)
+        stream->include(b.slot, b.lod, view->priority(b.worldBounds, &b == entrance));
+      else
+        stream->include(b.slot, b.lod);
+    }
     stream->update();
     size_t rebuilt = 0;
     for (auto &b : buildings)
@@ -1170,7 +1189,10 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       if (run.stream)
       {
         const auto streamStart = Clock::now();
-        s.rebuilt              = block.update(i);
+        std::optional<BuildingView> view;
+        if (run.prioritize)
+          view.emplace(camera, p, path[s.point ? s.point - 1 : 0]);
+        s.rebuilt              = block.update(i, view, NeedsInterior(p.area) ? &building : nullptr);
         s.resources            = block.stream->snapshot();
         s.requested            = lod.requested;
         s.streamMs             = ms(Clock::now() - streamStart);
@@ -1725,7 +1747,7 @@ int main(int argc, char **argv)
             "[--hold-half | --bank | --visit | --grid 2|4|8 [--separate-assets] [--pace]] [--hlod] "
             "[--capture directory] "
             "[--lod-reference file] [--part-delay N | --stream "
-            "[--settle]] [--load-stats]");
+            "[--settle] [--prioritize]] [--load-stats]");
       Options opt;
       if (argc == 4 && std::string_view(argv[3]) == "--cargo-replay")
         opt.replay = true;

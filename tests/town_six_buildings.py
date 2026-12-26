@@ -186,11 +186,11 @@ assert len(visits) == 157
 with tempfile.TemporaryDirectory() as tmp:
     directory = Path(tmp)
     trace = directory / 'trace.txt'
-    for mode in [(), ('--settle',)]:
+    for mode in [(), ('--prioritize',), ('--settle',)]:
         rows = replay('--visit', '--stream', *mode)
         check_stream(rows, visits)
         assert all(r['failed'] == '0' for r in rows)
-        if mode:
+        if '--settle' in mode:
             compare(settled(rows), visits)
         else:
             check_visits(rows)
@@ -350,6 +350,7 @@ def check_grid(rows, side, separate):
 
 
 replay('--grid', '3', error='expected grid side')
+replay('--prioritize', error='priority requires')
 replay('--separate-assets', error='separate assets require a grid')
 replay('--grid', '2', '--visit', error='grid requires')
 replay('--grid', '2', '--stream', '--hz', '120', '--pace', error='paced grid requires')
@@ -372,6 +373,10 @@ with tempfile.TemporaryDirectory() as tmp:
             assert a['building_triangles'] == b['building_triangles']
         for separate in (False, True):
             inputs = (*route, '--separate-assets') if separate else route
+            prioritized = replay(*inputs, '--stream', '--hlod', '--prioritize')
+            check_grid(prioritized, side, separate)
+            check_stream(prioritized, grouped)
+            compare_observed(prioritized, trace, route=route)
             rows = replay(*inputs, '--stream', '--hlod')
             check_grid(rows, side, separate)
             check_stream(rows, grouped)

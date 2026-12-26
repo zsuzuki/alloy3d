@@ -1,6 +1,7 @@
 #pragma once
 #include <alloy3d/lod.h>
 #include <alloy3d/streaming_cache.h>
+#include <alloy3d/visibility.h>
 #include <algorithm>
 #include <array>
 #include <bitset>
@@ -129,6 +130,33 @@ struct BuildingLod
   }
 };
 
+// Only order missing parts. Offscreen buildings still cast shadows and keep
+// their current representation until the requested one is complete.
+using LoadPriority = std::pair<unsigned, float>;
+struct BuildingView
+{
+  alloy3d::Frustum3D frustum;
+  simd_float3        eye, predicted;
+
+  BuildingView(const alloy3d::CameraData &camera, const WalkPoint &now, const WalkPoint &previous)
+      : frustum(camera), eye(now.eye), predicted(eye)
+  {
+    const auto  delta = eye - previous.eye;
+    const float dt    = now.time - previous.time;
+    if (dt > 0 && simd_length_squared(delta) > 0)
+      predicted += delta * std::min(.2f / dt, 12.f / simd_length(delta));
+  }
+
+  LoadPriority priority(const alloy3d::Bounds3D &bounds, bool entrance) const
+  {
+    auto distance = [&](simd_float3 p)
+    { return simd_distance_squared(p, simd_clamp(p, bounds.min, bounds.max)); };
+    const float next        = distance(predicted);
+    const bool  approaching = next < 9 * 9 && next < distance(eye);
+    return {entrance ? 0u : (frustum.intersects(bounds) || approaching ? 1u : 2u), next};
+  }
+};
+
 // Collect every placement before updating the shared cache. A second Update
 // for a different building would cancel the first building's requests.
 class BuildingRequests
@@ -136,6 +164,8 @@ class BuildingRequests
   using Lod = BuildingLod;
   std::vector<Lod::Parts> wanted_, ready_;
   std::vector<uint32_t>   keys_;
+  std::vector<LoadPriority> priorities_;
+  std::vector<uint32_t>     ranked_;
 
 public:
   explicit BuildingRequests(size_t assets)
@@ -145,21 +175,47 @@ public:
     wanted_.resize(assets);
     ready_.resize(assets);
     keys_.reserve(assets * Lod::Count);
+    priorities_.resize(assets * Lod::Count, {3, 0});
   }
 
   static uint32_t key(size_t asset, Lod::Part part) { return uint32_t(asset * Lod::Count + part); }
-  void            include(size_t asset, const Lod &lod) { wanted_.at(asset) |= lod.desired(); }
+  void            include(size_t asset, const Lod &lod, LoadPriority priority = {3, 0})
+  {
+    wanted_.at(asset) |= lod.desired();
+    if (priority.first >= 3)
+      return;
+    const auto missing = Lod::parts(lod.requested) & ~ready_.at(asset);
+    for (unsigned part = 0; part < Lod::Count; ++part)
+      if (missing[part])
+      {
+        const auto k    = key(asset, Lod::Part(part));
+        auto      &best = priorities_[k];
+        if (best.first == 3)
+          ranked_.push_back(k);
+        best = std::min(best, priority);
+      }
+  }
   Lod::Parts      ready(size_t asset) const { return ready_.at(asset); }
   size_t          count() const { return keys_.size(); }
 
   template <class T> void updateCache(alloy3d::StreamingCache<T> &cache)
   {
     keys_.clear();
-    // Finish exteriors across the block before requesting detailed interiors.
+    // A shared key inherits the best priority only from placements that
+    // need that part. A visible facade must not promote a distant interior.
+    std::sort(
+        ranked_.begin(),
+        ranked_.end(),
+        [&](auto a, auto b)
+        { return priorities_[a] == priorities_[b] ? a < b : priorities_[a] < priorities_[b]; });
+    keys_.insert(keys_.end(), ranked_.begin(), ranked_.end());
     for (uint32_t part = 0; part < Lod::Count; ++part)
       for (size_t asset = 0; asset < wanted_.size(); ++asset)
-        if (wanted_[asset][part])
+        if (wanted_[asset][part] && priorities_[key(asset, Lod::Part(part))].first == 3)
           keys_.push_back(key(asset, Lod::Part(part)));
+    for (auto k : ranked_)
+      priorities_[k] = {3, 0};
+    ranked_.clear();
     cache.Update(keys_, 1);
     std::ranges::fill(wanted_, Lod::Parts{});
     std::ranges::fill(ready_, Lod::Parts{});
