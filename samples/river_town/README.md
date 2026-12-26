@@ -42,6 +42,28 @@ town --cache-shadows > build/cache-shadows.csv
 
 再利用側の計測3,600枚すべてで影パスを省略。15視点の最終BGRA画像がワールド座標での毎回更新とバイト単位で一致。従来の `--shadows` は変更前画像と全て一致。従来投影とワールド座標投影の間には `upstairs` だけ1画素、8bitで最大1の差があった。
 
+## 木箱・カメラ・扉を連続で変える回帰試験
+
+制作側で街区を生成後、同じ制作プロジェクトで `python3 scripts/cargo_shadow.py` を実行しておく。Alloy3D側から次のように実行する。通常の速度計測と混ぜず、終了コードが0であることを確認する。
+
+```sh
+b=build/a3m-release
+cargo="$PWD/../alloy3d-river-town/build/cargo-shadow"
+MTL_DEBUG_LAYER=1 "$b/alloy3d_town_bench" "$b/shaders/shaders.metallib" \
+  "$cargo/town_a.json" --cargo-replay > build/cargo-replay.csv
+# 必要な環境だけCTestにも追加する。設定解除は -DALLOY3D_TOWN_CARGO_DIR=
+cmake -S . -B build -DALLOY3D_BUILD_TESTS=ON -DALLOY3D_BUILD_MODEL_BENCH=ON \
+  -DALLOY3D_TOWN_CARGO_DIR="$cargo"
+cmake --build build --target alloy3d_town_bench
+ctest --test-dir build -R '^town_cargo_replay$' --output-on-failure
+```
+
+- `--cargo-replay` は単独で使用。隣の `town_b.json`、`town_removed.json` も読み、他の配置や視点が変わっていないことを検査する。3場面でGLBを読み直さない。移動する箱と固定箱で同じモデルを共有する。
+- `cargo` と `cargo_edge` の各視点でA → B → 非配置 → Aと切り替える。位置Bの箱だけ影を切った画像が画面端で非配置と一致し、影ありとは異なることを確認する。最初のデータでは影だけの差が32,268画素。
+- 次に `bank` → `square` → `shop` → `bank` と移動。最後に雑貨店 `spindle` の `Door_01_Open` を入口で0、0.45、0.899秒に切り替え、開いたまま店内へ視点を移し、閉じる。物理的な歩行や途中の衝突判定の試験ではない。
+- 17状態ごとに毎回描き直す `WorldSpace` の参照画像を作り、`CachedWorldSpace` で各6フレーム連続再生する。3枚並行で全フレームのBGRA画像と影の更新有無を検査し、末尾の3枚も回収する。CSVは0始まりのフレーム番号、視点名、状態、影の描画命令数、再利用の有無。
+- 初回結果は102枚すべて一致。更新は初回と木箱の変更6回、扉の変更3回の計10回。カメラのみの変更を含む92枚では影の描画命令が0回。更新時には影を全体で描き直すため、木箱2個のとき549回、1個のとき547回。これらの回数は初回の構成に固有で、試験の合格条件には固定しない。
+
 ## パーツ間で配置行列とMetal設定を再利用した結果
 
 Apple M3 Ultra、Release、各条件を旧・新・新・旧の順で実行。各走行15視点、視点ごとに準備10枚と計測60枚。以下は各版30個の視点別中央値をさらに集計したCPU命令登録時間。配置は固定し、描画順も変えない。

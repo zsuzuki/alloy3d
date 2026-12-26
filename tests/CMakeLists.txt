@@ -379,6 +379,12 @@ if(ALLOY3D_BUILD_MODEL_BENCH)
     $<TARGET_FILE:alloy3d_town_bench> ${CMAKE_BINARY_DIR}/shaders/shaders.metallib
     ${CMAKE_SOURCE_DIR}/assets/tests/materials/unlit.glb)
   set_tests_properties(town_bench PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77 TIMEOUT 90)
+  set(ALLOY3D_TOWN_CARGO_DIR "" CACHE PATH "Optional external river town cargo-shadow directory")
+  if(ALLOY3D_TOWN_CARGO_DIR)
+    add_test(NAME town_cargo_replay COMMAND alloy3d_town_bench
+      ${CMAKE_BINARY_DIR}/shaders/shaders.metallib "${ALLOY3D_TOWN_CARGO_DIR}/town_a.json" --cargo-replay)
+    set_tests_properties(town_cargo_replay PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77 TIMEOUT 120)
+  endif()
 endif()
 
 add_test(NAME open_world_replay COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/open_world_replay.py"
