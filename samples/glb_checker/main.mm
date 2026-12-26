@@ -377,10 +377,10 @@ static constexpr CGFloat Panel = 324;
                                              g.hits.size(),
                                              g.contrastPairs,
                                              g.area]
-                : [NSString stringWithFormat:@"%ld / %zu  ·  %@  ·  %.4g m²",
+                : [NSString stringWithFormat:@"%ld / %zu  ·  %.3g mm  ·  %.4g m²",
                                              h.hit + 1,
                                              g.hits.size(),
-                                             hit.contrast ? @"材質・色差あり" : @"同系色",
+                                             hit.gap * 1000,
                                              hit.area];
   auto p              = hit.point;
   overlapInfo.toolTip = [NSString
@@ -493,8 +493,9 @@ static constexpr CGFloat Panel = 324;
 }
 - (void)load:(NSString *)path reload:(BOOL)again
 {
-  auto index = again ? scene.model.currentAnimationIndex : 0;
-  auto error = scene.load(path, index, again ? seconds : 0, again);
+  auto index   = again ? scene.model.currentAnimationIndex : 0;
+  scene.nearMM = 2;
+  auto error   = scene.load(path, index, again ? seconds : 0, again);
   if (error)
   {
     [self error:error];
@@ -521,16 +522,17 @@ static constexpr CGFloat Panel = 324;
   auto &r             = scene.overlaps;
   overlapMenu.enabled = !r.groups.empty();
   [overlapMenu addItemWithTitle:r.groups.empty()
-                                    ? (r.truncated()   ? @"面の重なり検査が未完了"
+                                    ? (r.truncated() ? @"面の重なり検査が未完了"
                                        : r.triangles ? @"面の重なり候補なし"
                                                      : @"検査対象の面なし")
-                                    : [NSString stringWithFormat:@"重なる面を選んで拡大  ·  %zu 組",
+                                    : [NSString stringWithFormat:@"重複・近接面を選んで拡大  ·  %zu 組",
                                                                  r.groups.size()]];
   for (size_t i = 0; i < r.groups.size(); i++)
   {
     auto &g = r.groups[i];
-    [overlapMenu addItemWithTitle:[NSString stringWithFormat:@"%zu  %@%@",
+    [overlapMenu addItemWithTitle:[NSString stringWithFormat:@"%zu  %@%@%@",
                                                              i,
+                                                             i >= r.exactGroups ? @"近接 " : @"",
                                                              g.contrastPairs ? @"●  " : @"",
                                                              g.label(scene.model)]];
     overlapMenu.lastItem.toolTip = [NSString stringWithFormat:@"%@  ·  %zu ペア  ·  %.4g m²",

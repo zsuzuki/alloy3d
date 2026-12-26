@@ -54,6 +54,7 @@ struct Scene
   bool ortho = false, grid = false, box = false, shadows = false, normalMap = true, detail = false;
   MTLClearColor background = MTLClearColorMake(.032, .043, .062, 1);
 
+  double               nearMM = 0;
   Overlaps             overlaps;
   Highlight            highlight;
   NSString            *focusOverlap(NSInteger group, NSInteger hit = -1, bool orient = true);

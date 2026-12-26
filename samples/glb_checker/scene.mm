@@ -210,12 +210,17 @@ NSString *Scene::load(NSString *file, NSUInteger clip, float time, bool reload)
       @"duration_s" : @([next animationDurationAtIndex:i])
     }];
   auto scanStart = Clock::now();
-  overlaps       = scanOverlaps(*data, file, next, triangles);
+  overlaps       = scanOverlaps(*data, file, next, triangles, nearMM);
   double scanMs  = elapsed(scanStart);
   overlaps.clip = clip;
   overlaps.time = time;
   if (overlaps.pairs || overlaps.truncated())
     [source[@"warnings"] addObject:overlaps.summary()];
+  if (overlaps.nearPairs)
+    [source[@"warnings"] addObject:overlaps.summary(true)];
+  if (overlaps.skipped)
+    [source[@"warnings"]
+        addObject:[NSString stringWithFormat:@"面の検査対象外 %zu プリミティブ", overlaps.skipped]];
   highlight.vertices = nil;
   highlight.visible  = false;
   highlight.group = highlight.hit = -1;

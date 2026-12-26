@@ -285,3 +285,42 @@ with tempfile.TemporaryDirectory() as directory:
     large = run(mesh, "--size", "128x128")["overlaps"]
     assert large["triangles"] == 500001 and large["triangle_pairs"] == 1
     assert not large["truncated"] and large["stop_reason"] is None
+
+
+def layers(path, gap, *, mask=False):
+    vertices = struct.pack("<18f", 0, 0, 0, 1, 0, 0, 0, 1, 0, *([0, 0, 1] * 3))
+    doc = {
+        "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0, 1]}],
+        "nodes": [{"mesh": i, "scale": [10, 10, 1], "translation": [-3, -3, gap*i]}
+                  for i in range(2)],
+        "buffers": [{"byteLength": len(vertices)}],
+        "bufferViews": [{"buffer": 0, "byteLength": len(vertices)}],
+        "accessors": [{"bufferView": 0, "byteOffset": i*36, "componentType": 5126, "count": 3,
+                       "type": "VEC3", "min": [0, 0, i], "max": [1-i, 1-i, i]} for i in range(2)],
+        "materials": [{}, {"alphaMode": "MASK" if mask else "OPAQUE",
+                           "pbrMetallicRoughness": {"baseColorFactor": [1, 0, 0, 1]}}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1}, "material": i}]}
+                   for i in range(2)],
+    }
+    write_glb(path, doc, vertices)
+
+
+with tempfile.TemporaryDirectory() as directory:
+    mesh = Path(directory) / "layers.glb"
+    layers(mesh, .0001)
+    assert "near_faces" not in run(mesh)
+    near = run(mesh, "--near-mm", "2", "--highlight-overlap", "0")
+    assert not near["overlaps"]["triangle_pairs"] and near["near_faces"]["triangle_pairs"] == 1
+    assert abs(near["near_faces"]["groups"][0]["hits"][0]["gap_mm"] - .1) < 1e-6
+    assert any("近接面" in w for w in near["warnings"])
+    assert not run(mesh, "--near-mm", "0.05")["near_faces"]["groups"]
+    run(mesh, "--near-mm", "nan", expected=2)
+    layers(mesh, 0, mask=True)
+    masked = run(mesh)
+    assert masked["overlaps"]["skipped_primitives"] == 1
+    assert any("面の検査対象外" in w for w in masked["warnings"])
+    overlap_fixture(mesh)
+    mixed = run(mesh, "--near-mm", "2")
+    assert mixed["overlaps"]["triangle_pairs"] == 2
+    assert mixed["near_faces"]["groups"][0]["index"] == 2
+    assert all(abs(g["gap_mm"] - 1) < .001 for g in mixed["near_faces"]["groups"])

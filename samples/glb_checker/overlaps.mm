@@ -13,7 +13,6 @@ namespace
 // glTF units are metres. Limit work even on pathological stacks of duplicate
 // triangles. A partial scan must never be reported as a clean result.
 constexpr double Epsilon = 1e-5, MinArea = 1e-6;
-constexpr size_t MaxPairs = 32768, MaxGroups = 2048;
 
 using Point = simd_double3;
 simd_float3 narrow(Point p) { return {float(p.x), float(p.y), float(p.z)}; }
@@ -37,14 +36,19 @@ struct Face
   Point front() const { return mirrored ? -normal : normal; }
 };
 
-std::optional<Overlap> intersect(const Face &a, const Face &b)
+std::optional<Overlap> intersect(const Face &a, const Face &b, double tolerance)
 {
   if (simd_dot(a.front(), b.front()) < 1 - 1e-9)
     return {};
+  double gap = 0;
   for (int i = 0; i < 3; i++)
-    if (std::abs(simd_dot(a.normal, b.p[i] - a.p[0])) > Epsilon ||
-        std::abs(simd_dot(b.normal, a.p[i] - b.p[0])) > Epsilon)
+  {
+    gap = std::max({gap,
+                    std::abs(simd_dot(a.normal, b.p[i] - a.p[0])),
+                    std::abs(simd_dot(b.normal, a.p[i] - b.p[0]))});
+    if (gap > tolerance)
       return {};
+  }
 
   // Clip A against the three inward half-planes of B, in its own plane.
   // Each clip adds at most one vertex. A shared edge or point has zero area.
@@ -85,13 +89,16 @@ std::optional<Overlap> intersect(const Face &a, const Face &b)
   for (int i = 0; i < count; ++i)
   {
     contrast |= simd_reduce_max(simd_abs(a.color(poly[i]) - b.color(poly[i]))) > 1.f / 255;
-    polygon.push_back(narrow(poly[i]));
+    // Place the overlay on the frontmost surface of a separated pair.
+    double depth = simd_dot(b.normal, b.p[0] - poly[i]) / simd_dot(b.normal, a.front());
+    polygon.push_back(narrow(poly[i] + a.front() * std::max(0., depth)));
   }
   return Overlap{{a.primitive, b.primitive},
                  {a.triangle, b.triangle},
                  narrow(at),
                  narrow(a.front()),
                  area,
+                 gap,
                  contrast,
                  std::move(polygon)};
 }
@@ -100,9 +107,11 @@ struct Scan
 {
   Overlaps                                result;
   std::vector<Face>                       faces;
-  std::map<std::array<size_t, 2>, size_t> keys;
+  std::map<std::array<size_t, 2>, size_t> keys, nearKeys;
+  double                                  tolerance = Epsilon;
   size_t                                  tests = 0, branches = 0;
   size_t                                  maxTests = 0, maxBranches = 0;
+  size_t                                  maxPairs = 0, maxGroups = 0;
   // Leave room for the BVH, sort indices, and the loaded model.
   const size_t maxFaces =
       std::min<uint64_t>(NSProcessInfo.processInfo.physicalMemory / 8, 2ULL << 30) /
@@ -217,7 +226,8 @@ struct Scan
 
   bool touches(const alloy3d::Bounds3D &a, const alloy3d::Bounds3D &b) const
   {
-    return simd_all(a.min <= b.max + float(Epsilon)) && simd_all(b.min <= a.max + float(Epsilon));
+    return simd_all(a.min <= b.max + float(tolerance)) &&
+           simd_all(b.min <= a.max + float(tolerance));
   }
 
   // Traverse pairs of subtrees once. A diagonal branch splits into LL, LR, RR.
@@ -248,18 +258,32 @@ struct Scan
           return stop(@"comparison_budget");
         auto &first  = faces[std::min(order[i], order[j])];
         auto &second = faces[std::max(order[i], order[j])];
-        auto  hit    = intersect(first, second);
+        auto  hit    = intersect(first, second, tolerance);
         if (!hit)
           continue;
         std::array<size_t, 2> key{first.node, second.node};
-        auto [it, added] = keys.emplace(key, result.groups.size());
-        if (result.pairs >= MaxPairs)
-          return stop(@"pair_budget");
-        if (added && keys.size() > MaxGroups)
-          return stop(@"group_budget");
+        bool                  nearby = hit->gap > Epsilon;
+        if (nearby && result.nearStop)
+          continue;
+        auto &map        = nearby ? nearKeys : keys;
+        auto &count      = nearby ? result.nearPairs : result.pairs;
+        auto [it, added] = map.emplace(key, result.groups.size());
+        if (count >= maxPairs || (added && map.size() > maxGroups))
+        {
+          NSString *reason = count >= maxPairs ? @"pair_budget" : @"group_budget";
+          if (!nearby)
+            return stop(reason);
+          // A flood of close surfaces must not suppress exact duplicates.
+          result.nearStop = reason;
+          continue;
+        }
         if (added)
+        {
           result.groups.push_back({key, {}});
-        ++result.pairs;
+          if (!nearby)
+            ++result.exactGroups;
+        }
+        ++count;
         auto &g = result.groups[it->second];
         g.area += hit->area;
         if (hit->contrast)
@@ -370,6 +394,8 @@ struct Scan
     auto root   = build(0, order.size());
     maxBranches = std::max<size_t>(50000000, 128 * faces.size());
     maxTests    = std::max<size_t>(5000000, 96 * faces.size());
+    maxPairs    = std::clamp<size_t>(faces.size() / 8, 32768, 262144);
+    maxGroups   = std::clamp<size_t>(faces.size() / 128, 2048, 16384);
     query(root, root);
     for (auto &g : result.groups)
       std::sort(g.hits.begin(),
@@ -386,6 +412,8 @@ struct Scan
               result.groups.end(),
               [](const OverlapGroup &a, const OverlapGroup &b)
               {
+                if ((a.hits.front().gap > Epsilon) != (b.hits.front().gap > Epsilon))
+                  return a.hits.front().gap <= Epsilon;
                 if (a.contrastArea != b.contrastArea)
                   return a.contrastArea > b.contrastArea;
                 if (a.area != b.area)
@@ -404,10 +432,13 @@ simd_float2 Overlap::view() const
           std::clamp(asinf(std::clamp(normal.y, -1.f, 1.f)) + .2f, -1.35f, 1.35f)};
 }
 
-Overlaps scanOverlaps(cgltf_data &data, NSString *file, MetalModel *model, size_t triangleCount)
+Overlaps scanOverlaps(cgltf_data &data, NSString *file, MetalModel *model, size_t triangleCount,
+                      double nearMM)
 {
-  Scan          scan;
-  auto         &result = scan.result;
+  Scan  scan;
+  auto &result   = scan.result;
+  result.nearMM  = nearMM;
+  scan.tolerance = std::max(Epsilon, double(float(nearMM * .001)));
   cgltf_options options{};
   if (cgltf_load_buffers(&options, &data, file.fileSystemRepresentation) != cgltf_result_success ||
       cgltf_validate(&data) != cgltf_result_success)
@@ -461,20 +492,22 @@ NSString *OverlapGroup::label(MetalModel *model) const
       [NSString stringWithFormat:@"%@ × %@", nodeName(model, nodes[0]), nodeName(model, nodes[1])];
 }
 
-NSString *Overlaps::summary() const
+NSString *Overlaps::summary(bool nearby) const
 {
+  NSString *why = nearby ? (nearStop ?: stopReason) : stopReason;
   return [NSString
-      stringWithFormat:@"面の重なり候補 %zu 組%@",
-                       groups.size(),
-                       truncated() ? [NSString stringWithFormat:@"（検査未完了・%@）", stopReason]
-                                   : @""];
+      stringWithFormat:@"%@ %zu 組%@",
+                       nearby ? @"近接面候補" : @"面の重なり候補",
+                       nearby ? groups.size() - exactGroups : exactGroups,
+                       why ? [NSString stringWithFormat:@"（検査未完了・%@）", why] : @""];
 }
 
-NSDictionary *Overlaps::report(MetalModel *model, NSInteger selected) const
+NSDictionary *Overlaps::report(MetalModel *model, NSInteger selected, bool nearby) const
 {
-  auto list  = [NSMutableArray array];
-  auto point = [](simd_float3 v) { return @[ @(v.x), @(v.y), @(v.z) ]; };
-  for (size_t i = 0; i < groups.size(); ++i)
+  NSString *why   = nearby ? (nearStop ?: stopReason) : stopReason;
+  auto      list  = [NSMutableArray array];
+  auto      point = [](simd_float3 v) { return @[ @(v.x), @(v.y), @(v.z) ]; };
+  for (size_t i = nearby ? exactGroups : 0; i < (nearby ? groups.size() : exactGroups); ++i)
   {
     auto                &g     = groups[i];
     NSMutableDictionary *entry = [@{
@@ -484,6 +517,7 @@ NSDictionary *Overlaps::report(MetalModel *model, NSInteger selected) const
       @"triangle_pairs" : @(g.hits.size()),
       @"contrast_pairs" : @(g.contrastPairs),
       @"area_m2" : @(g.area),
+      @"gap_mm" : @(g.hits.front().gap * 1000),
       @"point" : point(g.hits.front().point)
     } mutableCopy];
     if (NSInteger(i) == selected)
@@ -494,6 +528,7 @@ NSDictionary *Overlaps::report(MetalModel *model, NSInteger selected) const
           @"primitives" : @[ @(hit.primitives[0]), @(hit.primitives[1]) ],
           @"triangles" : @[ @(hit.triangles[0]), @(hit.triangles[1]) ],
           @"area_m2" : @(hit.area),
+          @"gap_mm" : @(hit.gap * 1000),
           @"point" : point(hit.point),
           @"normal" : point(hit.normal),
           @"contrast" : @(hit.contrast)
@@ -506,9 +541,10 @@ NSDictionary *Overlaps::report(MetalModel *model, NSInteger selected) const
     @"triangles" : @(triangles),
     @"skipped_primitives" : @(skipped),
     @"degenerate_triangles" : @(degenerate),
-    @"truncated" : @(truncated()),
-    @"stop_reason" : stopReason ?: NSNull.null,
-    @"triangle_pairs" : @(pairs),
+    @"truncated" : @(why != nil),
+    @"max_gap_mm" : @(nearby ? nearMM : Epsilon * 1000),
+    @"stop_reason" : why ?: NSNull.null,
+    @"triangle_pairs" : @(nearby ? nearPairs : pairs),
     @"groups" : list,
     @"plane_epsilon_m" : @(Epsilon),
     @"min_area_m2" : @(MinArea)

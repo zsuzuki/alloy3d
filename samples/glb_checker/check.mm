@@ -72,6 +72,7 @@ try
        "          [--clip index] [--time seconds] [--view angle|front|side|back|top]\n"
        "          [--mode lit|base|normal|uv|wire] [--zoom 0.1..100] [--ortho] [--shadows] "
        "[--detail] [--no-normal-map]\n"
+       "          [--near-mm distance]\n"
        "          [--highlight-overlap group [--overlap-hit index] [--overlap-xray]]\n"
        "          [--lighting standard|glb|both] [--lights all|none|N] [--link-emitters] "
        "[--ambient 0..1]\n"
@@ -136,6 +137,14 @@ try
       auto value = args[i];
       if ([flag isEqual:@"--png"] && [value.pathExtension.lowercaseString isEqual:@"png"])
         png = value;
+      else if ([flag isEqual:@"--near-mm"])
+      {
+        char *end = nullptr;
+        double v = strtod(value.UTF8String, &end);
+        if (!value.length || *end || !std::isfinite(v) || (v != 0 && (v <= .01 || v > 10)))
+          return fail(usage, 2);
+        scene.nearMM = v;
+      }
       else if ([flag isEqual:@"--mode"])
         mode = value;
       else if ([flag isEqual:@"--view"])
@@ -383,6 +392,8 @@ try
   auto                 stats  = [scene.draw lightStats];
   [report removeObjectForKey:@"light_definitions"];
   report[@"overlaps"] = scene.overlaps.report(scene.model, overlap);
+  if (scene.nearMM)
+    report[@"near_faces"] = scene.overlaps.report(scene.model, overlap, true);
   if (overlap >= 0)
     report[@"highlight"] = @{
       @"group" : @(overlap),
