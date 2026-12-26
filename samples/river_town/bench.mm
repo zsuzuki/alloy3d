@@ -1,5 +1,6 @@
 // Optional, external River Town v1 dataset. Never rewrite the source assets.
 #include "render_harness.h"
+#include "equipment_binding.h"
 #include <charconv>
 #include <iostream>
 #include <fstream>
@@ -22,7 +23,7 @@ struct Placement
 struct Options
 {
   unsigned                         frames = 60;
-  bool                             cull = true, shadows = false, replay = false;
+  bool                             cull = true, shadows = false, replay = false, equipment = false;
   alloy3d::DirectionalShadowMode3D shadowMode = alloy3d::DirectionalShadowMode3D::Standard;
   Path                             merged, capture;
 };
@@ -324,6 +325,187 @@ void ReplayCargo(Harness &h, alloy3d::DirectionalShadow3D shadow, const Path &ro
     compare(frame);
 }
 
+// Independent of streaming policy: drop every resident model, keep only the
+// logical equipment state and the v1 manifest, then load a new scene.
+void ReplayEquipment(Harness &h, alloy3d::DirectionalShadow3D shadow, const Path &root,
+                     NSDictionary *town, std::vector<Placement> &scene)
+{
+  using namespace river_town;
+  auto                                    state       = ReadEquipment(town);
+  NSArray                                *items       = town[@"placements"];
+  NSDictionary                           *definitions = town[@"equipment"], *views = town[@"views"];
+  std::map<std::string, size_t>           index;
+  std::map<std::string, EquipmentBinding> bindings;
+  auto model  = [&](const std::string &id) { return scene.at(index.at(id)).model.get(); };
+  auto attach = [&]
+  {
+    for (size_t i = 0; i < scene.size(); ++i)
+    {
+      NSDictionary *p  = items[i];
+      auto          id = Name(p[@"id"]);
+      if (!state.contains(id))
+        continue;
+      const auto &building = state.at(id);
+      Check(building.asset == Name(p[@"asset"]), "equipment placement changed asset");
+      auto &asset = scene[i].model;
+      // Do not change the shared template or the state of another placement.
+      asset = Model([asset.get() newInstance], [](MetalModel *m) { [m release]; });
+      index.emplace(id, i);
+      bindings.try_emplace(id, asset, definitions[p[@"asset"]], building);
+    }
+    Check(bindings.size() == state.size() && state.contains("spindle") && state.contains("baker") &&
+              state.contains("lane"),
+          "missing equipment replay buildings");
+    Check(model("baker") != model("lane") && [model("baker") sharesAssetWith:model("lane")],
+          "expected separate poses sharing shop_house_02");
+  };
+  attach();
+  auto reload = [&]
+  {
+    std::weak_ptr<MetalModel> old = scene[index.at("spindle")].model;
+    bindings.clear();
+    index.clear();
+    scene.clear();
+    Check(old.expired(), "equipment state retained old model");
+    scene = LoadScene(h, items, root, {});
+    attach();
+  };
+  auto sync = [&]
+  {
+    size_t changed = 0;
+    for (auto &[id, binding] : bindings)
+      changed += binding.sync(state.at(id));
+    return changed;
+  };
+
+  auto axis = [&](const std::string &id, const std::string &door)
+  {
+    auto          m = model(id);
+    simd_float4x4 pose;
+    auto          name = [NSString stringWithUTF8String:(door + "_Leaf").c_str()];
+    NSInteger     node = [m rigIndexForName:name];
+    Check(node >= 0 && [m rigTransformAtIndex:node transform:&pose], "missing test door");
+    return simd_normalize(pose.columns[0].xyz);
+  };
+  std::map<std::pair<std::string, std::string>, simd_float3> closed;
+  for (const auto &[id, building] : state)
+    for (const auto &[key, door] : building.doors)
+      closed[{id, key}] = axis(id, key);
+
+  size_t lampCount = 0;
+  for (const auto &[id, building] : state)
+    lampCount += building.lamps.size();
+  Check(state.size() == 6 && closed.size() == 18 && lampCount == 10,
+        "expected the six buildings and all v1 equipment");
+  shadow.mode = alloy3d::DirectionalShadowMode3D::CachedWorldSpace;
+  [h.draw setDirectionalShadow:shadow];
+  std::cout << "state,view,changed_buildings,lights,shadow_draws,pixel_hash\n";
+  auto capture =
+      [&](const char *label, NSString *view, size_t expectedChanges, bool lampOnly = false)
+  {
+    const auto changed = sync();
+    Check(changed == expectedChanges && sync() == 0, "unexpected equipment update");
+    size_t lights = 0;
+    for (const auto &[id, building] : state)
+    {
+      for (const auto &[key, door] : building.doors)
+      {
+        const float angle = door.fraction() * std::numbers::pi_v<float> / 2;
+        Check(std::abs(simd_dot(closed.at({id, key}), axis(id, key)) - std::cos(angle)) < .002f,
+              "door position differs from requested state");
+      }
+      auto m = model(id);
+      for (const auto &link : [m lightSwitches])
+      {
+        bool on = building.lamps.at(link.name);
+        lights += on;
+        Check([m lightMultipliers][link.lightIndex] == float(on), "incorrect lamp multiplier");
+        bool found = false;
+        for (ModelPart *part in m.parts)
+          if ([part materialName] == link.emitter)
+          {
+            found = true;
+            Check((simd_length(part.emissive) > 0) == on, "incorrect lamp emission");
+          }
+        Check(found, "missing lamp emitter");
+      }
+    }
+    auto camera = Camera(views[view]);
+    auto draw   = [&]
+    {
+      for (const auto &p : scene)
+      {
+        const auto &i = p.transform;
+        [h.draw submitModelLights:p.model.get()
+                         position:i.position
+                         rotation:i.rotation
+                            scale:i.scale];
+      }
+      Submit(h, scene);
+    };
+    Pixels     pixels  = h.Run(camera, draw);
+    const auto shadows = [h.draw shadowDrawCallCount];
+    const bool refresh = expectedChanges != 0 && !lampOnly;
+    Check((shadows > 0) == refresh && [h.draw lightStats].directionalShadowReused != refresh,
+          "unexpected equipment shadow refresh");
+    Check([h.draw lightStats].submitted == lights, "unexpected submitted lamp count");
+    Check(h.Run(camera, draw) == pixels && [h.draw lightStats].directionalShadowReused,
+          "unstable equipment image or shadow");
+    uint64_t hash = 14695981039346656037ULL;
+    for (auto pixel : pixels)
+      hash = (hash ^ pixel) * 1099511628211ULL;
+    std::cout << label << ',' << view.UTF8String << ',' << changed << ',' << lights << ','
+              << shadows << ',' << hash << '\n';
+    return pixels;
+  };
+
+  auto      &shop    = state.at("spindle");
+  auto      &front   = shop.doors.at("Door_01");
+  auto      &back    = shop.doors.at("Door_02");
+  const auto initial = capture("initial", @"entrance", state.size());
+  front.request(true);
+  front.advance(.45f, .9f);
+  const auto half = capture("opening", @"entrance", 1);
+  Check(initial != half, "door did not move");
+  reload();
+  Check(capture("return_half", @"entrance", state.size()) == half && front.targetOpen(),
+        "lost partial door motion");
+  front.advance(.45f, .9f);
+  const auto open = capture("open", @"entrance", 1);
+  Check(open != half && open != initial, "full open pose wrapped");
+  const auto dark            = capture("unlit", @"shop", 0);
+  shop.lamps.at("shop_lamp") = true;
+  const auto lit             = capture("lit", @"shop", 1, true);
+  Check(lit != dark, "lamp lacks contrast");
+  capture("away", @"bank", 0);
+  reload();
+  Check(capture("return_lit", @"shop", state.size()) == lit, "shop state lost on return");
+  back.request(true);
+  back.advance(.9f, .9f);
+  state.at("baker").doors.at("Door_01").request(true);
+  state.at("baker").doors.at("Door_01").advance(.9f, .9f);
+  state.at("baker").lamps.at("home_lamp") = true;
+  const auto multiple                     = capture("multiple", @"across", 2);
+  reload();
+  Check(capture("return_multiple", @"across", state.size()) == multiple,
+        "lost simultaneous door or shared asset state");
+  front.request(false);
+  front.advance(.45f, .9f);
+  const auto closing = capture("closing", @"entrance", 1);
+  reload();
+  Check(capture("return_closing", @"entrance", state.size()) == closing && !front.targetOpen(),
+        "lost closing direction");
+  front.advance(.45f, .9f);
+  back.request(false);
+  back.advance(.9f, .9f);
+  shop.lamps.at("shop_lamp") = false;
+  auto &baker                = state.at("baker");
+  baker.doors.at("Door_01").request(false);
+  baker.doors.at("Door_01").advance(.9f, .9f);
+  baker.lamps.at("home_lamp") = false;
+  Check(capture("reset", @"entrance", 2) == initial, "did not restore closed unlit scene");
+}
+
 void Run(id<MTLDevice> device, const char *shader, const Path &manifest, const Options &opt)
 {
   NSDictionary *town  = ReadTown(manifest);
@@ -335,13 +517,15 @@ void Run(id<MTLDevice> device, const char *shader, const Path &manifest, const O
   [h.draw setFrustumCulling:opt.cull];
   [h.draw setShadowCulling:true];
   auto scene = LoadScene(h, town[@"placements"], manifest.parent_path(), opt);
-  if (opt.shadows || opt.replay)
+  if (opt.shadows || opt.replay || opt.equipment)
   {
     alloy3d::DirectionalShadow3D shadow;
     shadow.mode       = opt.shadowMode;
     shadow.enabled    = true;
     shadow.resolution = 2048;
     shadow.bounds     = {{-65, -5, -65}, {65, 32, 65}};
+    if (opt.equipment)
+      return ReplayEquipment(h, shadow, manifest.parent_path(), town, scene);
     if (opt.replay)
       return ReplayCargo(h, shadow, manifest.parent_path(), town, scene);
     [h.draw setDirectionalShadow:shadow];
@@ -375,11 +559,13 @@ int main(int argc, char **argv)
             "usage: alloy3d_town_bench shaders town.json [--merged file.glb | --shadows | "
             "--world-shadows | --cache-shadows] "
             "[--no-cull] [--frames N] [--capture new-directory] OR shaders town_a.json "
-            "--cargo-replay");
+            "--cargo-replay OR shaders town.json --equipment-replay");
       Options opt;
       if (argc == 4 && std::string_view(argv[3]) == "--cargo-replay")
         opt.replay = true;
-      for (int i = 3; !opt.replay && i < argc; ++i)
+      if (argc == 4 && std::string_view(argv[3]) == "--equipment-replay")
+        opt.equipment = true;
+      for (int i = 3; !opt.replay && !opt.equipment && i < argc; ++i)
       {
         const std::string_view flag(argv[i]);
         if (flag == "--merged" && i + 1 < argc)

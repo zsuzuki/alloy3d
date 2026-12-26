@@ -54,6 +54,21 @@ with tempfile.TemporaryDirectory() as tmp:
     run('--capture', captures, failure='already exists')
     run('--merged', fixture, '--shadows', failure='split export')
     run('--frames', '0', failure='invalid frame count')
+    def reject_equipment(message):
+        manifest.write_text(json.dumps(scene))
+        result = subprocess.run([exe, shader, str(manifest), '--equipment-replay'],
+                                capture_output=True, text=True)
+        assert result.returncode == 1 and message in result.stderr, result.stderr
+
+    reject_equipment('missing town equipment')
+    scene['equipment'] = {'shop': {'door': dict(clip='open', moving_node='leaf', initial=False)}}
+    for p in scene['placements']:
+        p.update(id='shop', asset='shop')
+    reject_equipment('duplicate town placement ID')
+    scene['placements'][1]['id'] = 'other'
+    reject_equipment('missing or shared door binding')
+    scene['equipment']['shop']['door']['initial'] = 'false'
+    reject_equipment('expected initial switch state')
     panel['file'] = '../panel.glb'
     manifest.write_text(json.dumps(scene))
     run(failure='local GLB filename')

@@ -374,6 +374,10 @@ add_test(NAME open_world_streaming COMMAND alloy3d_open_world_probe
   ${CMAKE_BINARY_DIR}/shaders/shaders.metallib ${OPEN_WORLD_ASSETS} ${CMAKE_BINARY_DIR}/open-world-preview)
 set_tests_properties(open_world_streaming PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77 TIMEOUT 120)
 
+add_executable(alloy3d_town_equipment town_equipment.cpp)
+target_include_directories(alloy3d_town_equipment PRIVATE ../samples/river_town)
+add_test(NAME town_equipment COMMAND alloy3d_town_equipment)
+
 if(ALLOY3D_BUILD_MODEL_BENCH)
   add_dependencies(alloy3d_instance_bench alloy3d_open_world_assets)
   add_test(NAME instance_bench COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/instance_bench.py"
@@ -388,7 +392,9 @@ if(ALLOY3D_BUILD_MODEL_BENCH)
   if(ALLOY3D_TOWN_CARGO_DIR)
     add_test(NAME town_cargo_replay COMMAND alloy3d_town_bench
       ${CMAKE_BINARY_DIR}/shaders/shaders.metallib "${ALLOY3D_TOWN_CARGO_DIR}/town_a.json" --cargo-replay)
-    set_tests_properties(town_cargo_replay PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77 TIMEOUT 120)
+    add_test(NAME town_equipment_replay COMMAND alloy3d_town_bench
+      ${CMAKE_BINARY_DIR}/shaders/shaders.metallib "${ALLOY3D_TOWN_CARGO_DIR}/town_a.json" --equipment-replay)
+    set_tests_properties(town_cargo_replay town_equipment_replay PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77 TIMEOUT 120)
   endif()
 endif()
 
