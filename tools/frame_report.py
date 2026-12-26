@@ -31,7 +31,12 @@ def summarize(reader, skip):
     result = dict(frames=len(rows), rendered_completed=len(valid),
                   preferred_fps=sorted({int(r['preferred_fps']) for r in rows if r.get('preferred_fps')}),
                   screen_max_fps=sorted({int(r['screen_max_fps']) for r in rows if r.get('screen_max_fps')}))
+    if 'window_visible' in rows[0]:
+        result['window_hidden'] = sum(r['window_visible'] == '0' for r in rows)
     if 'presented_ms' in rows[0]:
+        shown = [int(r['frame']) for r in valid if r['presented_ms'] and float(r['presented_ms']) > 0]
+        result['presentation_count'] = len(shown)
+        result['presentation_range'] = [shown[0], shown[-1]] if shown else []
         result['presentation_skips'] = sum(float(r['presented_ms']) == 0 for r in valid if r['presented_ms'])
         result['presentation_unknown'] = sum(not r['presented_ms'] for r in valid)
     for key in TIMINGS:
@@ -73,8 +78,11 @@ def main():
         fps = report['present_fps']
         print(f"{file}: {report['rendered_completed']}/{report['frames']} complete, "
               f"preferred={report['preferred_fps']} screen_max={report['screen_max_fps']} "
-              f"present_fps={round(fps, 2) if fps else '-'} "
-              f"skipped={report.get('presentation_skips', '-')} unknown={report.get('presentation_unknown', '-')}")
+              f"window_hidden={report.get('window_hidden', '-')}")
+        print(f"presented={report.get('presentation_count', '-')}/{report['rendered_completed']} "
+              f"range={report.get('presentation_range', [])} "
+              f"skipped={report.get('presentation_skips', '-')} unknown={report.get('presentation_unknown', '-')} "
+              f"observed_interval_fps={round(fps, 2) if fps else '-'}")
         if fps:
             print(f"presentation gaps: >12.5ms={report['gaps_over_12_5ms']} >25ms={report['gaps_over_25ms']}")
         print('metric                count   median      p95      p99      max  >8.33ms >16.67ms')

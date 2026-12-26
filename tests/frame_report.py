@@ -21,6 +21,7 @@ with tempfile.TemporaryDirectory() as directory:
     legacy = data[str(old)]
     assert legacy['present_fps'] is None and legacy['gpu_ms']['median'] == 3
     r = data[str(profile)]
+    assert r['presentation_count'] == 2 and r['presentation_range'] == [2, 4]
     assert r['frames'] == 5 and r['rendered_completed'] == 4
     assert r['preferred_fps'] == [120] and r['screen_max_fps'] == [60]
     assert r['presentation_unknown'] == r['presentation_skips'] == r['gaps_over_25ms'] == 1

@@ -24,9 +24,10 @@ struct FrameProfile
 {
   unsigned frame = 0, width = 0, height = 0, samples = 0, colorDraws = 0, shadowDraws = 0;
   unsigned preferredFPS = 0, screenMaxFPS = 0;
-  double   interval = 0, wait = 0, setup = 0, update = 0, drawable = 0, encode = 0, gpu = 0,
-           driver   = 0;
-  bool     rendered = false, completed = false;
+  std::optional<bool> windowVisible;
+  double interval = 0, wait = 0, setup = 0, update = 0, drawable = 0, encode = 0, gpu = 0,
+         driver   = 0;
+  bool   rendered = false, completed = false;
 };
 
 class FrameProfiler
@@ -70,7 +71,7 @@ public:
     out << "frame,width,height,msaa,interval_ms,inflight_wait_ms,setup_ms,game_ms,"
            "drawable_wait_ms,encode_ms,gpu_ms,driver_ms,color_draws,shadow_draws,rendered,"
            "completed,"
-           "preferred_fps,screen_max_fps,presented_ms,present_interval_ms\n";
+           "preferred_fps,screen_max_fps,presented_ms,present_interval_ms,window_visible\n";
     out << std::setprecision(15);
     double previous = 0;
     for (const auto &entry : rows)
@@ -99,6 +100,9 @@ public:
       }
       else if (r.rendered && !entry.presentedMs)
         previous = 0;
+      out << ',';
+      if (r.windowVisible.has_value())
+        out << *r.windowVisible;
       out << '\n';
     }
   }

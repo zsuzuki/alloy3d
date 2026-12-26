@@ -869,8 +869,12 @@ public:
     if (!pass)
     {
       row->preferredFPS = view.preferredFramesPerSecond;
-      if (@available(macOS 12.0, *))
-        row->screenMaxFPS = view.window.screen.maximumFramesPerSecond;
+      if (auto window = view.window)
+      {
+        row->windowVisible = (window.occlusionState & NSWindowOcclusionStateVisible) != 0;
+        if (@available(macOS 12.0, *))
+          row->screenMaxFPS = window.screen.maximumFramesPerSecond;
+      }
     }
   }
   auto measure=[&](double &value){double now=profileNow();value=now-mark;mark=now;};

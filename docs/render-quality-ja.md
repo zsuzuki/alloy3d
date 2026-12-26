@@ -36,6 +36,7 @@ build/alloy3d_open_world.app/Contents/MacOS/alloy3d_open_world
 | --- | --- |
 | `preferred_fps` | ビューに設定した希望値。実測値ではない |
 | `screen_max_fps` | ウィンドウがある画面の公称上限。未取得は0。移動時は画面ごとに確認する |
+| `window_visible` | コールバック開始時にAppKitがウィンドウの一部でも見えていると判断したら1、非表示なら0、取得できない場合は空欄。実表示の判定には使わない |
 | `interval_ms` | 描画コールバックの開始間隔。最初は0 |
 | `gpu_ms` | コマンドバッファのGPU実行時間。表示待ちとは別 |
 | `presented_ms` | Metalの `presentedTime` に基づく表示時刻（ホストの時計、ミリ秒）。0は表示されなかった通知、空欄は通知未取得または画面外描画 |
@@ -50,7 +51,9 @@ python3 tools/frame_report.py build/tour-60.csv build/tour-120.csv
 python3 tools/frame_report.py --skip 120 --json build/tour-120.csv
 ```
 
-標準では先頭60フレームを除外する。表示fpsは有効な表示間隔の平均の逆数で、通知がない場合は推定しない。
+標準では先頭60フレームを除外する。`presented` は表示時刻を確認できた件数と描画完了件数、`range` は表示時刻が正の最初と最後のフレーム番号。
+`observed_interval_fps`（JSONでは `present_fps`）は有効な表示間隔の平均の逆数で、通知がない場合は推定しない。
+区間の前後で表示が途切れても平均に含まれない。例えば1,740件中88件しか表示記録がない場合は、約60と出ても全区間の表示fpsとはいえない。
 `skipped` は時刻0の通知数、`unknown` は描画完了後に通知を記録できなかった件数。
 `interval_ms` は描画先が取得できなかった回も含め、その他の処理時間は描画とGPU完了を確認できた回だけを集計する。
 p95・p99は昇順で件数×割合を切り上げた順位。各列の予算超過回数は1000/120、1000/60ミリ秒との厳密な比較なので、

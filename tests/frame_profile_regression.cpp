@@ -18,6 +18,10 @@ int main(int argc, char **argv)
   for (unsigned n : {2, 1, 5, 4, 3})
   {
     r.frame = n;
+    if (n == 4)
+      r.windowVisible.reset();
+    else
+      r.windowVisible = n != 2;
     profile.complete(r);
   }
   profile.presented(1, 100000);
@@ -28,14 +32,15 @@ int main(int argc, char **argv)
   std::ifstream csv(argv[1]);
   std::string   line;
   if (!std::getline(csv, line) ||
-      !line.ends_with("preferred_fps,screen_max_fps,presented_ms,present_interval_ms"))
+      !line.ends_with(
+          "preferred_fps,screen_max_fps,presented_ms,present_interval_ms,window_visible"))
     throw std::runtime_error("CSV header");
   int n = 0;
-  for (auto suffix : {"120,60,100000000,",
-                      "120,60,0,",
-                      "120,60,100000031.25,31.25",
-                      "120,60,,",
-                      "120,60,100000062.5,"})
+  for (auto suffix : {"120,60,100000000,,1",
+                      "120,60,0,,0",
+                      "120,60,100000031.25,31.25,1",
+                      "120,60,,,",
+                      "120,60,100000062.5,,1"})
     if (!std::getline(csv, line) || !line.starts_with(std::to_string(++n) + ",") ||
         !line.ends_with(suffix))
       throw std::runtime_error("invalid frame order or timing: " + line);
