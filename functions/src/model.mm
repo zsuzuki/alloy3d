@@ -23,6 +23,7 @@
 #include <mutex>
 #include <numbers>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -1170,8 +1171,8 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
                jointCount:(NSUInteger)jointCount
                   sources:(TextureSources &)sources;
 
-- (nonnull instancetype)initWithVertices:(const std::vector<GpuModelVertex> &)vertices
-                                 indices:(const std::vector<uint32_t> &)indices
+- (nonnull instancetype)initWithGeometry:(const alloy3d::a3m::Geometry &)geometry
+                               hasMorphs:(bool)hasMorphs
                                  texture:(nullable id<MTLTexture>)texture
                                baseColor:(simd_float4)baseColor
                                nodeIndex:(int)nodeIndex
@@ -1236,6 +1237,7 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
 @synthesize emissiveTexture   = emissiveTexture_;
 @synthesize occlusionStrength = occlusionStrength_;
 @synthesize indexCount        = indexCount_;
+@synthesize rigidVertexStride = rigidVertexStride_;
 @synthesize baseColor         = baseColor_;
 @synthesize alphaMode         = alphaMode_;
 @synthesize alphaCutoff       = alphaCutoff_;
@@ -1271,8 +1273,8 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
   return self;
 }
 
-- (nonnull instancetype)initWithVertices:(const std::vector<GpuModelVertex> &)vertices
-                                 indices:(const std::vector<uint32_t> &)indices
+- (nonnull instancetype)initWithGeometry:(const alloy3d::a3m::Geometry &)geometry
+                               hasMorphs:(bool)hasMorphs
                                  texture:(nullable id<MTLTexture>)texture
                                baseColor:(simd_float4)baseColor
                                nodeIndex:(int)nodeIndex
@@ -1285,17 +1287,56 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
     shadowRevision_ = NextShadowRevision();
     device_     = [device retain];
     texture_    = [texture retain];
-    indexCount_ = indices.size();
-    baseColor_  = baseColor;
-    nodeIndex_  = nodeIndex;
-    skinIndex_  = skinIndex;
+    const auto &vertices = geometry.vertices;
+    const auto &indices  = geometry.indices;
+    indexCount_          = indices.size();
+    baseColor_           = baseColor;
+    nodeIndex_           = nodeIndex;
+    skinIndex_           = skinIndex;
 
-    vertexBuffer_ = [device newBufferWithBytes:vertices.data()
-                                        length:sizeof(GpuModelVertex) * vertices.size()
-                                       options:MTLResourceStorageModeShared];
-    indexBuffer_  = [device newBufferWithBytes:indices.data()
-                                        length:sizeof(uint32_t) * indices.size()
-                                       options:MTLResourceStorageModeShared];
+    if (skinIndex == NoIndex && !hasMorphs)
+    {
+      rigidVertexStride_ =
+          geometry.hasTangents ? sizeof(RigidTangentVertex3D) : sizeof(RigidVertex3D);
+      vertexBuffer_ = [device newBufferWithLength:rigidVertexStride_ * vertices.size()
+                                          options:MTLResourceStorageModeShared];
+      if (!vertexBuffer_)
+      {
+        [self release];
+        throw std::bad_alloc();
+      }
+      // Write directly to shared storage, without a second CPU vertex array.
+      auto pack = [&]<class T>(T *dst)
+      {
+        for (const auto &v : vertices)
+        {
+          RigidVertex3D base;
+          memcpy(base.position, &v.position, sizeof(base.position));
+          memcpy(base.normal, &v.normal, sizeof(base.normal));
+          base.texcoord = v.texcoord;
+          base.color    = v.color;
+          if constexpr (std::is_same_v<T, RigidVertex3D>)
+            *dst = base;
+          else
+          {
+            dst->base = base;
+            memcpy(dst->tangent, &v.tangent, sizeof(dst->tangent));
+          }
+          ++dst;
+        }
+      };
+      if (geometry.hasTangents)
+        pack(static_cast<RigidTangentVertex3D *>(vertexBuffer_.contents));
+      else
+        pack(static_cast<RigidVertex3D *>(vertexBuffer_.contents));
+    }
+    else
+      vertexBuffer_ = [device newBufferWithBytes:vertices.data()
+                                          length:sizeof(GpuModelVertex) * vertices.size()
+                                         options:MTLResourceStorageModeShared];
+    indexBuffer_ = [device newBufferWithBytes:indices.data()
+                                       length:sizeof(uint32_t) * indices.size()
+                                      options:MTLResourceStorageModeShared];
     jointMatrices_.push_back(matrix_identity_float4x4);
     std::fill(std::begin(jointMatricesDirty_), std::end(jointMatricesDirty_), true);
     for (auto &jointMatrixBuffer : jointMatrixBuffers_)
@@ -1501,30 +1542,41 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
   const auto *indices  = static_cast<const uint32_t *>(indexBuffer_.contents);
   if (!vertices || !indices)
     return NO;
-  const auto        vertexCount = vertexBuffer_.length / sizeof(GpuModelVertex);
+  const auto        stride      = rigidVertexStride_ ? rigidVertexStride_ : sizeof(GpuModelVertex);
+  const auto        vertexCount = vertexBuffer_.length / stride;
   alloy3d::Bounds3D result;
   for (NSUInteger i = 0; i < indexCount_; ++i)
   {
     if (indices[i] >= vertexCount)
       return NO;
-    const auto &vertex    = vertices[indices[i]];
-    auto        weights   = vertex.weights;
-    const float sum       = weights.x + weights.y + weights.z + weights.w;
+    simd_float3 local{};
     auto        transform = jointMatrices_[0];
-    if (sum > 0.000001f)
+    if (rigidVertexStride_)
     {
-      weights /= sum;
-      transform = simd_float4x4{};
-      for (int joint = 0; joint < 4; ++joint)
+      const auto *bytes = reinterpret_cast<const uint8_t *>(vertices);
+      memcpy(&local, bytes + indices[i] * stride, 3 * sizeof(float));
+    }
+    else
+    {
+      const auto &vertex  = vertices[indices[i]];
+      local               = vertex.position;
+      auto        weights = vertex.weights;
+      const float sum     = weights.x + weights.y + weights.z + weights.w;
+      if (sum > 0.000001f)
       {
-        if (vertex.joints[joint] >= jointMatrices_.size())
-          return NO;
-        for (int column = 0; column < 4; ++column)
-          transform.columns[column] +=
-              jointMatrices_[vertex.joints[joint]].columns[column] * weights[joint];
+        weights /= sum;
+        transform = simd_float4x4{};
+        for (int joint = 0; joint < 4; ++joint)
+        {
+          if (vertex.joints[joint] >= jointMatrices_.size())
+            return NO;
+          for (int column = 0; column < 4; ++column)
+            transform.columns[column] +=
+                jointMatrices_[vertex.joints[joint]].columns[column] * weights[joint];
+        }
       }
     }
-    const auto point = simd_mul(transform, simd_make_float4(vertex.position, 1));
+    const auto point = simd_mul(transform, simd_make_float4(local, 1));
     if (point.w == 0)
       return NO;
     auto position = point.xyz / point.w;
@@ -1552,6 +1604,7 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
     if (morph_)
       part->morph_ = std::make_unique<MorphPose>(*morph_);
     part->materialName_      = materialName_;
+    part->rigidVertexStride_ = rigidVertexStride_;
     part->nodeIndex_         = nodeIndex_;
     part->skinIndex_         = skinIndex_;
     part->alphaMode_         = alphaMode_;
@@ -1821,7 +1874,6 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
             if (!document.geometry(primitive, node->skin, geometry))
               continue;
             const auto &vertices  = geometry.vertices;
-            const auto &indices   = geometry.indices;
             const auto  baseColor = alloy3d::a3m::MaterialBaseColor(primitive.material);
             const auto  skinIndex = SkinIndex(data, node->skin);
 
@@ -1833,8 +1885,8 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
                                  device,
                                  true,
                                  textureSources);
-            auto part = [[ModelPart alloc] initWithVertices:vertices
-                                                    indices:indices
+            auto part = [[ModelPart alloc] initWithGeometry:geometry
+                                                  hasMorphs:primitive.targets_count != 0
                                                     texture:texture
                                                   baseColor:baseColor
                                                   nodeIndex:nodeIndex

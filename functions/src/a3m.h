@@ -27,6 +27,7 @@ struct Vertex
 struct Geometry
 {
   size_t                first = 0;
+  bool                  hasTangents = false;
   std::vector<Vertex>   vertices;
   std::vector<uint32_t> indices;
 };

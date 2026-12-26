@@ -76,6 +76,10 @@ int main(int argc, char **argv)
         {
           auto model  = h.Load(root / (std::string(kind) + ".glb"));
           auto shared = [model newInstance];
+          const std::string_view name(kind);
+          const size_t stride = name == "skin" ? 0 : name == "tangent" ? 56 : 40;
+          Check(model.parts[0].rigidVertexStride == stride &&
+                    shared.parts[0].rigidVertexStride == stride, "wrong vertex layout");
           Check(shared.parts[0].normalTexture == model.parts[0].normalTexture,
                 "instance duplicated normal texture");
           [model setAnimationTime:.3f];

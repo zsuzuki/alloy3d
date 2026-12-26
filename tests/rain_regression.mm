@@ -6,7 +6,8 @@
 static void Morphs(MetalModel *model)
 {
   auto part = model.parts.firstObject;
-  Check(part.vertexBuffer.length == 4 * sizeof(VertexDataModel3D), "unused vertices retained");
+  Check(!part.rigidVertexStride && part.vertexBuffer.length == 4 * sizeof(VertexDataModel3D),
+        "invalid morph layout or unused vertices retained");
   auto near   = [](float a, float b) { return std::abs(a - b) < .0001f; };
   auto expect = [&](MetalModel *m, int page, float x, float z)
   {

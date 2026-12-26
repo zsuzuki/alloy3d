@@ -540,7 +540,8 @@ bool Document::index(Bytes records)
 
 bool Document::geometry(const cgltf_primitive &p, const cgltf_skin *skin, Geometry &out) const
 {
-  out        = {};
+  out = {};
+  out.hasTangents = FindAttribute(p, cgltf_attribute_type_tangent) != nullptr;
   auto found = records_.find(&p);
   if (found == records_.end())
   {

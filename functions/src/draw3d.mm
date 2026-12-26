@@ -2039,6 +2039,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
       material.coverage = draw.coverage;
       SetWindUniforms(material, draw);
       material.highlight.w = float(part.hasIdentityTransform);
+      material.rigidVertexStride = static_cast<unsigned>(part.rigidVertexStride);
       [encoder setVertexBytes:&material length:sizeof(material) atIndex:BufferIndexMaterial];
       if (!depthOnly)
       {
@@ -2397,9 +2398,8 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
              float(part.hasIdentityTransform)},
             simd_make_float4(dmodel.textureTransform.scale, dmodel.textureTransform.offset)};
         material.normalMapping = {part.normalTexture && dmodel.normalStrength > 0 ? 1.f : 0.f,
-                                  part.normalScale * dmodel.normalStrength,
-                                  0,
-                                  0};
+                                  part.normalScale * dmodel.normalStrength};
+        material.rigidVertexStride = static_cast<unsigned>(part.rigidVertexStride);
         material.surfaceDetail = {
             dmodel.materialDetail ? 1.f : 0.f,
             part.roughness,

@@ -68,7 +68,26 @@ float3 TransformModelNormal(float4x4 matrix, float3 normal)
   return float3x3(x / det, y / det, z / det) * normal;
 }
 
-void SkinVertex(const device VertexDataModel3D &vd, const device float4x4 *jointMatrices,
+// Stride is uniform within each draw. Both model entry points (including
+// shadow and outline passes) consume the same decoded attributes.
+inline VertexDataModel3D ReadModelVertex(device const uchar *data, uint vertexId, uint stride)
+{
+  if (stride == 0)
+    return reinterpret_cast<device const VertexDataModel3D *>(data)[vertexId];
+
+  device const uchar *at = data + size_t(vertexId) * stride;
+  device const auto &base = *reinterpret_cast<device const RigidVertex3D *>(at);
+  VertexDataModel3D v{};
+  v.position = float3(base.position);
+  v.normal = float3(base.normal);
+  v.texcoord = base.texcoord;
+  v.color = base.color;
+  if (stride == sizeof(RigidTangentVertex3D))
+    v.tangent = float4(reinterpret_cast<device const RigidTangentVertex3D *>(at)->tangent);
+  return v;
+}
+
+void SkinVertex(const thread VertexDataModel3D &vd, const device float4x4 *jointMatrices,
                 thread float4 &position, thread float3 &normal, thread float &orientation,
                 thread float3 &tangent, bool identityNode)
 {
@@ -133,14 +152,14 @@ inline void ExpandOutline(thread v2f &out, const device Uniforms &cameraData, fl
                      (pixels / 360.f) * out.position.w;
 }
 
-vertex v2f modelVert3d(device const VertexDataModel3D *vertexData [[buffer(0)]],
+vertex v2f modelVert3d(device const uchar             *vertexData [[buffer(0)]],
                        device const Uniforms          &cameraData [[buffer(1)]],
                        device const float4x4          *jointMatrices [[buffer(3)]],
                        constant MaterialUniforms      &material [[buffer(5)]],
                        uint                            vertexId [[vertex_id]])
 {
   v2f                             o{};
-  const device VertexDataModel3D &vd = vertexData[vertexId];
+  const auto vd = ReadModelVertex(vertexData, vertexId, material.rigidVertexStride);
   float4                          position;
   float3                          normal;
   float                           orientation;
@@ -177,7 +196,7 @@ vertex v2f modelVert3d(device const VertexDataModel3D *vertexData [[buffer(0)]],
   return o;
 }
 
-vertex v2f modelInstanceVert3d(device const VertexDataModel3D     *vertexData [[buffer(0)]],
+vertex v2f modelInstanceVert3d(device const uchar                  *vertexData [[buffer(0)]],
                                device const Uniforms              &cameraData [[buffer(1)]],
                                device const float4x4              *jointMatrices [[buffer(3)]],
                                device const ModelInstanceUniforms *instances [[buffer(4)]],
@@ -185,7 +204,7 @@ vertex v2f modelInstanceVert3d(device const VertexDataModel3D     *vertexData [[
                                uint vertexId [[vertex_id]], uint instanceId [[instance_id]])
 {
   v2f                                 o{};
-  const device VertexDataModel3D     &vd       = vertexData[vertexId];
+  const auto vd = ReadModelVertex(vertexData, vertexId, material.rigidVertexStride);
   const device ModelInstanceUniforms &instance = instances[instanceId];
   float4                              position;
   float3                              normal;

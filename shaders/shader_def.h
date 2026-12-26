@@ -85,7 +85,9 @@ struct MaterialUniforms
   simd_float4 parameters;
   simd_float4 highlight;        // strength, shininess, perspective camera, identity node without skin
   simd_float4 textureTransform; // UV scale.xy, offset.zw (identity: 1,1,0,0)
-  simd_float4 normalMapping;    // enabled, scale, reserved, reserved
+  simd_float2 normalMapping;    // enabled, scale
+  unsigned int rigidVertexStride; // 0 = full layout, otherwise stride in bytes
+  unsigned int reserved;
   simd_float4 surfaceDetail;    // enabled, roughness factor, AO strength, texture flags
   simd_float4 transmission;     // RGB tint, strength
   simd_float4 screenSurface;    // refraction, pixel offset, reflection, ray distance
@@ -146,6 +148,35 @@ struct VertexData3D
   float16x4_t color;
 #endif
 };
+
+// Rigid streams retain full precision, but have no skin influences or SIMD
+// padding. The optional trailing tangent starts at byte 40, not a float4 boundary.
+struct RigidVertex3D
+{
+#ifdef __METAL_VERSION__
+  metal::packed_float3 position;
+  metal::packed_float3 normal;
+  simd_float2 texcoord;
+  half4 color;
+#else
+  float position[3];
+  float normal[3];
+  simd_float2 texcoord;
+  float16x4_t color;
+#endif
+};
+
+struct RigidTangentVertex3D
+{
+  RigidVertex3D base;
+#ifdef __METAL_VERSION__
+  metal::packed_float4 tangent;
+#else
+  float tangent[4];
+#endif
+};
+static_assert(sizeof(RigidVertex3D) == 40, "rigid vertex layout mismatch");
+static_assert(sizeof(RigidTangentVertex3D) == 56, "tangent vertex layout mismatch");
 
 struct VertexDataModel3D
 {
