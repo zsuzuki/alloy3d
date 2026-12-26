@@ -230,8 +230,10 @@ BuildingRun ParseBuilding(int argc, char **argv)
   Check(!run.pace || (run.grid && run.stream && run.hz && !run.verify),
         "paced grid requires --stream --hz without readback");
   Check(!run.hlod || fullBlock, "block HLOD requires all four v1 building assets");
-  Check(run.capture.empty() || (run.verify && !run.hz && !run.settle && !run.stream),
-        "building captures require --verify and unresampled preload");
+  Check(run.capture.empty() ||
+            (run.verify && !run.settle && !run.stream &&
+             (!run.hz || (run.district && !run.reference.empty()))),
+        "building captures require --verify and unresampled preload or a district LOD trace");
   Check(!run.bank || (!run.visit && !run.holdHalf),
         "bank walk requires closed doors without visits");
   Check(!run.partDelay || run.level < 0, "part delay requires automatic LOD");
@@ -1347,8 +1349,6 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
   BuildingBlock                        block(h, town, base, run, state);
   if (run.district && !run.allPlacements)
     block.scenery.prepare(base, shadow);
-  if (!run.capture.empty())
-    Check(std::filesystem::create_directory(run.capture), "snapshot directory already exists");
   if (run.hlod && block.hlods.empty())
     std::cerr << "incompatible HLOD inputs, using individual buildings\n";
   const bool                           multiple = block.buildings.size() > 1;
@@ -1446,6 +1446,15 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
   if (!run.reference.empty())
     reference = LodReference(
         run.reference, path.size(), block.buildings.size(), run.distant != DistantEquipment::Live);
+  if (!run.capture.empty())
+  {
+    // A complete 120 Hz trace would write nearly 1.5 TB of raw BGRA. A
+    // selection must fit in the space of one ordinary unresampled visit.
+    if (run.district && run.hz)
+      Check(reference.size() <= DistrictWalk(duration, 0, run.grid).size(),
+            "select fewer district snapshots from the LOD trace");
+    Check(std::filesystem::create_directory(run.capture), "snapshot directory already exists");
+  }
   shadow.mode = run.redraw ? alloy3d::DirectionalShadowMode3D::WorldSpace
                            : alloy3d::DirectionalShadowMode3D::CachedWorldSpace;
   [h.draw setDirectionalShadow:shadow];
@@ -2255,7 +2264,7 @@ int main(int argc, char **argv)
             "[--no-cull] [--frames N] [--capture new-directory] OR shaders town_a.json "
             "--cargo-replay OR shaders town.json --equipment-replay OR shaders town.json "
             "--district 2|4|8 [--all-placements] [--stream [--pace | --settle]] [--hz N] [--verify] "
-            "[--world-shadows] [--lod-reference file] "
+            "[--world-shadows] [--lod-reference file] [--capture new-directory] "
             "OR shaders town.json --building-lod directory [--add-lod asset directory] [--level 0|1|2 | "
             "--distance-limit] [--hz N] "
             "[--verify] [--world-shadows | --split-shadows] "

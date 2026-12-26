@@ -12,7 +12,7 @@ t="$PWD/../alloy3d-river-town/build"
 cmake -S . -B "$b" -DCMAKE_BUILD_TYPE=Release -DALLOY3D_BUILD_TESTS=ON \
   -DALLOY3D_BUILD_MODEL_BENCH=ON -DALLOY3D_TOWN_BUILD_DIR="$t"
 cmake --build "$b" -j 8 --target alloy3d_town_bench alloy3d_town_building
-ctest --test-dir "$b" -R '^(town_building|town_district)$' --output-on-failure
+ctest --test-dir "$b" -R '^(town_building|town_district|town_district_report)$' --output-on-failure
 out=$(mktemp -d build/district.XXXXXX)
 district() {
   MTL_DEBUG_LAYER=0 "$b/alloy3d_town_bench" "$b/shaders/shaders.metallib" \
@@ -42,6 +42,8 @@ Apple M3 Ultra、Release。全段階を先読みし、投影サイズと実距�
 
 8×8で12棟に24回入退場した。影を再利用する場合と毎回描き直す場合で329地点の画素検査値・通常命令数が一致し、更新時の影命令数も一致。初回と最後の俯瞰は同一画像。建物の参照資源は509,630,336 B。従来の6棟訪問157地点と建物だけの64街区21地点も、変更前の `1203c4d` と画素検査値、命令数、参照資源が一致した。
 
+**LODで変わる画質**も別に調べた。先頭18地点を同じカメラ・扉・灯火で再生し、表示段階の3だけを2に戻した版と、全棟を0にした版を比較した。BGRA8のRGB成分が1つでも異なる画素は、どちらも最初の4地点だけ。俯瞰でそれぞれ4.18%、4.35%、橋の手前で0.04%、0.64%。全棟0に比べて俯瞰でいずれかの成分が16を超えて変化した画素は0.88%。パン屋の正面から雑貨店内までの14地点は全画素が一致した。超遠景の外観にはこの差があるので、使う場面を限定する。
+
 ## 非同期で出入りする
 
 `--district 8 --stream` で、接近先の優先、1フレームに1〜4部材の取り込み、通常遠景の予測、街区集約後の個別モデル解放をまとめて有効にする。距離制限と静的な街区モデルは先読み・非同期で共通。既存の `--grid` や通常のGLB読み込みの既定値は変えない。
@@ -69,6 +71,21 @@ python3 -B samples/river_town/district.py "$b" "$t" "$out/paced" --pace
 - `init_ms` は街区を管理するオブジェクトの構築時間。共通の地形・小物は先にロードする。`first_frame_ms` は同じ起点から初回の完了通知まで。`peak_rss_bytes` は終点で取得したプロセスの最大RSSで、建物だけの参照資源とは別。
 - 24回の操作・入退場、点灯状態、経路の完走、解放を確認し、欠測・途中終了を拒否する。非同期の各走行でCPU処理・GPU実行・GPU完了間隔のp99がすべて8.33ms以内か、最低ラインの16.67ms以内かを判定する。初期化と建物の最大参照量は各方式の中央値を比較する。目標に未達なら終了コード1、Metalを利用できなければ77。外部データやマシンの速度に依存する予算は標準CTestには課さない。
 - `--pace` は非同期1走行を経路時刻に合わせる。120Hz相当で約13分。操作前と入場前の待機がともに0枚か判定し、意図的な待機を含む完了・送信間隔を速度の集計から外す。表示同期や画面の実表示の検査は含まない。
+
+### 切替の前後を画像で調べる
+
+実時間走行のCSVから、例えば街へ近づく最初の8秒間の表示段階を毎秒1枚抜き出す。先読み版で同じカメラとLODを再現して、指定した順に `0.bgra` から保存する。解像度は2560×1600、1枚16,384,000 B。
+
+```sh
+awk -F, 'NR==1 {for(i=1;i<=NF;i++) col[$i]=i; next}
+  $col["sample"]<=960 && $col["sample"]%120==0 && $col["passage"]=="advance" {
+    print $col["sample"], $col["building_levels"]
+  }' "$out/paced/1-stream.csv" > "$out/flight.txt"
+district --verify --hz 120 --world-shadows --lod-reference "$out/flight.txt" \
+  --capture "$out/flight" > "$out/flight.csv"
+```
+
+補間した経路の画像保存は `--district` で再生する行を明示した場合に限る。全91,241枚では約1.49TBになるため、1回の上限は補間なしの1走行分（329枚）。フレーム番号 `frame` と経路上の位置 `sample` は待機があるとずれる。扉・灯火は記録を順に再生して復元する。途中から調べる場合も、操作の始点と終点、半開・全開・全閉にした行を手前から残し、元のCSVの `shop_doors` と `shop_lamps` に一致することを確認する。
 
 ### 全件を提出する場合の基準
 

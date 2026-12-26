@@ -129,6 +129,23 @@ def check_streamed(side, work, missing=None, data=root):
 
 with tempfile.TemporaryDirectory() as temp:
     work = Path(temp)
+    # Inspect two exact instants on the interpolated path without saving the
+    # complete 120 Hz route. No door actions occur between these flight samples.
+    trace = work / 'flight.txt'
+    pictures = work / 'flight'
+    trace.write_text(''.join(f"{i} {'3'*24}\n" for i in (0, 120)))
+    flags = ['--world-shadows', '--hz', '120', '--lod-reference', trace, '--capture', pictures]
+    flight = replay(2, *flags)
+    assert [r['time_s'] for r in flight] == ['0', '1']
+    assert flight[0]['pixel_hash'] != flight[1]['pixel_hash']
+    assert sorted((p.name, p.stat().st_size) for p in pictures.iterdir()) == [
+        (f"{i}.bgra", 2560 * 1600 * 4) for i in (0, 1)]
+    trace.write_text(f"0 {'3'*24}\n" * 330)
+    flags[-1] = work / 'too-many'
+    too_many = subprocess.run([exe, shaders, manifest, '--district', '2', '--verify', *flags],
+                              capture_output=True, text=True)
+    assert too_many.returncode == 1 and 'select fewer district snapshots' in too_many.stderr
+    assert not flags[-1].exists()
     check_streamed(8, work)
     for name in ('assets', 'building-distant', *folders):
         shutil.copytree(root / name, work / name)
