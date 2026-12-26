@@ -1,7 +1,11 @@
 #pragma once
 #include <alloy3d/lod.h>
+#include <alloy3d/streaming_cache.h>
 #include <algorithm>
 #include <array>
+#include <bitset>
+#include <cstdint>
+#include <string_view>
 #include <vector>
 
 namespace river_town
@@ -42,13 +46,33 @@ inline std::vector<WalkPoint> Resample(const std::vector<WalkPoint> &points, uns
   return result;
 }
 
-// Trial thresholds for spindle, not a general policy for buildings.
-// Start with a resident far model. A requested level replaces the current
-// one only when all its components are available.
+// Spindle only. Keys are in streaming priority order, independent of draw order.
 struct BuildingLod
 {
+  enum Part : uint32_t
+  {
+    Equipment,
+    Far,
+    Shell,
+    Visible,
+    Interior,
+    Count
+  };
+  using Parts = std::bitset<Count>;
+  static constexpr std::array<std::string_view, Count> files{
+      "equipment.glb", "far.glb", "shell.glb", "visible.glb", "interior.glb"};
+  static Parts parts(unsigned level)
+  {
+    Parts result;
+    result.set(Equipment);
+    if (level == 2)
+      return result.set(Far);
+    return result.set(Shell).set(Visible).set(Interior, level == 0);
+  }
+
   unsigned requested = 2, active = 2;
-  void     select(float height, bool atEntrance, const std::array<bool, 3> &ready)
+  // Hysteresis follows the camera even while a previous request is pending.
+  void request(float height, bool atEntrance)
   {
     if (atEntrance || height >= 1.f)
       requested = 0;
@@ -61,10 +85,65 @@ struct BuildingLod
       else if (requested == 0)
         requested = 1;
     }
-    if (ready[requested])
-      active = requested;
-    if (!ready[active])
+  }
+
+  // The next cache update drops obsolete parts after handoff. The renderer
+  // must separately retain resources used by frames still in flight.
+  Parts desired() const { return parts(active) | parts(requested); }
+
+  // Prime the initial far level before the first request/handoff pair.
+  template <class T> Parts updateCache(alloy3d::StreamingCache<T> &cache) const
+  {
+    const auto                  wanted = desired();
+    std::array<uint32_t, Count> keys;
+    size_t                      count = 0;
+    for (uint32_t key = 0; key < Count; ++key)
+      if (wanted[key])
+        keys[count++] = key;
+    cache.Update({keys.data(), count}, 1);
+    Parts ready;
+    for (const auto &[key, part] : cache.Residents())
+      ready.set(key);
+    return ready;
+  }
+
+  void handoff(Parts ready)
+  {
+    if ((parts(active) & ~ready).any())
       throw std::logic_error("current building LOD was evicted before handoff");
+    if ((parts(requested) & ~ready).none())
+      active = requested;
+  }
+};
+
+// Deterministic replay only. The far exterior and equipment are ready at startup.
+// Complete one missing part every delay frames, cancelling obsolete requests.
+struct DelayedParts
+{
+  BuildingLod::Parts ready   = BuildingLod::parts(2);
+  size_t             loading = BuildingLod::Count, due = 0;
+
+  void update(BuildingLod &lod, size_t frame, unsigned delay)
+  {
+    const auto wanted = lod.desired();
+    ready &= wanted;
+    if (loading != BuildingLod::Count && !wanted[loading])
+      loading = BuildingLod::Count;
+    if (loading != BuildingLod::Count && frame >= due)
+    {
+      ready.set(loading);
+      loading = BuildingLod::Count;
+    }
+    if (loading == BuildingLod::Count)
+      for (size_t key = 0; key < BuildingLod::Count; ++key)
+        if (wanted[key] && !ready[key])
+        {
+          loading = key;
+          due     = frame + delay;
+          break;
+        }
+    lod.handoff(ready);
+    ready &= lod.desired();
   }
 };
 } // namespace river_town

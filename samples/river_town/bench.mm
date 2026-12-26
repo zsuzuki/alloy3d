@@ -24,8 +24,9 @@ struct Placement
 struct BuildingRun
 {
   Path     folder;
-  int      level  = -1;
-  unsigned hz     = 0;
+  int      level     = -1;
+  unsigned hz        = 0;
+  unsigned partDelay = 0;
   bool     verify = false, redraw = false, holdHalf = false, split = false;
 };
 
@@ -45,7 +46,7 @@ BuildingRun ParseBuilding(int argc, char **argv)
       run.split = true;
     else if (flag == "--world-shadows" && !run.redraw && !run.split)
       run.redraw = true;
-    else if ((flag == "--level" || flag == "--hz") && i + 1 < argc)
+    else if ((flag == "--level" || flag == "--hz" || flag == "--part-delay") && i + 1 < argc)
     {
       unsigned    value = 0;
       const char *start = argv[++i], *end = start + std::strlen(start);
@@ -56,6 +57,11 @@ BuildingRun ParseBuilding(int argc, char **argv)
         Check(run.level < 0 && value <= 2, "expected level 0..2");
         run.level = int(value);
       }
+      else if (flag == "--part-delay")
+      {
+        Check(!run.partDelay && value && value <= 72000, "expected part delay 1..72000 frames");
+        run.partDelay = value;
+      }
       else
       {
         Check(!run.hz && value && value <= 120, "expected walk frequency 1..120");
@@ -65,6 +71,7 @@ BuildingRun ParseBuilding(int argc, char **argv)
     else
       throw std::invalid_argument("invalid building option");
   }
+  Check(!run.partDelay || run.level < 0, "part delay requires automatic LOD");
   return run;
 }
 
@@ -188,8 +195,9 @@ struct Building
   float                                 centerY, radius;
   simd_float3                           origin;
 
-  Building(Harness &h, NSDictionary *town, std::vector<Placement> &base, const Path &root)
+  Building(Harness &h, NSDictionary *town, std::vector<Placement> &base, const BuildingRun &run)
   {
+    const auto   &root  = run.folder;
     NSDictionary *spec  = ReadObject(root / "building-lod.json");
     NSArray      *items = town[@"placements"], *levels = spec[@"levels"];
     Check(Number(spec[@"version"]) == 1 && [spec[@"placement"] isEqual:@"spindle"] &&
@@ -262,6 +270,30 @@ struct Building
               std::includes(
                   members[0].begin(), members[0].end(), members[1].begin(), members[1].end()),
           "expected LOD 1 subset of LOD 0 and separate far exterior");
+    if (run.partDelay)
+    {
+      using Lod = river_town::BuildingLod;
+      Check([spec[@"equipment_file"] isEqual:@"equipment.glb"], "unexpected spindle equipment");
+      for (unsigned level = 0; level < 3; ++level)
+        for (size_t key = 0; key < Lod::Count; ++key)
+          Check(members[level].contains(std::string(Lod::files[key])) == Lod::parts(level)[key],
+                "spindle components disagree with residency policy");
+
+      // Use the same fixed LOD 0 extent that a cold start can read without loading geometry.
+      NSDictionary *sizes    = ReadObject(root / "sizes.json");
+      NSDictionary *displays = sizes[@"displays"];
+      Check([displays isKindOfClass:[NSDictionary class]], "missing building displays");
+      NSDictionary *detail = displays[@"lod0"];
+      Check([detail isKindOfClass:[NSDictionary class]], "missing detailed building");
+      NSArray *box = detail[@"bounds_m"];
+      Check([box isKindOfClass:[NSArray class]] && box.count == 2, "missing detailed bounds");
+      const auto low = Vector(box[0]), high = Vector(box[1]);
+      Check(simd_all(low <= high) && high.y > low.y && std::abs(low.y - bounds.min.y) < 1e-4f &&
+                std::abs(high.y - bounds.max.y) < 1e-4f,
+            "spindle height disagrees with LOD 0");
+      bounds.min = low;
+      bounds.max = high;
+    }
     centerY = (bounds.min.y + bounds.max.y) * .5f;
     radius  = (bounds.max.y - bounds.min.y) * .5f;
     Check(radius > 0, "empty building height");
@@ -274,7 +306,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
   using namespace river_town;
   auto             state = ReadEquipment(town);
   auto            &shop  = state.at("spindle");
-  Building         building(h, town, base, run.folder);
+  Building         building(h, town, base, run);
   NSDictionary    *items = town[@"equipment"][[NSString stringWithUTF8String:shop.asset.c_str()]];
   EquipmentBinding binding(building.equipment, items, shop);
   NSDictionary    *walk   = ReadObject(run.folder / "walk.json");
@@ -306,14 +338,21 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
   struct Sample
   {
     unsigned level;
+    unsigned requested;
+    size_t   readyParts;
     size_t   draws, shadows, shadowBytes;
     bool     reused;
     float    height;
     double   update, submit, encode;
   } samples[3]{};
-  BuildingLod lod;
-  std::cout << "frame,time_s,door_s,lamp,level,height,triangles,level_bytes,resident_bytes,"
-               "draws,shadow_draws,reused,update_ms,submit_ms,encode_ms,gpu_ms,pixel_hash,shadow_bytes\n";
+  BuildingLod  lod;
+  DelayedParts delayed;
+  std::cout
+      << "frame,time_s,door_s,lamp,level,height,triangles,level_bytes,resident_bytes,"
+         "draws,shadow_draws,reused,update_ms,submit_ms,encode_ms,gpu_ms,pixel_hash,shadow_bytes";
+  if (run.partDelay)
+    std::cout << ",requested_level,sim_ready_parts";
+  std::cout << '\n';
   auto collect = [&](size_t i)
   {
     const size_t slot = i % 3;
@@ -336,7 +375,10 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
         hash = (hash ^ pixel) * 1099511628211ULL;
       std::cout << hash;
     }
-    std::cout << ',' << s.shadowBytes << '\n';
+    std::cout << ',' << s.shadowBytes;
+    if (run.partDelay)
+      std::cout << ',' << s.requested << ',' << s.readyParts;
+    std::cout << '\n';
   };
   for (size_t i = 0; i < path.size(); ++i)
     @autoreleasepool
@@ -353,7 +395,15 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       center.y += building.centerY;
       s.height          = alloy3d::ProjectedHeight3D(camera, center, building.radius);
       const auto offset = p.eye - building.origin;
-      lod.select(s.height, std::hypot(offset.x, offset.z) < 9.f, {true, true, true});
+      lod.request(s.height, std::hypot(offset.x, offset.z) < 9.f);
+      if (run.partDelay)
+      {
+        delayed.update(lod, i, run.partDelay);
+        s.requested  = lod.requested;
+        s.readyParts = delayed.ready.count();
+      }
+      else
+        lod.handoff(BuildingLod::Parts{}.set());
       s.level    = run.level < 0 ? lod.active : unsigned(run.level);
       auto &door = shop.doors.at("Door_01");
       if (i == 0 || path[i - 1].doorTime != p.doorTime)

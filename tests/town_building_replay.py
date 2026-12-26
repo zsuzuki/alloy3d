@@ -33,6 +33,23 @@ for mode in [[], ['--hold-half']]:
             assert full['shadow_draws'] == overlay['shadow_draws']
     fixed = [replay(*mode, '--level', str(level), '--world-shadows') for level in range(3)]
     assert len(selected) == 85 and all(len(rows) == len(selected) for rows in fixed)
+    delayed = replay(*mode, '--part-delay', '1')
+    assert len(delayed) == len(selected)
+    assert [r['requested_level'] for r in delayed] == [r['level'] for r in selected]
+    # Shell and visible take two frames, interior and far one each. Dropping
+    # interior on the way out needs no load.
+    waits = [(i, r['level'], r['sim_ready_parts']) for i, r in enumerate(delayed)
+             if r['requested_level'] != r['level']]
+    assert waits == [(2, '2', '2'), (3, '2', '3'), (11, '1', '3'), (83, '1', '3')], waits
+    for i, row in enumerate(delayed):
+        level = int(row['level'])
+        ref = fixed[level][i]
+        for key in ('time_s', 'door_s', 'lamp', 'draws', 'triangles', 'level_bytes', 'pixel_hash'):
+            assert row[key] == ref[key], (mode, i, level, key)
+        if row['level'] == row['requested_level']:
+            assert int(row['sim_ready_parts']) == 4 - level
+        if row['reused'] == '0':
+            assert row['shadow_draws'] == ref['shadow_draws']
     assert [int(k) for k, _ in groupby(row['level'] for row in selected)] == [2, 1, 0, 1, 2]
     assert sum(row['reused'] == '0' for row in selected) == (5 if mode else 7)
     for i, row in enumerate(selected):
