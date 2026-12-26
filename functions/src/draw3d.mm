@@ -2052,7 +2052,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
       [part bindJointMatrices:encoder page:pageIndex_];
       [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
                           indexCount:part.indexCount
-                           indexType:MTLIndexTypeUInt32
+                           indexType:part.indexType
                          indexBuffer:part.indexBuffer
                    indexBufferOffset:0
                        instanceCount:count];
@@ -2460,7 +2460,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
         auto issue = [&] {
           [renderEncoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
                                     indexCount:part.indexCount
-                                     indexType:MTLIndexTypeUInt32
+                                     indexType:part.indexType
                                    indexBuffer:part.indexBuffer
                              indexBufferOffset:0
                                  instanceCount:instanced ? dmodel.instanceCount : 1];

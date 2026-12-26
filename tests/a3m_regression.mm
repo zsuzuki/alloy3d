@@ -140,7 +140,7 @@ static void TestExternal(Harness &h, const fs::path &file, const fs::path &dir)
   unsetenv("ALLOY3D_MODEL_CACHE_DIR");
 }
 
-static void TestModel(Harness &h, const fs::path &src, const fs::path &dir)
+static void TestModel(Harness &h, const fs::path &src, const fs::path &dir, size_t indexWidth = 0)
 {
   auto dst = dir / "scene.a3m", cache = dir / "render-cache";
   Check(Convert(src, dst), "model conversion failed");
@@ -161,6 +161,17 @@ static void TestModel(Harness &h, const fs::path &src, const fs::path &dir)
   {
     if ([model animationCount])
       [model setAnimationTime:.7f];
+    if (indexWidth)
+    {
+      auto copy = [model newInstance];
+      auto part = copy.parts.firstObject;
+      Check(part.indexType == (indexWidth == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32) &&
+                part.indexBuffer.length == 3 * indexWidth, "wrong GPU index width");
+      alloy3d::Bounds3D bounds;
+      Check([copy getBounds:&bounds] && bounds.max.y == 1 && bounds.min.y == -1,
+            "wrong relative index in CPU bounds");
+      [copy release];
+    }
     return h.Run(camera,
                  [&]
                  {
@@ -218,6 +229,8 @@ int main(int argc, char **argv)
         TestModel(h, root / "rendering/textured_parts.glb", scratch.path);
         TestModel(h, root / "animation/rig_25.glb", scratch.path);
         TestModel(h, fs::path(argv[4]) / "shared-morph.glb", scratch.path);
+        TestModel(h, fs::path(argv[4]) / "index-65536.glb", scratch.path, 2);
+        TestModel(h, fs::path(argv[4]) / "index-65537.glb", scratch.path, 4);
       }
       [device release];
     }

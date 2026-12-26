@@ -1238,6 +1238,7 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
 @synthesize occlusionStrength = occlusionStrength_;
 @synthesize indexCount        = indexCount_;
 @synthesize rigidVertexStride = rigidVertexStride_;
+@synthesize indexType         = indexType_;
 @synthesize baseColor         = baseColor_;
 @synthesize alphaMode         = alphaMode_;
 @synthesize alphaCutoff       = alphaCutoff_;
@@ -1264,6 +1265,7 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
     indexBuffer_  = [indexBuffer retain];
     texture_      = [texture retain];
     indexCount_   = indexCount;
+    indexType_    = MTLIndexTypeUInt32; // Original caller-supplied buffer contract.
     baseColor_    = baseColor;
     nodeIndex_    = NoIndex;
     skinIndex_    = NoIndex;
@@ -1334,9 +1336,27 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
       vertexBuffer_ = [device newBufferWithBytes:vertices.data()
                                           length:sizeof(GpuModelVertex) * vertices.size()
                                          options:MTLResourceStorageModeShared];
-    indexBuffer_ = [device newBufferWithBytes:indices.data()
-                                       length:sizeof(uint32_t) * indices.size()
-                                      options:MTLResourceStorageModeShared];
+    // Geometry is validated and rebased, so the largest possible index is count - 1.
+    if (vertices.size() <= size_t(UINT16_MAX) + 1)
+    {
+      indexType_ = MTLIndexTypeUInt16;
+      indexBuffer_ = [device newBufferWithLength:sizeof(uint16_t) * indices.size()
+                                         options:MTLResourceStorageModeShared];
+      if (indexBuffer_)
+        std::copy(indices.begin(), indices.end(), static_cast<uint16_t *>(indexBuffer_.contents));
+    }
+    else
+    {
+      indexType_ = MTLIndexTypeUInt32;
+      indexBuffer_ = [device newBufferWithBytes:indices.data()
+                                         length:sizeof(uint32_t) * indices.size()
+                                        options:MTLResourceStorageModeShared];
+    }
+    if (!indexBuffer_ || !vertexBuffer_)
+    {
+      [self release];
+      throw std::bad_alloc();
+    }
     jointMatrices_.push_back(matrix_identity_float4x4);
     std::fill(std::begin(jointMatricesDirty_), std::end(jointMatricesDirty_), true);
     for (auto &jointMatrixBuffer : jointMatrixBuffers_)
@@ -1528,7 +1548,9 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
 {
   if (!bounds || !vertexBuffer_ || !indexBuffer_ || jointMatrices_.empty())
     return NO;
-  if (indexCount_ == 0 || indexCount_ > indexBuffer_.length / sizeof(uint32_t))
+  const bool narrow = indexType_ == MTLIndexTypeUInt16;
+  const auto width = narrow ? sizeof(uint16_t) : sizeof(uint32_t);
+  if (indexCount_ == 0 || indexCount_ > indexBuffer_.length / width)
     return NO;
   const auto *vertices = static_cast<const GpuModelVertex *>(vertexBuffer_.contents);
   // A bounds query must not write into a page currently owned by the GPU.
@@ -1539,7 +1561,7 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
     morph_->apply(posed.data());
     vertices = posed.data();
   }
-  const auto *indices  = static_cast<const uint32_t *>(indexBuffer_.contents);
+  const void *indices = indexBuffer_.contents;
   if (!vertices || !indices)
     return NO;
   const auto        stride      = rigidVertexStride_ ? rigidVertexStride_ : sizeof(GpuModelVertex);
@@ -1547,18 +1569,20 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
   alloy3d::Bounds3D result;
   for (NSUInteger i = 0; i < indexCount_; ++i)
   {
-    if (indices[i] >= vertexCount)
+    const uint32_t index = narrow ? static_cast<const uint16_t *>(indices)[i]
+                                  : static_cast<const uint32_t *>(indices)[i];
+    if (index >= vertexCount)
       return NO;
     simd_float3 local{};
     auto        transform = jointMatrices_[0];
     if (rigidVertexStride_)
     {
       const auto *bytes = reinterpret_cast<const uint8_t *>(vertices);
-      memcpy(&local, bytes + indices[i] * stride, 3 * sizeof(float));
+      memcpy(&local, bytes + index * stride, 3 * sizeof(float));
     }
     else
     {
-      const auto &vertex  = vertices[indices[i]];
+      const auto &vertex  = vertices[index];
       local               = vertex.position;
       auto        weights = vertex.weights;
       const float sum     = weights.x + weights.y + weights.z + weights.w;
@@ -1604,6 +1628,7 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
     if (morph_)
       part->morph_ = std::make_unique<MorphPose>(*morph_);
     part->materialName_      = materialName_;
+    part->indexType_         = indexType_;
     part->rigidVertexStride_ = rigidVertexStride_;
     part->nodeIndex_         = nodeIndex_;
     part->skinIndex_         = skinIndex_;

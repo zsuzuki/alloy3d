@@ -30,3 +30,20 @@ write(folder / 'shared-morph.glb', doc, binary)
 buffer['uri'] = 'geometry.bin'
 (folder / buffer['uri']).write_bytes(binary)
 write(folder / 'external-buffer.glb', doc)
+
+# A single triangle spans the full range, after an unused leading vertex.
+# Truncating 65536 to zero collapses the triangle and changes exact bounds.
+for count in (65536, 65537):
+    positions = bytearray(12 * (count + 1))
+    struct.pack_into('<6f', positions, 12, -1, -1, 0, 1, -1, 0)
+    struct.pack_into('<3f', positions, count * 12, 0, 1, 0)
+    binary = positions + struct.pack('<3I', 1, 2, count)
+    doc = dict(asset=dict(version='2.0'), scene=0, scenes=[dict(nodes=[0])],
+               nodes=[dict(mesh=0)], buffers=[dict(byteLength=len(binary))],
+               bufferViews=[dict(buffer=0, byteLength=len(positions)),
+                            dict(buffer=0, byteOffset=len(positions), byteLength=12)],
+               accessors=[dict(bufferView=0, componentType=5126, count=count+1, type='VEC3',
+                               min=[-1, -1, 0], max=[1, 1, 0]),
+                          dict(bufferView=1, componentType=5125, count=3, type='SCALAR')],
+               meshes=[dict(primitives=[dict(attributes=dict(POSITION=0), indices=1)])])
+    write(folder / f'index-{count}.glb', doc, binary)

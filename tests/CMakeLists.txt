@@ -7,11 +7,12 @@ target_include_directories(alloy3d_a3m_regression PRIVATE ../functions/internal 
 target_link_libraries(alloy3d_a3m_regression PRIVATE Alloy3D::application)
 set(A3M_FIXTURES "${CMAKE_BINARY_DIR}/a3m-fixtures")
 add_custom_command(OUTPUT "${A3M_FIXTURES}/shared-morph.glb" "${A3M_FIXTURES}/external-buffer.glb"
-  "${A3M_FIXTURES}/geometry.bin"
+  "${A3M_FIXTURES}/geometry.bin" "${A3M_FIXTURES}/index-65536.glb" "${A3M_FIXTURES}/index-65537.glb"
   COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/a3m_fixtures.py" "${A3M_FIXTURES}"
   DEPENDS a3m_fixtures.py rain_street.gltf VERBATIM)
 add_custom_target(alloy3d_a3m_fixtures DEPENDS "${A3M_FIXTURES}/shared-morph.glb"
-  "${A3M_FIXTURES}/external-buffer.glb" "${A3M_FIXTURES}/geometry.bin")
+  "${A3M_FIXTURES}/external-buffer.glb" "${A3M_FIXTURES}/geometry.bin"
+  "${A3M_FIXTURES}/index-65536.glb" "${A3M_FIXTURES}/index-65537.glb")
 add_dependencies(alloy3d_a3m_regression shaders alloy3d_a3m_fixtures)
 add_test(NAME a3m_regression COMMAND alloy3d_a3m_regression
   ${CMAKE_BINARY_DIR}/shaders/shaders.metallib ${CMAKE_SOURCE_DIR}/assets/tests

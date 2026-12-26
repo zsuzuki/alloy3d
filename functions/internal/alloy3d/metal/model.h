@@ -35,6 +35,7 @@ struct ResourceFootprint
 @property(readonly) bool                     hasIdentityTransform;
 @property(readonly) float                    occlusionStrength;
 @property(readonly) NSUInteger               indexCount;
+@property(readonly) MTLIndexType             indexType;
 // Zero for full vertices (skins, morph targets or caller-supplied buffers).
 @property(readonly) NSUInteger               rigidVertexStride;
 - (std::string_view)materialName;
