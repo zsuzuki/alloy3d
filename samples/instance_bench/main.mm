@@ -1,0 +1,225 @@
+// Synthetic, deterministic placement load. Does not require a window or the town dataset.
+#include "render_harness.h"
+#include <algorithm>
+#include <charconv>
+#include <chrono>
+#include <cstring>
+#include <memory>
+#include <fstream>
+#include <iostream>
+
+namespace
+{
+using Clock = std::chrono::steady_clock;
+struct Options
+{
+  unsigned    count = 10000, visible = 50, moving = 0, frames = 30, batch = 100000;
+  bool        shadows = false, cull = true, pan = false;
+  std::string capture;
+};
+
+Options Parse(int argc, char **argv)
+{
+  Check(argc >= 3,
+        "usage: alloy3d_instance_bench shaders model [--count N] [--batch N] [--visible %] "
+        "[--moving %] [--frames N] [--pan] [--shadows] [--no-cull] [--capture file.bgra]");
+  Options opt;
+  for (int i = 3; i < argc; ++i)
+  {
+    const std::string_view arg    = argv[i];
+    auto                   number = [&](unsigned min, unsigned max)
+    {
+      Check(++i < argc, "missing number");
+      const char *first = argv[i], *end = first + std::strlen(first);
+      unsigned    n      = 0;
+      const auto  result = std::from_chars(first, end, n);
+      Check(result.ec == std::errc{} && result.ptr == end && n >= min && n <= max,
+            "invalid number");
+      return n;
+    };
+    if (arg == "--count")
+      opt.count = number(1, 100000);
+    else if (arg == "--batch")
+      opt.batch = number(1, 100000);
+    else if (arg == "--visible")
+      opt.visible = number(0, 100);
+    else if (arg == "--moving")
+      opt.moving = number(0, 100);
+    else if (arg == "--frames")
+      opt.frames = number(1, 10000);
+    else if (arg == "--shadows")
+      opt.shadows = true;
+    else if (arg == "--no-cull")
+      opt.cull = false;
+    else if (arg == "--pan")
+      opt.pan = true;
+    else if (arg == "--capture" && i + 1 < argc)
+      opt.capture = argv[++i];
+    else
+      throw std::invalid_argument("invalid option");
+  }
+  return opt;
+}
+
+// Every vertex stays inside a sphere around the model origin, including during rotation.
+// The second grid is translated far outside both the camera and shadow frusta.
+std::vector<Instance> Grid(MetalModel *model, unsigned count, unsigned visible)
+{
+  alloy3d::Bounds3D bounds;
+  Check([model getBounds:&bounds] && bounds.isValid(), "invalid bounds");
+  const float radius = simd_length(simd_max(simd_abs(bounds.min), simd_abs(bounds.max)));
+  Check(std::isfinite(radius) && radius > 0, "empty model");
+  const unsigned        width = unsigned(std::ceil(std::sqrt(count)));
+  const float           pitch = 1.8f / width, scale = pitch * .46f / radius;
+  std::vector<Instance> items(count);
+  for (unsigned i = 0; i < count; ++i)
+  {
+    const bool inside = (uint64_t(i + 1) * visible / count) != (uint64_t(i) * visible / count);
+    auto      &p      = items[i];
+    p.position        = {
+        (i % width + .5f) * pitch - .9f + (inside ? 0.f : 8.f), (i / width + .5f) * pitch - .9f, 0};
+    p.scale    = {scale, scale, scale};
+    p.rotation = {.27f, float(i % 71) * .075f, .08f};
+  }
+  return items;
+}
+
+double Median(std::vector<double> &v)
+{
+  std::sort(v.begin(), v.end());
+  return (v[(v.size() - 1) / 2] + v[v.size() / 2]) * .5;
+}
+
+void Run(id<MTLDevice> device, const char *shader, const char *file, const Options &opt)
+{
+  Harness                     h(device, shader, 1024);
+  std::shared_ptr<MetalModel> model(h.Load(file), [](MetalModel *m) { [m release]; });
+  size_t                      triangles = 0;
+  for (ModelPart *part in model.get().parts)
+  {
+    Check(part.alphaMode == 0 && part.renderBounds.isValid(), "expected bounded OPAQUE parts");
+    triangles += part.indexCount / 3;
+  }
+  Check(triangles, "no triangles");
+  Check(model.get().parts.count != 0, "missing parts");
+  const auto visible = opt.count * opt.visible / 100, moving = opt.count * opt.moving / 100;
+  auto       items = Grid(model.get(), opt.count, visible);
+  [h.draw setFrustumCulling:opt.cull];
+  [h.draw setShadowCulling:opt.cull];
+  if (opt.shadows)
+  {
+    [h.draw
+        setDirectionalLight:(alloy3d::DirectionalLight3D{{-.4f, -.7f, -1}, {1, 1, 1}, .3f, .7f})];
+    alloy3d::DirectionalShadow3D shadow;
+    shadow.enabled = true;
+    shadow.bounds  = {{-1, -1, -.6f}, {1, 1, .6f}};
+    [h.draw setDirectionalShadow:shadow];
+  }
+  alloy3d::CameraData camera;
+  camera.buildOrthographic(2, 1, .1f, 10);
+  constexpr unsigned warmup   = 6;
+  const auto         total    = warmup + opt.frames;
+  size_t             expected = 0;
+  for (unsigned i = 0; i < opt.count; i += opt.batch)
+    if (!opt.cull || uint64_t(i) * visible / opt.count !=
+                         uint64_t(std::min(i + opt.batch, opt.count)) * visible / opt.count)
+      expected += model.get().parts.count;
+  std::vector<double> update, submit, encode, gpu;
+  auto                ms = [](auto duration)
+  { return std::chrono::duration<double, std::milli>(duration).count(); };
+  auto collect = [&](unsigned frame)
+  {
+    auto cmd = h.commands[frame % 3];
+    [cmd waitUntilCompleted];
+    Check(cmd.status == MTLCommandBufferStatusCompleted, "GPU command failed");
+    if (frame >= warmup && cmd.GPUStartTime > 0 && cmd.GPUEndTime > cmd.GPUStartTime)
+      gpu.push_back((cmd.GPUEndTime - cmd.GPUStartTime) * 1000);
+  };
+  for (unsigned f = 0; f < total; ++f)
+    @autoreleasepool
+    {
+      if (f >= 3)
+        collect(f - 3);
+      const auto slot = f % 3;
+      h.Begin(slot);
+      const float x = opt.pan ? .06f * std::sin(f * .11f) : 0;
+      camera.buildModelView({x, 0, 4}, {x, 0, 0}, {0, 1, 0});
+      const auto start = Clock::now();
+      for (unsigned i = 0; i < moving; ++i)
+        items[i].rotation.y = float(i % 71) * .075f + f * .03f;
+      const auto updated = Clock::now();
+      for (unsigned i = 0; i < opt.count; i += opt.batch)
+      {
+        const std::span<const Instance> batch(items.data() + i, std::min(opt.batch, opt.count - i));
+        [h.draw drawModelInstances:model.get() instances:batch];
+      }
+      const auto queued = Clock::now();
+      h.Encode(slot, camera);
+      const auto encoded = Clock::now();
+      [h.commands[slot] commit];
+      if (f >= warmup)
+      {
+        update.push_back(ms(updated - start));
+        submit.push_back(ms(queued - updated));
+        encode.push_back(ms(encoded - queued));
+      }
+    }
+  for (unsigned f = total - 3; f < total; ++f)
+    collect(f);
+  const auto pixels = h.Read((total - 1) % 3);
+  uint64_t   hash   = 14695981039346656037ULL;
+  for (auto pixel : pixels)
+    hash = (hash ^ pixel) * 1099511628211ULL;
+  if (!opt.capture.empty())
+  {
+    Check(!std::filesystem::exists(opt.capture), "snapshot exists");
+    std::ofstream image(opt.capture, std::ios::binary);
+    image.write(reinterpret_cast<const char *>(pixels.data()), pixels.size() * sizeof(uint32_t));
+    image.close();
+    Check(bool(image), "cannot write snapshot");
+  }
+  auto draws = [h.draw modelDrawCallCount], shadows = [h.draw shadowDrawCallCount];
+  Check(draws == expected && shadows == (opt.shadows ? expected : 0), "unexpected draw counts");
+  std::cout << "count,batch,inside,moving,pan,cull,shadows,parts,triangles,draws,shadow_draws,"
+               "instance_bytes,"
+               "frames,update_ms,submit_ms,encode_ms,gpu_samples,gpu_ms,pixel_hash,encode_p95_ms,"
+               "gpu_p95_ms\n"
+            << opt.count << ',' << std::min(opt.count, opt.batch) << ',' << visible << ',' << moving
+            << ',' << opt.pan << ',' << opt.cull << ',' << opt.shadows << ','
+            << model.get().parts.count << ',' << triangles << ',' << draws << ',' << shadows << ','
+            << [h.draw memoryStats].instanceBufferBytes << ',' << opt.frames << ','
+            << Median(update) << ',' << Median(submit) << ',' << Median(encode) << ',' << gpu.size()
+            << ',';
+  if (!gpu.empty())
+    std::cout << Median(gpu);
+  // Median sorted each sample vector.
+  std::cout << ',' << hash << ',' << encode[(encode.size() * 95 - 1) / 100] << ',';
+  if (!gpu.empty())
+    std::cout << gpu[(gpu.size() * 95 - 1) / 100];
+  std::cout << '\n';
+}
+} // namespace
+
+int main(int argc, char **argv)
+{
+  @autoreleasepool
+  {
+    id<MTLDevice> device = nil;
+    try
+    {
+      const auto opt = Parse(argc, argv);
+      device         = MTLCreateSystemDefaultDevice();
+      if (!device)
+        return 77;
+      Run(device, argv[1], argv[2], opt);
+      [device release];
+      return 0;
+    }
+    catch (const std::exception &e)
+    {
+      [device release];
+      std::cerr << e.what() << '\n';
+      return 1;
+    }
+  }
+}
