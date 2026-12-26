@@ -1,4 +1,4 @@
-#include "building_lod.h"
+#include "building_visit.h"
 #include <atomic>
 #include <chrono>
 #include <iostream>
@@ -143,12 +143,54 @@ void CheckCache()
         "revisit did not recover or replaced equipment");
 }
 
+void CheckVisits()
+{
+  using Area = VisitArea;
+  Check(CheckPassage(Area::Entrance, 1, true, false, true) == Passage::Wait,
+        "walked through missing floor");
+  Check(CheckPassage(Area::Entrance, 0, false, false, true) == Passage::Blocked &&
+            CheckPassage(Area::Entrance, 2, true, true, true) == Passage::Blocked,
+        "entered through a closed door or failed load");
+  Lod lod;
+  for (auto area : {Area::Entrance, Area::Inside, Area::Exit})
+  {
+    // Simulate a view that would normally drop even the mid-range exterior.
+    lod.request(.01f, NeedsInterior(area));
+    lod.handoff(Lod::Parts{}.set());
+    Check(lod.active == 0 && lod.desired() == Lod::parts(0) &&
+              CheckPassage(area, lod.active, true, false, true) == Passage::Advance,
+          "released interior before exit");
+  }
+  lod.request(.01f, NeedsInterior(Area::Street));
+  Check(lod.requested == 2 && CheckPassage(Area::Bank, 2, false, false, false) == Passage::Wait,
+        "did not retire previous visit");
+
+  std::vector<WalkPoint> walk;
+  for (float time : {0.f, 1.1f, 1.55f, 1.999f, 3.f, 4.1f, 5.f})
+    walk.push_back({time, {0, 0, 1}, {0, 0, 0}, std::clamp(time - 1.1f, 0.f, .899f)});
+  walk[3].doorTime = .899f;
+  const auto route = VisitWalk(walk, {1, 2, 3, 5}, .9f, 1);
+  Check(std::ranges::count(route, Area::Entrance, &WalkPoint::area) == 2 &&
+            std::ranges::count(route, Area::Exit, &WalkPoint::area) == 2,
+        "interpolation skipped a doorway");
+  walk[4].doorTime = 0;
+  try
+  {
+    VisitWalk(walk, {1, 2, 3, 5}, .9f, 60);
+    throw std::runtime_error("accepted door closure while inside");
+  }
+  catch (const std::invalid_argument &)
+  {
+  }
+}
+
 int main()
 {
   try
   {
     CheckTransitions();
     CheckCache();
+    CheckVisits();
 
     std::vector<WalkPoint> walk    = {{0, {0, 1, 0}, {0, 2, 0}, 0},
                                       {1, {4, 1, 0}, {4, 2, 0}, 0},

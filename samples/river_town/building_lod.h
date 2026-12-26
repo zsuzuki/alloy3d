@@ -10,11 +10,26 @@
 
 namespace river_town
 {
+enum class VisitArea
+{
+  Street,
+  Entrance,
+  Inside,
+  Exit,
+  Bank
+};
+inline bool NeedsInterior(VisitArea area)
+{
+  return area == VisitArea::Entrance || area == VisitArea::Inside || area == VisitArea::Exit;
+}
+
 struct WalkPoint
 {
   float       time;
   simd_float3 eye, target;
   float       doorTime;
+  VisitArea   area  = VisitArea::Street;
+  unsigned    visit = 0;
 };
 
 // Preserve the endpoints, including a final fractional sample interval.

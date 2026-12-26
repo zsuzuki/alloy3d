@@ -2,6 +2,7 @@
 #include "render_harness.h"
 #include "equipment_binding.h"
 #include "building_stream.h"
+#include "building_visit.h"
 #include <atomic>
 #include <charconv>
 #include <iostream>
@@ -28,7 +29,7 @@ struct BuildingRun
   int      level     = -1;
   unsigned hz        = 0;
   unsigned partDelay = 0;
-  bool     stream = false, loadStats = false, settle = false;
+  bool     stream = false, loadStats = false, settle = false, visit = false;
   bool     verify = false, redraw = false, holdHalf = false, split = false;
 };
 
@@ -44,6 +45,8 @@ BuildingRun ParseBuilding(int argc, char **argv)
       run.verify = true;
     else if (flag == "--stream" && !run.stream)
       run.stream = true;
+    else if (flag == "--visit" && !run.visit)
+      run.visit = true;
     else if (flag == "--settle" && !run.settle)
       run.settle = true;
     else if (flag == "--load-stats" && !run.loadStats)
@@ -83,6 +86,8 @@ BuildingRun ParseBuilding(int argc, char **argv)
   Check(!run.stream || (run.level < 0 && !run.partDelay),
         "stream requires automatic LOD without simulated delay");
   Check(!run.settle || (run.verify && run.stream), "settle requires --stream --verify");
+  Check(!run.visit || (run.level < 0 && !run.holdHalf && !run.settle),
+        "visit requires automatic LOD and the authored door motion without --settle");
   return run;
 }
 
@@ -424,24 +429,43 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
   Check([m setAnimationName:walk[@"clip"]], "missing walk clip");
   const float            duration = [m currentAnimationDuration];
   std::vector<WalkPoint> points;
+  VisitMarkers           markers;
   for (NSDictionary *f in frames)
   {
     Check([f isKindOfClass:[NSDictionary class]], "invalid walk point");
     const float time = Number(f[@"door_time_s"]);
     Check(time >= 0 && time < duration, "invalid walk door time");
+    if (run.visit)
+    {
+      id   stop = f[@"stop"];
+      auto mark = [&](size_t &index)
+      {
+        Check(index == 0 && !points.empty(), "duplicate or misplaced visit marker");
+        index = points.size();
+      };
+      if ([stop isEqual:@"spindle.WalkOrigin"])
+        mark([f[@"leg"] isEqual:@"return"] ? markers.exit : markers.origin);
+      else if ([stop isEqual:@"door_half"])
+        mark(markers.half);
+      else if ([stop isEqual:@"door_open"])
+        mark(markers.open);
+    }
     points.push_back({Number(f[@"time_s"]),
                       Vector(f[@"eye"]),
                       Vector(f[@"target"]),
                       run.holdHalf ? duration * .5f : time});
   }
-  const auto path = Resample(points, run.hz);
-  shadow.mode     = run.redraw ? alloy3d::DirectionalShadowMode3D::WorldSpace
-                               : alloy3d::DirectionalShadowMode3D::CachedWorldSpace;
+  const auto path =
+      run.visit ? VisitWalk(points, markers, duration, run.hz) : Resample(points, run.hz);
+  shadow.mode = run.redraw ? alloy3d::DirectionalShadowMode3D::WorldSpace
+                           : alloy3d::DirectionalShadowMode3D::CachedWorldSpace;
   [h.draw setDirectionalShadow:shadow];
   struct Sample
   {
     unsigned                         level;
     unsigned                         requested;
+    Passage                          passage;
+    bool                             targetOpen, lamp;
     size_t                           readyParts, point;
     std::shared_ptr<Building::Scene> pin;
     BuildingStream::Snapshot         resources;
@@ -457,6 +481,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
   std::cout
       << "frame,time_s,door_s,lamp,level,height,triangles,level_bytes,resident_bytes,"
          "draws,shadow_draws,reused,update_ms,submit_ms,encode_ms,gpu_ms,pixel_hash,shadow_bytes";
+  if (run.visit)
+    std::cout << ",visit,area,passage,door_target_open";
   if (run.partDelay)
     std::cout << ",requested_level,sim_ready_parts";
   if (run.stream)
@@ -475,10 +501,10 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     Check(cmd.status == MTLCommandBufferStatusCompleted, "building GPU command failed");
     const auto &s     = samples[slot];
     const auto &point = path[s.point];
-    std::cout << i << ',' << point.time << ',' << point.doorTime << ',' << (point.doorTime > 0)
-              << ',' << s.level << ',' << s.height << ',' << s.triangles << ',' << s.levelBytes
-              << ',' << s.resources.bytes << ',' << s.draws << ',' << s.shadows << ',' << s.reused
-              << ',' << s.update << ',' << s.submit << ',' << s.encode << ',';
+    std::cout << i << ',' << point.time << ',' << point.doorTime << ',' << s.lamp << ',' << s.level
+              << ',' << s.height << ',' << s.triangles << ',' << s.levelBytes << ','
+              << s.resources.bytes << ',' << s.draws << ',' << s.shadows << ',' << s.reused << ','
+              << s.update << ',' << s.submit << ',' << s.encode << ',';
     if (cmd.GPUStartTime > 0 && cmd.GPUEndTime > cmd.GPUStartTime)
       std::cout << 1000 * (cmd.GPUEndTime - cmd.GPUStartTime);
     std::cout << ',';
@@ -490,6 +516,13 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       std::cout << hash;
     }
     std::cout << ',' << s.shadowBytes;
+    if (run.visit)
+    {
+      constexpr const char *areas[]   = {"street", "entrance", "inside", "exit", "bank"};
+      constexpr const char *actions[] = {"advance", "wait", "blocked"};
+      std::cout << ',' << point.visit << ',' << areas[size_t(point.area)] << ','
+                << actions[size_t(s.passage)] << ',' << s.targetOpen;
+    }
     if (run.partDelay)
       std::cout << ',' << s.requested << ',' << s.readyParts;
     if (run.stream)
@@ -530,7 +563,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       center.y += building.centerY;
       s.height          = alloy3d::ProjectedHeight3D(camera, center, building.radius);
       const auto offset = p.eye - building.origin;
-      lod.request(s.height, std::hypot(offset.x, offset.z) < 9.f);
+      lod.request(s.height, NeedsInterior(p.area) || std::hypot(offset.x, offset.z) < 9.f);
       if (run.stream)
       {
         const auto streamStart = Clock::now();
@@ -565,10 +598,24 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       if (i == 0 || path[previous.point].doorTime != p.doorTime)
       {
         // Only the authored keyframes drive state; LOD changes never reset it.
-        door = Door{};
-        door.request(p.doorTime > 0);
-        door.advance(p.doorTime, duration);
+        const bool closing = run.visit && i && path[previous.point].doorTime > p.doorTime;
+        door               = Door{closing};
+        door.request(!closing && p.doorTime > 0);
+        door.advance(closing ? duration - p.doorTime : p.doorTime, duration);
         shop.lamps.at("shop_lamp") = p.doorTime > 0;
+      }
+      s.lamp       = shop.lamps.at("shop_lamp");
+      s.targetOpen = door.targetOpen();
+      s.passage    = Passage::Advance;
+      if (run.visit)
+      {
+        Check(p.area != VisitArea::Bank || lod.requested == 2,
+              "visit endpoint does not request the far exterior");
+        const auto &c = s.resources.cache;
+        const bool  retired =
+            !run.stream || (!c.pending && c.resident == 2 && c.evicted == s.resources.released);
+        const bool open = s.targetOpen && door.fraction() * duration >= duration - .0011f;
+        s.passage       = CheckPassage(p.area, s.level, open, c.failed != 0, retired);
       }
       binding.sync(shop);
       const auto updated = Clock::now();
@@ -608,6 +655,18 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
               "incorrect building shadow invalidation");
       }
       Check([h.draw lightStats].submitted == size_t(p.doorTime > 0), "lost building lamp");
+      if (s.passage == Passage::Blocked)
+      {
+        // A failed load is terminal for this attempt, not permission to enter.
+        point = path.size();
+        continue;
+      }
+      if (s.passage == Passage::Wait)
+      {
+        if (run.stream)
+          Check(Clock::now() - waitingSince < std::chrono::seconds(10), "visit wait timed out");
+        continue;
+      }
       // Verification only. Keep rendering the same point until integration and
       // retirement complete, rather than assuming a particular worker latency.
       if (run.settle)
@@ -620,8 +679,9 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
                 "building failed to settle");
           continue;
         }
-        waitingSince = Clock::now();
       }
+      if (run.settle || (run.visit && run.stream))
+        waitingSince = Clock::now();
       ++point;
     }
   for (size_t i = framesDrawn > 3 ? framesDrawn - 3 : 0; i < framesDrawn; ++i)
@@ -1071,7 +1131,7 @@ int main(int argc, char **argv)
             "[--no-cull] [--frames N] [--capture new-directory] OR shaders town_a.json "
             "--cargo-replay OR shaders town.json --equipment-replay OR shaders town.json "
             "--building-lod directory [--level 0|1|2] [--hz N] [--verify] [--world-shadows | --split-shadows] "
-            "[--hold-half] [--part-delay N | --stream [--settle]] [--load-stats]");
+            "[--hold-half | --visit] [--part-delay N | --stream [--settle]] [--load-stats]");
       Options opt;
       if (argc == 4 && std::string_view(argv[3]) == "--cargo-replay")
         opt.replay = true;

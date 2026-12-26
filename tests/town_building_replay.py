@@ -1,6 +1,7 @@
 """Verify transitions against independent, forced-level renders with uncached shadows."""
 import csv
 from itertools import groupby
+import json
 import shutil
 from pathlib import Path
 import subprocess
@@ -100,6 +101,69 @@ def check_stream(mode, selected, fixed):
         replay('--stream', folder=folder, error='missing building GLB')
 
 
+def check_visits(selected):
+    source = root / 'building-lod'
+    walk = json.loads((source / 'walk.json').read_text())
+    frames = walk['frames']
+    indices = {p['time_s']: i for i, p in enumerate(selected)}
+    assert len(indices) == len(frames)
+    # Render independent references for the three poses at every source camera.
+    poses = [0, .45, .899]
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        for name in ['building-lod.json', 'sizes.json', 'equipment.glb', 'shell.glb',
+                     'visible.glb', 'far.glb', 'interior.glb', *[p.name for p in source.glob('*.png')]]:
+            shutil.copyfile(source / name, folder / name)
+        walk['frames'] = [dict(point, time_s=k * len(frames) + j, door_time_s=pose)
+                          for k, pose in enumerate(poses) for j, point in enumerate(frames)]
+        (folder / 'walk.json').write_text(json.dumps(walk))
+        refs = [replay('--level', str(level), '--world-shadows', folder=folder)
+                for level in range(3)]
+        (folder / 'interior.glb').unlink()
+        shutil.copyfile(source / 'walk.json', folder / 'walk.json')
+        blocked = replay('--stream', '--visit', folder=folder)
+        assert blocked[-1]['area'] == 'entrance' and blocked[-1]['passage'] == 'blocked'
+        assert blocked[-1]['failed'] == '1' and blocked[-1]['level'] != '0'
+        assert not any(r['area'] in ('inside', 'exit') for r in blocked)
+
+    def compare(rows):
+        for r in rows:
+            j = indices[r['time_s']]
+            pose = poses.index(float(r['door_s']))
+            ref = refs[int(r['level'])][pose * len(frames) + j]
+            for key in ('lamp', 'draws', 'triangles', 'level_bytes', 'pixel_hash'):
+                assert r[key] == ref[key], (r['frame'], j, pose, key)
+            if r['reused'] == '0':
+                assert r['shadow_draws'] == ref['shadow_draws']
+
+    compare(blocked)
+    for args in [('--stream',), ('--part-delay', '20')]:
+        rows = replay('--visit', *args)
+        compare(rows)
+        assert not any(r['passage'] == 'blocked' for r in rows)
+        banks = [r for r in rows if r['area'] == 'bank' and r['passage'] == 'advance']
+        assert [(r['door_s'], r['door_target_open'], r['lamp']) for r in banks] == [
+            ('0.45', '1', '1'), ('0.899', '1', '1'), ('0.45', '0', '1'), ('0', '0', '0')]
+        assert all(r['level'] == '2' for r in banks)
+        if '--stream' in args:
+            assert all(r['resident'] == '2' and r['evicted'] == r['released'] and
+                       r['live_buffers'] == rows[0]['live_buffers'] for r in banks)
+            assert int(banks[-1]['released']) > int(banks[1]['released']) > 0
+        for visit in ('1', '2'):
+            trip = [r for r in rows if r['visit'] == visit]
+            entry = [r for r in trip if r['area'] == 'entrance']
+            assert entry[-1]['passage'] == 'advance' and entry[-1]['level'] == '0'
+            assert all(r['passage'] == 'wait' and r['time_s'] == entry[-1]['time_s']
+                       and r['door_s'] == '0.899' and r['level'] != '0' for r in entry[:-1])
+            if '--part-delay' in args:
+                assert len(entry) > 1
+            indoor = [r for r in trip if r['area'] in ('inside', 'exit')]
+            assert [r['area'] for r in indoor] == ['inside'] * 3 + ['exit']
+            assert all(r['level'] == '0' and r['door_s'] == '0.899' and r['lamp'] == '1'
+                       for r in indoor)
+        assert rows[0]['pixel_hash'] == rows[-1]['pixel_hash']
+
+
 for mode in [[], ['--hold-half']]:
     selected = replay(*mode)
     split = replay(*mode, '--split-shadows')
@@ -152,3 +216,4 @@ for mode in [[], ['--hold-half']]:
         assert selected[0]['lamp'] == '0' and selected[-1]['lamp'] == '1'
         assert selected[39]['level'] == selected[43]['level'] == '0'
         assert len({selected[i]['pixel_hash'] for i in [39, 40, 41]}) == 3
+        check_visits(selected)

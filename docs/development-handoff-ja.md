@@ -1,6 +1,6 @@
 # Alloy3D 開発の引き継ぎ
 
-**Phase 5.2b の雑貨店は Step 2（GLBの非同期読み込みと解放）まで完了。次は Step 3、入口での準備待ち・退出と再訪の検証。** 初回の記録は本体 `main` の `378111e` が基準。開発方針は [AGENTS.md](../AGENTS.md)、以後の進捗は [大規模描画の開発計画](large-scene-plan-ja.md) とGit履歴を確認する。
+**Phase 5.2b の雑貨店1棟は Step 3（入口の準備待ち・退出・再訪）まで検証済み。複数棟への展開と街区HLODは未実施。** 初回の記録は本体 `main` の `378111e` が基準。開発方針は [AGENTS.md](../AGENTS.md)、以後の進捗は [大規模描画の開発計画](large-scene-plan-ja.md) とGit履歴を確認する。
 
 ## 最初の10分
 
@@ -29,7 +29,7 @@
 2. **GLBの非同期読み込みは実装済み。** [BuildingStream](../samples/river_town/building_stream.h) は雑貨店専用の [StreamingCache](../include/alloy3d/streaming_cache.h) を持つ。起動後の取り込みは1フレーム最大1件。必須の遠景と設備がなければ起動失敗、内装の読み込みが失敗しても表示は維持する。
 3. **スレッドと寿命。** ワーカーは保持したデバイスとファイルパスを使う。描画側で部材を組み立て、同じスロットのGPU完了後に古い提出リストを手放す。非同期版は他の段階のリストを常駐させない。`--verify` の弱参照で頂点・インデックスバッファが往復後に34個に戻ることを確認した。
 4. **読み込み前のLOD判定。** 遅延試験で検証した `sizes.json` の `displays.lod0.bounds_m` を使い、詳細版がそろった時点で実際の上下端と照合する。現在の軽量モデル自身の境界で再判定しない。投影高さの試験値は接近時0.30と1.00、離脱時0.85と0.26。中心から水平9m未満は詳細優先。全建物共通の仕様ではない。
-5. **次のStep 3で設備状態と通行を検証する。** 状態の識別子は配置IDと設備ID。GLB名、ポインター、クリップ番号ではない。扉は開度と動作方向、灯火は点灯状態を保持し、初期の全閉・消灯は初回のみ。再読み込み時は操作先を解決し直す。入口で必要な床・壁・設備が間に合わなければ進入を待ち、入室中や出口で必要な部材は外さない。描画省略を通行許可にしない。現在の経路は撮影用で、実行時の衝突判定やディスクへのセーブは未実装。
+5. **Step 3は専用経路で検証済み。** `--visit` は [building_visit.h](../samples/river_town/building_visit.h) を使い、扉の開閉途中と全開で離脱・再訪し、2回入退店する。 状態の識別子は配置IDと設備ID。GLB名、ポインター、クリップ番号ではない。扉は開度と動作方向、灯火は点灯状態を保持し、初期の全閉・消灯は初回のみ。再読み込み時は操作先を解決し直す。入口で必要な床・壁・設備が間に合わなければ進入を待ち、入室中や出口で必要な部材は外さない。描画省略を通行許可にしない。現在の経路は撮影用で、実行時の衝突判定やディスクへのセーブは未実装。
 
 ### 完了の判断基準
 
@@ -92,6 +92,9 @@ town --equipment-replay > "$out/equipment.csv"
 walk --verify > "$out/walk.csv"
 walk --hold-half --verify > "$out/half.csv"
 walk --stream --verify > "$out/stream-check.csv"
+walk --stream --verify --settle > "$out/settled.csv"
+walk --visit --part-delay 20 --verify > "$out/visit-delay.csv"
+walk --visit --stream --verify > "$out/visit.csv"
 walk --hz 60 --load-stats > "$out/preload.csv"
 walk --hz 60 --stream > "$out/stream.csv"
 walk --hz 60 --verify --world-shadows > "$out/reference.csv"
@@ -160,7 +163,7 @@ walk --hz 60 --level 0 > "$out/fixed2.csv"
 
 次の順序は、性能の支配要因と制作側の進捗に応じて見直す。
 
-1. 雑貨店の入退店と再訪を検証後、制作側の部材がそろえば `shop_house_02`（`baker`、`lane`）、`shop_house_03`（`herbs`）、`warehouse_01`（`wharf`、`east_store`）へ拡大する。大量配置の合成試験は本体側で生成し、実景と区別する。
+1. 制作側の部材がそろい、複数棟へ展開する際は、ワーカーを棟ごとに増やさず、処理数に上限のある共通の読み込みキューを検討する。1棟の切替で街区全体の描画リストを作り直さず、元の配置順でその棟の範囲だけを差し替える。候補は `shop_house_02`（`baker`、`lane`）、`shop_house_03`（`herbs`）、`warehouse_01`（`wharf`、`east_store`）。大量配置の合成試験は本体側で生成し、実景と区別する。
 2. 街区HLODは静的な外観だけを集約する。入室可能な建物を基本とし、橋・路地・開口を残す。扉・灯火・水面・可動荷物を焼き込まない。集約対象の配置IDを記録し、個別表示と同時に描かない。[場面の設計](large-scene-samples-ja.md)・[資産の分担](river-town-assets-ja.md)
 3. 実景でのGPU選別、区画単位の永続配置更新、テクスチャ常駐管理を測定する。影の分離は負荷条件が変わったときに再評価する。
 4. Phase 6の室内外の可視判定・Hi-Zは未実施。Apple GPUでの深度保存・追加パスの費用を含め、通常・逆深度、MSAA、開口、急旋回、遮蔽物の消失を検証する。不確かな場合は描画する。
