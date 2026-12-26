@@ -106,7 +106,7 @@ if(ALLOY3D_BUILD_MODEL_BENCH)
   add_dependencies(alloy3d_instance_bench shaders)
 
   add_executable(alloy3d_town_bench samples/river_town/bench.mm)
-  target_include_directories(alloy3d_town_bench PRIVATE functions/internal tests)
+  target_include_directories(alloy3d_town_bench PRIVATE functions/internal tests shaders)
   target_link_libraries(alloy3d_town_bench PRIVATE Alloy3D::application)
   add_dependencies(alloy3d_town_bench shaders)
 endif()

@@ -90,6 +90,25 @@ private:
     };
   }
 
+  void track(MetalModel *model, Generation *generation)
+  {
+    for (ModelPart *mesh in model.parts)
+    {
+      if (buffers_)
+      {
+        [buffers_ addObject:mesh.vertexBuffer];
+        [buffers_ addObject:mesh.indexBuffer];
+      }
+      for (const auto &r : [mesh resourceFootprints])
+      {
+        if (generation)
+          generation->resources.push_back(r);
+        if (!references_[r.identity]++)
+          bytes_ += r.bytes;
+      }
+    }
+  }
+
 public:
   struct Snapshot
   {
@@ -131,6 +150,10 @@ public:
   }
   size_t requestedCount() const { return requests_.count(); }
 
+  // The block owns this model for the entire run. Its textures can also
+  // belong to transient generations. Do not count it as a cache entry.
+  void trackPermanent(MetalModel *model) { track(model, nullptr); }
+
   void update()
   {
     requests_.updateCache(cache_);
@@ -164,20 +187,7 @@ public:
         {
           auto &part = live_.emplace_back();
           part.model = model;
-          for (ModelPart *mesh in model.get().parts)
-          {
-            if (buffers_)
-            {
-              [buffers_ addObject:mesh.vertexBuffer];
-              [buffers_ addObject:mesh.indexBuffer];
-            }
-            for (const auto &r : [mesh resourceFootprints])
-            {
-              part.resources.push_back(r);
-              if (!references_[r.identity]++)
-                bytes_ += r.bytes;
-            }
-          }
+          track(model.get(), &part);
         }
     for (size_t asset = 0; asset < previous_.size(); ++asset)
       previous_[asset] = ready(asset);

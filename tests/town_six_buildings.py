@@ -27,10 +27,11 @@ levels = {a: json.loads((d / 'building-lod.json').read_text())['levels'] for a, 
 sizes = {a: json.loads((d / 'sizes.json').read_text())['displays'] for a, d in folders.items()}
 
 
-def replay(*args, overrides=None, error=None):
-    cmd = [exe, shaders, root / 'assets/town.json', '--building-lod', folders['shop_house_01']]
+def replay(*args, overrides=None, error=None, manifest=root / 'assets/town.json'):
+    sources = dict(folders, **(overrides or {}))
+    cmd = [exe, shaders, manifest, '--building-lod', sources['shop_house_01']]
     for asset in extra:
-        cmd.extend(['--add-lod', asset, (overrides or {}).get(asset, folders[asset])])
+        cmd.extend(['--add-lod', asset, sources[asset]])
     result = subprocess.run([*cmd, '--verify', *args], capture_output=True, text=True)
     if result.returncode == 77:
         sys.exit(77)
@@ -76,11 +77,13 @@ def compare(rows, refs):
             assert row['shadow_draws'] == ref['shadow_draws']
 
 
-def compare_observed(rows, trace):
+def compare_observed(rows, trace, overrides=None):
     # Re-render the exact active levels from intact files with uncached shadows.
     trace.write_text(''.join(f"{r['sample']} {r['building_levels']}\n" for r in rows))
     flags = ['--visit'] if 'visit' in rows[0] else []
-    compare(rows, replay(*flags, '--world-shadows', '--lod-reference', trace))
+    if 'hlod' in rows[0]:
+        flags.append('--hlod')
+    compare(rows, replay(*flags, '--world-shadows', '--lod-reference', trace, overrides=overrides))
 
 
 def settled(rows):
@@ -216,3 +219,113 @@ with tempfile.TemporaryDirectory() as tmp:
                         assert active != '0'
                     else:
                         assert active == requested
+
+
+def check_block(rows, refs):
+    for r in rows:
+        ref = refs[int(r['sample'])]
+        assert r['hlod_members'].split('|') == ids and r['hlod_parts'] == '13'
+        assert int(r['hlod_bytes']) > 0
+        assert int(r['hlod']) == (r['building_levels'] == '222222')
+        if r['building_levels'] == ref['building_levels']:
+            assert r['building_triangles'] == ref['building_triangles']
+            if r['hlod'] == '0':
+                assert r['draws'] == ref['draws'] and r['pixel_hash'] == ref['pixel_hash']
+            else:
+                assert int(r['draws']) < int(ref['draws'])
+
+
+def image_difference(original, grouped):
+    # World-space baking changes floating-point rounding at some shared edges.
+    # Skip equal chunks to keep the readback test independent of NumPy.
+    a, b = original.read_bytes(), grouped.read_bytes()
+    assert len(a) == len(b) == 1440 * 900 * 4
+    changed = total = maximum = 0
+    for start in range(0, len(a), 4096):
+        if a[start:start+4096] == b[start:start+4096]:
+            continue
+        for i in range(start, min(start+4096, len(a)), 4):
+            if a[i:i+4] != b[i:i+4]:
+                differences = [abs(x-y) for x, y in zip(a[i:i+4], b[i:i+4])]
+                changed += 1
+                total += sum(differences)
+                maximum = max(maximum, max(differences))
+    return changed, total, maximum
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    directory = Path(tmp)
+    trace = directory / 'trace.txt'
+    plain = replay('--bank', '--capture', directory / 'plain')
+    grouped = replay('--bank', '--hlod', '--capture', directory / 'grouped')
+    compare(plain, far)
+    check_block(grouped, plain)
+    assert len(grouped) == len(plain)
+    assert grouped[0]['shadow_draws'] == '192' and plain[0]['shadow_draws'] == '223'
+    assert all(int(a['draws']) - int(b['draws']) == 31 and
+               int(b['resident_bytes']) - int(a['resident_bytes']) == int(b['hlod_bytes'])
+               for a, b in zip(plain, grouped))
+    for i in range(len(plain)):
+        name = f'{i}.bgra'
+        changed, total, maximum = image_difference(directory / 'plain' / name,
+                                                   directory / 'grouped' / name)
+        # v1, 1440x900, 2x MSAA. At most 0.05% changed pixels per view.
+        assert changed <= 648 and total <= 32400 and maximum <= 128, (i, changed, total, maximum)
+
+    # Both passes must switch together, even during asynchronous transitions.
+    for flags, refs in [((), reference), (('--visit',), visits)]:
+        stable = replay(*flags, '--hlod')
+        assert len(stable) == len(refs)
+        check_block(stable, refs)
+        rows = replay(*flags, '--hlod', '--stream')
+        check_stream(rows, refs)
+        check_block(rows, refs)
+        compare_observed(rows, trace)
+        assert {r['hlod'] for r in rows} == {'0', '1'}
+        assert all(r['failed'] == '0' for r in rows)
+        if flags:
+            check_visits(rows)
+            assert int(rows[-1]['live_buffers']) == int(bank[0]['live_buffers']) + 26
+            assert int(rows[-1]['resident_bytes']) == int(bank[0]['resident_bytes']) + int(rows[-1]['hlod_bytes'])
+
+    # Jump directly from the bank to the entrance, then retreat and repeat.
+    # Free running may cancel requests. Settling forces both complete handoffs.
+    spindle = directory / 'spindle'
+    spindle.mkdir()
+    source = folders['shop_house_01']
+    for f in source.iterdir():
+        if f.suffix in ('.glb', '.png', '.json') and f.name != 'walk.json':
+            (spindle / f.name).symlink_to(f.resolve())
+    walk = json.loads((source / 'walk.json').read_text())
+    near = next(f for f in walk['frames'] if f.get('stop') == 'spindle.WalkOrigin')
+    distant = dict(walk['frames'][0], eye=[-40, 1.755, 0])
+    walk['frames'] = [dict(f, time_s=i, door_time_s=0) for i, f in
+                      enumerate([distant, near, distant, near, distant])]
+    (spindle / 'walk.json').write_text(json.dumps(walk))
+    overrides = {'shop_house_01': spindle}
+    abrupt = replay('--hlod', '--world-shadows', overrides=overrides)
+    assert [r['hlod'] for r in abrupt] == list('10101')
+    for mode in [(), ('--settle',)]:
+        rows = replay('--hlod', '--stream', *mode, overrides=overrides)
+        check_stream(rows, abrupt)
+        assert all(int(r['hlod']) == (r['building_levels'] == '222222') for r in rows)
+        compare_observed(rows, trace, overrides)
+        if mode:
+            compare(settled(rows), abrupt)
+            assert rows[-1]['live_buffers'] == rows[0]['live_buffers']
+            assert rows[-1]['resident_bytes'] == rows[0]['resident_bytes']
+
+    # Different shadow policies cannot share a single caster. Use a private
+    # manifest, leaving the production directory and its baseline untouched.
+    assets_dir = directory / 'assets'
+    assets_dir.mkdir()
+    for f in (root / 'assets').iterdir():
+        if f.name != 'town.json' and f.suffix in ('.glb', '.png'):
+            (assets_dir / f.name).symlink_to(f.resolve())
+    manifest = assets_dir / 'town.json'
+    modified = json.loads((root / 'assets/town.json').read_text())
+    next(p for p in modified['placements'] if p['id'] == 'wharf')['shadow'] = False
+    manifest.write_text(json.dumps(modified))
+    fallback = replay('--bank', '--hlod', manifest=manifest)
+    assert all(r['hlod'] == r['hlod_parts'] == r['hlod_bytes'] == '0' for r in fallback)
+    compare(fallback, replay('--bank', '--world-shadows', manifest=manifest))

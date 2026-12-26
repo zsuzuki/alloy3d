@@ -65,6 +65,19 @@ struct ResourceFootprint
 
 @end
 
+struct RigidVertex3D;
+namespace alloy3d::metal
+{
+// Borrowed only during construction. Positions and normals are already
+// transformed. Keep the source material and textures, not its geometry or pose.
+struct StaticMesh
+{
+  ModelPart *_Nonnull material;
+  std::span<const RigidVertex3D> vertices;
+  std::span<const uint16_t>      indices;
+};
+} // namespace alloy3d::metal
+
 @interface MetalModel : NSObject
 
 @property(readonly) BOOL loaded;
@@ -77,6 +90,7 @@ struct ResourceFootprint
 @property(readonly) NSArray<ModelPart *> *_Nonnull parts;
 
 - (nonnull instancetype)initWithFile:(nonnull NSString *)fname device:(nonnull id<MTLDevice>)device;
++ (nullable MetalModel *)newStaticModel:(std::span<const alloy3d::metal::StaticMesh>)meshes;
 - (nonnull MetalModel *)newInstance;
 - (BOOL)getBounds:(nonnull alloy3d::Bounds3D *)bounds;
 // Diagnostic identity for immutable node/skin/clip data (not a public API).

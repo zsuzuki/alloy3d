@@ -378,6 +378,14 @@ add_executable(alloy3d_town_building town_building.cpp)
 target_include_directories(alloy3d_town_building PRIVATE ../samples/river_town ../include)
 add_test(NAME town_building COMMAND alloy3d_town_building)
 
+add_executable(alloy3d_town_hlod town_hlod.mm)
+target_include_directories(alloy3d_town_hlod PRIVATE ../functions/internal ../samples/river_town ../shaders)
+target_link_libraries(alloy3d_town_hlod PRIVATE Alloy3D::application)
+add_dependencies(alloy3d_town_hlod shaders)
+add_test(NAME town_hlod COMMAND alloy3d_town_hlod
+  ${CMAKE_BINARY_DIR}/shaders/shaders.metallib ${CMAKE_SOURCE_DIR}/assets/tests/materials)
+set_tests_properties(town_hlod PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77)
+
 add_executable(alloy3d_town_equipment town_equipment.cpp)
 target_include_directories(alloy3d_town_equipment PRIVATE ../samples/river_town)
 add_test(NAME town_equipment COMMAND alloy3d_town_equipment)

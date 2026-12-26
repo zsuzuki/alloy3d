@@ -7,7 +7,8 @@ from pathlib import Path
 from statistics import median
 import subprocess
 
-MODES = {'detail': ['--level', '0'], 'preload': [], 'stream': ['--stream']}
+MODES = {'detail': ['--level', '0'], 'preload': [], 'stream': ['--stream'],
+         'preload-hlod': ['--hlod'], 'stream-hlod': ['--stream', '--hlod']}
 ROUTES = {'walk': [], 'bank': ['--bank']}
 WARMUP = 60
 
@@ -33,9 +34,17 @@ def report(writer, route, mode, runs):
                          ('total_shadow_draws', lambda r: int(r['shadow_draws'])),
                          ('shadow_updates', lambda r: r['reused'] == '0')]:
         writer.writerow([route, mode, label, *distribution(sum(map(count, run)) for run in runs)])
-    if mode == 'stream':
+    if '--stream' in MODES[mode]:
         lag = [sum(r['requested_levels'] != r['building_levels'] for r in run) for run in runs]
         writer.writerow([route, mode, 'lag_frames', *distribution(lag)])
+    if '--hlod' in MODES[mode]:
+        record('hlod_bytes', first, 'hlod_bytes')
+        counts = [sum(r['hlod'] == '1' for r in run) for run in runs]
+        writer.writerow([route, mode, 'hlod_frames', *distribution(counts)])
+    # Compare entry/exit cost against the same all-far boundary without HLOD.
+    boundary = [r for run in runs for prev, r in zip(run, run[1:])
+                if (prev['building_levels'] == '222222') != (r['building_levels'] == '222222')]
+    record('boundary_interval_ms', boundary, 'commit_interval_ms')
     if route == 'visit':
         for area in ('entrance', 'bank'):
             waits = [sum(r['area'] == area and r['passage'] == 'wait' for r in run) for run in runs]
@@ -46,7 +55,7 @@ def report(writer, route, mode, runs):
                   'draws', 'shadow_draws', 'building_triangles', 'resident_bytes'):
         record(field, rows, field)
     record('switch_interval_ms', changes, 'commit_interval_ms')
-    if mode == 'stream':
+    if '--stream' in MODES[mode]:
         record('stream_ms', rows, 'stream_ms')
         record('switch_stream_ms', changes, 'stream_ms')
         record('resident', rows, 'resident')
@@ -60,10 +69,14 @@ def main():
     parser.add_argument('town', type=Path, help='River Town build directory with all four LOD sets')
     parser.add_argument('out', type=Path, help='new directory for raw measurements and summary.csv')
     parser.add_argument('--visit', action='store_true', help='compare two laps through all six buildings')
+    parser.add_argument('--hlod', action='store_true', help='compare individual and grouped far exteriors')
     args = parser.parse_args()
     routes = {'visit': ['--visit']} if args.visit else ROUTES
     orders = ([('preload', 'stream'), ('stream', 'preload')] if args.visit else
               [('detail', 'preload', 'stream'), ('preload', 'stream', 'detail')])
+    if args.hlod:
+        orders = [('preload', 'preload-hlod', 'stream', 'stream-hlod'),
+                  ('stream-hlod', 'stream', 'preload-hlod', 'preload')]
     cmd = [args.build / 'alloy3d_town_bench', args.build / 'shaders/shaders.metallib',
            args.town / 'assets/town.json', '--building-lod', args.town / 'building-lod',
            '--hz', '60', '--load-stats']
@@ -104,6 +117,10 @@ def main():
                             r['pixel_hash'] or r.get('failed', '0') != '0' or
                             len(r['building_levels']) != 6 for r in rows):
                         raise ValueError(f'invalid timing run: {path}')
+                    if '--hlod' in MODES[mode] and any(
+                            not int(r['hlod_parts']) or
+                            int(r['hlod']) != (r['building_levels'] == '222222') for r in rows):
+                        raise ValueError(f'inactive or mistimed HLOD: {path}')
                     if route == 'bank' and mode != 'detail' and any(
                             r['building_levels'] != '222222' for r in rows):
                         raise ValueError(f'not all six buildings stayed at LOD 2: {path}')

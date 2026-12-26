@@ -3,6 +3,7 @@
 #include "equipment_binding.h"
 #include "building_stream.h"
 #include "building_visit.h"
+#include "block_hlod.h"
 #include <atomic>
 #include <charconv>
 #include <iostream>
@@ -25,12 +26,12 @@ struct Placement
 
 struct BuildingRun
 {
-  Path                        folder, reference;
+  Path                        folder, reference, capture;
   std::map<std::string, Path> additions;
   int                         level     = -1;
   unsigned                    hz        = 0;
   unsigned                    partDelay = 0;
-  bool                        bank      = false;
+  bool                        bank = false, hlod = false;
   bool                        stream = false, loadStats = false, settle = false, visit = false;
   bool                        verify = false, redraw = false, holdHalf = false, split = false;
 };
@@ -51,6 +52,13 @@ BuildingRun ParseBuilding(int argc, char **argv)
       Path        root  = argv[++i];
       Check(!asset.empty() && !root.empty() && run.additions.emplace(asset, root).second,
             "expected unique additional asset and directory");
+    }
+    else if (flag == "--hlod" && !run.hlod)
+      run.hlod = true;
+    else if (flag == "--capture" && run.capture.empty() && i + 1 < argc)
+    {
+      run.capture = argv[++i];
+      Check(!run.capture.empty(), "empty capture directory");
     }
     else if (flag == "--bank" && !run.bank)
       run.bank = true;
@@ -99,6 +107,12 @@ BuildingRun ParseBuilding(int argc, char **argv)
     else
       throw std::invalid_argument("invalid building option");
   }
+  const bool fullBlock = run.additions.size() == 3 && run.additions.contains("shop_house_02") &&
+                         run.additions.contains("shop_house_03") &&
+                         run.additions.contains("warehouse_01");
+  Check(!run.hlod || fullBlock, "block HLOD requires all four v1 building assets");
+  Check(run.capture.empty() || (run.verify && !run.hz && !run.settle && !run.stream),
+        "building captures require --verify and unresampled preload");
   Check(!run.bank || (!run.visit && !run.holdHalf),
         "bank walk requires closed doors without visits");
   Check(!run.partDelay || run.level < 0, "part delay requires automatic LOD");
@@ -107,11 +121,8 @@ BuildingRun ParseBuilding(int argc, char **argv)
   Check(!run.settle || (run.verify && run.stream), "settle requires --stream --verify");
   Check(!run.visit || (run.level < 0 && !run.holdHalf && (!run.settle || !run.additions.empty())),
         "visit requires automatic LOD and door motion, settle only on multi-building visits");
-  Check(!run.visit || run.additions.empty() ||
-            (run.additions.contains("shop_house_02") &&
-             (run.additions.size() == 1 ||
-              (run.additions.size() == 3 && run.additions.contains("shop_house_03") &&
-               run.additions.contains("warehouse_01")))),
+  Check(!run.visit || run.additions.empty() || fullBlock ||
+            (run.additions.size() == 1 && run.additions.contains("shop_house_02")),
         "expected the three-shop or six-building visit route");
   Check(run.additions.empty() || (!run.split && !run.partDelay),
         "additional buildings cannot use split shadows or simulated delay");
@@ -527,6 +538,10 @@ struct BuildingBlock
   std::array<std::vector<Building::Scene>, 3> retired;
   size_t                                      spindle = SIZE_MAX, residentBytes = 0, lights = 0;
 
+  Placement   hlod{};
+  std::string members;
+  size_t      hlodBytes = 0;
+
   BuildingBlock(Harness &h, NSDictionary *town, const Building::Scene &base, const BuildingRun &run,
                 river_town::EquipmentState &state)
   {
@@ -586,6 +601,51 @@ struct BuildingBlock
       }
     }
     Check(spindle < buildings.size(), "missing spindle");
+    if (run.hlod)
+      @autoreleasepool
+      {
+        prepareBlock(items, resident);
+      }
+  }
+
+  void prepareBlock(NSArray *items, std::set<void *> &resident)
+  {
+    if (buildings.size() != river_town::Shops.size())
+      return;
+    std::vector<river_town::Exterior> inputs;
+    std::string                       ids;
+    for (const auto &b : buildings)
+    {
+      auto        id    = river_town::Name(items[b.index][@"id"]);
+      const auto &scene = b.scenes[2];
+      if (!b.placement.shadow || scene.size() != 2 || scene.back().model != b.equipment ||
+          std::ranges::none_of(river_town::Shops, [&](const auto &stop) { return id == stop.id; }))
+        return;
+      // Do not move glass past another transparent submission in a depth tie.
+      if (b.index != buildings.front().index + inputs.size())
+        return;
+      for (ModelPart *part in b.equipment.get().parts)
+        if (part.alphaMode == 2)
+          return;
+      const auto &t = b.placement.transform;
+      inputs.push_back({scene.front().model.get(), t.position, t.rotation.y});
+      if (!ids.empty())
+        ids += '|';
+      ids += id;
+    }
+    hlod = {river_town::BuildBlock(inputs), {}, true};
+    if (!hlod.model)
+      return;
+    members           = std::move(ids);
+    const auto before = stream ? stream->snapshot().bytes : residentBytes;
+    if (stream)
+      stream->trackPermanent(hlod.model.get());
+    else
+      for (ModelPart *part in hlod.model.get().parts)
+        for (auto resource : [part resourceFootprints])
+          if (resident.insert(resource.identity).second)
+            residentBytes += resource.bytes;
+    hlodBytes = (stream ? stream->snapshot().bytes : residentBytes) - before;
   }
 
   size_t update(size_t frame)
@@ -636,7 +696,7 @@ struct BuildingBlock
     return river_town::CheckPassage(area, shop.lod.active, open, failed, retired);
   }
 
-  void submit(Harness &h, std::span<const Placement> base) const
+  void submit(Harness &h, std::span<const Placement> base, bool grouped) const
   {
     for (const auto &b : buildings)
     {
@@ -650,7 +710,15 @@ struct BuildingBlock
     for (const auto &b : buildings)
     {
       Submit(h, base.subspan(start, b.index - start));
-      Submit(h, b.scenes[b.lod.active]);
+      const auto &scene = b.scenes[b.lod.active];
+      if (grouped)
+      {
+        if (&b == &buildings.front())
+          Submit(h, {&hlod, 1});
+        Submit(h, {&scene.back(), 1}); // Keep this placement's equipment.
+      }
+      else
+        Submit(h, scene);
       start = b.index + 1;
     }
     Submit(h, base.subspan(start));
@@ -738,6 +806,10 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
   auto                                &spindle = state.at("spindle");
   const auto                           begin   = Clock::now();
   BuildingBlock                        block(h, town, base, run, state);
+  if (!run.capture.empty())
+    Check(std::filesystem::create_directory(run.capture), "snapshot directory already exists");
+  if (run.hlod && !block.hlod.model)
+    std::cerr << "incompatible HLOD inputs, using individual buildings\n";
   const bool                           multiple = block.buildings.size() > 1;
   const bool                           tour     = run.visit && multiple;
   const bool                           allBuildings = tour && run.additions.size() == 3;
@@ -839,6 +911,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     size_t                          readyParts, point;
     std::string                     levels, requests;
     size_t                          buildingTriangles;
+    bool                            grouped;
     size_t                          rebuilt;
     BuildingStream::Snapshot        resources;
     size_t                          triangles, levelBytes;
@@ -871,6 +944,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     if (run.stream)
       std::cout << ",requested_levels";
   }
+  if (run.hlod)
+    std::cout << ",hlod,hlod_parts,hlod_bytes,hlod_members";
   if (run.loadStats || run.stream)
     std::cout << ",init_ms,first_frame_ms,commit_interval_ms";
   std::cout << '\n';
@@ -892,7 +967,16 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     if (run.verify)
     {
       uint64_t hash = 14695981039346656037ULL;
-      for (auto pixel : h.Read(slot))
+      const auto pixels = h.Read(slot);
+      if (!run.capture.empty())
+      {
+        std::ofstream image(run.capture / (std::to_string(i) + ".bgra"), std::ios::binary);
+        image.write(reinterpret_cast<const char *>(pixels.data()),
+                    pixels.size() * sizeof(uint32_t));
+        image.close();
+        Check(bool(image), "cannot write building snapshot");
+      }
+      for (auto pixel : pixels)
         hash = (hash ^ pixel) * 1099511628211ULL;
       std::cout << hash;
     }
@@ -932,6 +1016,9 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       if (run.stream)
         std::cout << ',' << s.requests;
     }
+    if (run.hlod)
+      std::cout << ',' << s.grouped << ',' << block.hlod.model.get().parts.count << ','
+                << block.hlodBytes << ',' << block.members;
     if (run.loadStats || run.stream)
     {
       if (i == 0)
@@ -1001,6 +1088,11 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
             s.requests.push_back(char('0' + b.lod.requested));
         }
       }
+      // Follow the displayed levels, including asynchronous waits. This
+      // changes the shadow casters only on an existing LOD transition.
+      s.grouped =
+          block.hlod.model &&
+          std::ranges::all_of(block.buildings, [](const Building &b) { return b.lod.active == 2; });
       s.level      = lod.active;
       s.triangles  = building.triangles[s.level];
       s.levelBytes = building.levelBytes[s.level];
@@ -1026,7 +1118,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
             VerifyEquipment(stops[k]->equipment.get(), stops[k]->state, closed[k]);
         }
       const auto updated = Clock::now();
-      block.submit(h, base);
+      block.submit(h, base, s.grouped);
       if (run.split)
         [h.draw setDynamicShadowModel:m];
       const auto queued = Clock::now();
@@ -1516,7 +1608,8 @@ int main(int argc, char **argv)
             "--cargo-replay OR shaders town.json --equipment-replay OR shaders town.json "
             "--building-lod directory [--add-lod asset directory] [--level 0|1|2] [--hz N] "
             "[--verify] [--world-shadows | --split-shadows] "
-            "[--hold-half | --bank | --visit] [--lod-reference file] [--part-delay N | --stream "
+            "[--hold-half | --bank | --visit] [--hlod] [--capture directory] "
+            "[--lod-reference file] [--part-delay N | --stream "
             "[--settle]] [--load-stats]");
       Options opt;
       if (argc == 4 && std::string_view(argv[3]) == "--cargo-replay")

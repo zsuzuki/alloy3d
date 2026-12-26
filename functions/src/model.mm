@@ -1668,6 +1668,43 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
   }
 }
 
+- (nullable ModelPart *)newStaticPart:(const alloy3d::metal::StaticMesh &)mesh
+{
+  if (mesh.vertices.empty() || mesh.indices.empty() || mesh.indices.size() % 3 ||
+      mesh.vertices.size() > UINT16_MAX || rigidVertexStride_ != sizeof(RigidVertex3D) ||
+      !self.hasIdentityTransform || morph_ || normalTexture_)
+    return nil;
+  auto bounds = std::make_shared<std::vector<alloy3d::Bounds3D>>(1);
+  for (auto index : mesh.indices)
+    if (index >= mesh.vertices.size())
+      return nil;
+  for (const auto &v : mesh.vertices)
+    bounds->front().include(simd_float3{v.position[0], v.position[1], v.position[2]});
+
+  // Share all material state through the regular instance path. The copy has
+  // a fresh shadow revision, no cached footprints and no allocated pose pages.
+  auto part = [self newInstance];
+  [part->vertexBuffer_ release];
+  [part->indexBuffer_ release];
+  part->vertexBuffer_ = [device_ newBufferWithBytes:mesh.vertices.data()
+                                             length:mesh.vertices.size_bytes()
+                                            options:MTLResourceStorageModeShared];
+  part->indexBuffer_  = [device_ newBufferWithBytes:mesh.indices.data()
+                                             length:mesh.indices.size_bytes()
+                                            options:MTLResourceStorageModeShared];
+  if (!part->vertexBuffer_ || !part->indexBuffer_)
+  {
+    [part release];
+    return nil;
+  }
+  part->nodeIndex_       = NoIndex;
+  part->indexType_       = MTLIndexTypeUInt16;
+  part->indexCount_      = mesh.indices.size();
+  part->influenceBounds_ = std::move(bounds);
+  part->sortCenterDirty_ = true;
+  return part;
+}
+
 - (void)dealloc
 {
   [device_ release];
@@ -2069,6 +2106,27 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
     return false;
   lightMultipliers_[index] = value;
   return true;
+}
+
++ (nullable MetalModel *)newStaticModel:(std::span<const alloy3d::metal::StaticMesh>)meshes
+{
+  if (meshes.empty())
+    return nil;
+  auto asset = std::make_shared<ModelAssetData>();
+  auto parts = [NSMutableArray arrayWithCapacity:meshes.size()];
+  for (const auto &mesh : meshes)
+  {
+    auto part = [mesh.material newStaticPart:mesh];
+    if (!part)
+      return nil;
+    [parts addObject:part];
+    [part release];
+  }
+  auto model     = [[MetalModel alloc] init];
+  model->asset_  = std::move(asset);
+  model->parts_  = [parts copy];
+  model->loaded_ = YES;
+  return model;
 }
 
 - (MetalModel *)newInstance
