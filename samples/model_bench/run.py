@@ -15,30 +15,48 @@ from tempfile import TemporaryDirectory
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def grid(path, side, shuffle=False):
+def grid(path, side, layout='regular'):
     # 256**2 is the last grid that can use 16-bit relative indices.
     # Leave normals out to exercise normal generation on the GLB path.
-    binary = bytearray()
-    for y in range(side):
-        for x in range(side):
-            binary += struct.pack('<3f', x, y, 0)
-    offset = len(binary)
-    for y in range(side - 1):
-        for x in range(side - 1):
-            i = y * side + x
-            binary += struct.pack('<6I', i, i+1, i+side, i+side, i+1, i+side+1)
-    if shuffle:
-        faces = [binary[i:i+12] for i in range(offset, len(binary), 12)]
-        random.Random(17).shuffle(faces)
-        binary[offset:] = b''.join(faces)
+    parts = 2 if layout == 'interleaved' else 1
+    count = side**2 * parts
+    slots = list(range(count))
+    if layout == 'scattered':
+        random.Random(31).shuffle(slots)
+    binary = bytearray(count * 12)
+    for i, slot in enumerate(slots):
+        point, part = divmod(i, parts)
+        y, x = divmod(point, side)
+        struct.pack_into('<3f', binary, slot * 12, x + part * side, y, 0)
+
+    views = [dict(buffer=0, byteLength=len(binary))]
+    accessors = [dict(bufferView=0, count=count, type='VEC3', componentType=5126,
+                      min=[0, 0, 0], max=[side*parts-1, side-1, 0])]
+    primitives = []
+    for part in range(parts):
+        offset = len(binary)
+        indices = slots[part::parts]
+        for y in range(side - 1):
+            for x in range(side - 1):
+                i = y * side + x
+                a, b = indices[i], indices[i+1]
+                c, d = indices[i+side], indices[i+side+1]
+                binary += struct.pack('<6I', a, b, c, c, b, d)
+        if layout == 'shuffled':
+            faces = [binary[i:i+12] for i in range(offset, len(binary), 12)]
+            random.Random(17).shuffle(faces)
+            binary[offset:] = b''.join(faces)
+        views.append(dict(buffer=0, byteOffset=offset, byteLength=len(binary)-offset))
+        accessors.append(dict(bufferView=part+1, count=6*(side-1)**2,
+                              type='SCALAR', componentType=5125))
+        primitives.append(dict(attributes=dict(POSITION=0), indices=part+1))
     doc = dict(asset=dict(version='2.0'), scene=0, scenes=[dict(nodes=[0])], nodes=[dict(mesh=0)],
-               meshes=[dict(primitives=[dict(attributes=dict(POSITION=0), indices=1)])],
-               accessors=[dict(bufferView=0, count=side**2, type='VEC3', componentType=5126,
-                               min=[0, 0, 0], max=[side-1, side-1, 0]),
-                          dict(bufferView=1, count=6*(side-1)**2, type='SCALAR', componentType=5125)],
-               bufferViews=[dict(buffer=0, byteLength=offset),
-                            dict(buffer=0, byteOffset=offset, byteLength=len(binary)-offset)],
+               meshes=[dict(primitives=primitives)], accessors=accessors, bufferViews=views,
                buffers=[dict(byteLength=len(binary))])
+    if parts == 2:
+        doc['materials'] = [{}, dict(pbrMetallicRoughness=dict(baseColorFactor=[.25, .5, 1, 1]))]
+        for i, primitive in enumerate(primitives):
+            primitive['material'] = i
     meta = json.dumps(doc, separators=(',', ':')).encode()
     meta += b' ' * (-len(meta) % 4)
     path.write_bytes(struct.pack('<4sIII4s', b'glTF', 2, 28+len(meta)+len(binary), len(meta), b'JSON')
@@ -65,9 +83,12 @@ def pixel_diff(a, b):
     return changed, peak
 
 
-def compare_vertices(build, src, folder, repeat, layers):
-    variants = [('standard', []), ('shared', ['--share-vertices']),
-                ('ordered', ['--share-vertices', '--optimize-vertex-cache'])]
+def compare_vertices(build, src, folder, repeat, layers, fetch_only):
+    variants = [('standard', [])]
+    if not fetch_only:
+        variants += [('shared', ['--share-vertices']),
+                     ('ordered', ['--share-vertices', '--optimize-vertex-cache'])]
+    variants.append(('fetched', variants[-1][1] + ['--optimize-vertex-fetch']))
     env = os.environ.copy()
     env.pop('ALLOY3D_MODEL_CACHE_DIR', None)
     images = {}
@@ -139,6 +160,8 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--compare-vertices', action='store_true',
                        help='measure optional A3M vertex processing and report pixel differences')
+    group.add_argument('--compare-fetch', action='store_true',
+                       help='compare standard A3M with just vertex fetch optimization')
     group.add_argument('--save-reference', type=Path, help='write one new BGRA image per input')
     group.add_argument('--check-reference', type=Path, help='compare all paths against a previous build')
     args = parser.parse_args()
@@ -150,19 +173,26 @@ def main():
         parser.error('--repeat must be positive')
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
-        models = args.models or [ROOT / 'assets/tests/animation/rig_200.glb',
-                                 ROOT / 'assets/samples/forest/leaves.glb',
-                                 ROOT / 'assets/samples/forest/ground.glb',
-                                 grid(root / 'grid256.glb', 256), grid(root / 'grid257.glb', 257)]
-        if args.compare_vertices and not args.models:
-            models.append(grid(root / 'shuffled.glb', 256, shuffle=True))
+        if args.models:
+            models = args.models
+        elif args.compare_fetch:
+            models = [grid(root / 'grid256.glb', 256), grid(root / 'grid257.glb', 257),
+                      grid(root / 'scattered.glb', 256, 'scattered'),
+                      grid(root / 'interleaved.glb', 256, 'interleaved')]
+        else:
+            models = [ROOT / 'assets/tests/animation/rig_200.glb',
+                      ROOT / 'assets/samples/forest/leaves.glb',
+                      ROOT / 'assets/samples/forest/ground.glb',
+                      grid(root / 'grid256.glb', 256), grid(root / 'grid257.glb', 257)]
+            if args.compare_vertices:
+                models.append(grid(root / 'shuffled.glb', 256, 'shuffled'))
         writer = None
         for i, src in enumerate(models):
             folder = root / str(i)
             folder.mkdir()
             inputs = args.build.resolve(), src.resolve(), folder, args.repeat
-            if args.compare_vertices:
-                rows = compare_vertices(*inputs, args.layers)
+            if args.compare_vertices or args.compare_fetch:
+                rows = compare_vertices(*inputs, args.layers, args.compare_fetch)
             else:
                 rows = compare(*inputs, args.save_reference, args.check_reference, args.layers)
             for row in rows:
