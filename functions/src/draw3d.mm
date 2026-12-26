@@ -68,10 +68,14 @@ struct MetalModelShader final : alloy3d::ModelShader
   }
 };
 
-id<MTLFunction> NewModelFragment(id<MTLLibrary> library, bool coverage, NSError **error)
+enum ModelMode { Standard, Blended, AlphaToCoverage, Solid, ModelModeCount };
+
+id<MTLFunction> NewModelFragment(id<MTLLibrary> library, bool coverage, NSError **error,
+                                 bool solid = false)
 {
   auto values = [[MTLFunctionConstantValues alloc] init];
   [values setConstantValue:&coverage type:MTLDataTypeBool atIndex:0];
+  [values setConstantValue:&solid type:MTLDataTypeBool atIndex:1];
   auto function = [library newFunctionWithName:@"modelFrag3d" constantValues:values error:error];
   [values release];
   return function;
@@ -327,9 +331,9 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
 
   id<MTLRenderPipelineState>                          pipelineState_;
   id<MTLRenderPipelineState>                          pipelineStateText_;
-  id<MTLRenderPipelineState>                          pipelineStateModel_[3];
+  id<MTLRenderPipelineState>                          pipelineStateModel_[ModelModeCount];
   id<MTLRenderPipelineState>                          outlinePipeline_[2];
-  id<MTLRenderPipelineState>                          pipelineStateModelInstances_[3];
+  id<MTLRenderPipelineState>                          pipelineStateModelInstances_[ModelModeCount];
   bool                                                transparentBatching_;
   bool                                                frustumCulling_;
   bool                                                shadowCulling_;
@@ -472,14 +476,20 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   pipelineDesc.fragmentFunction = fragmentFunction;
 
   auto coverageFragment = NewModelFragment(library, true, &error);
-  if (!fragmentFunction || !coverageFragment)
+  auto solidFragment = NewModelFragment(library, false, &error, true);
+  if (!fragmentFunction || !coverageFragment || !solidFragment)
     throw std::runtime_error("Alloy3D model fragment specialization failed");
-  for (int mode = 0; mode < 3; ++mode)
+  auto configureMode = [&](int mode)
   {
-    bool blend                          = mode == 1;
-    pipelineDesc.fragmentFunction       = mode == 2 ? coverageFragment : fragmentFunction;
+    pipelineDesc.fragmentFunction = mode == Solid ? solidFragment
+                                    : mode == AlphaToCoverage ? coverageFragment : fragmentFunction;
     pipelineDesc.alphaToCoverageEnabled = pipelineDesc.alphaToOneEnabled =
-        sampleCount_ > 1 && mode == 2;
+        sampleCount_ > 1 && mode == AlphaToCoverage;
+  };
+  for (int mode = 0; mode < ModelModeCount; ++mode)
+  {
+    const bool blend = mode == Blended;
+    configureMode(mode);
     colorAttachment.blendingEnabled             = blend;
     colorAttachment.sourceAlphaBlendFactor      = MTLBlendFactorOne;
     colorAttachment.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
@@ -503,12 +513,10 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   [vertexFunction release];
   vertexFunction              = [library newFunctionWithName:@"modelInstanceVert3d"];
   pipelineDesc.vertexFunction = vertexFunction;
-  for (int mode = 0; mode < 3; ++mode)
+  for (int mode = 0; mode < ModelModeCount; ++mode)
   {
-    pipelineDesc.fragmentFunction       = mode == 2 ? coverageFragment : fragmentFunction;
-    pipelineDesc.alphaToCoverageEnabled = pipelineDesc.alphaToOneEnabled =
-        sampleCount_ > 1 && mode == 2;
-    colorAttachment.blendingEnabled    = mode == 1;
+    configureMode(mode);
+    colorAttachment.blendingEnabled = mode == Blended;
     pipelineStateModelInstances_[mode] = [device_ newRenderPipelineStateWithDescriptor:pipelineDesc
                                                                                  error:&error];
     if (!pipelineStateModelInstances_[mode])
@@ -517,6 +525,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   [vertexFunction release];
   [fragmentFunction release];
   [coverageFragment release];
+  [solidFragment release];
 
   pipelineDesc.label = @"Model outline";
   pipelineDesc.alphaToCoverageEnabled = pipelineDesc.alphaToOneEnabled = NO;
@@ -862,7 +871,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   [textTextureCache_ release];
   [pipelineState_ release];
   [pipelineStateText_ release];
-  for (int blend = 0; blend < 3; ++blend)
+  for (int blend = 0; blend < ModelModeCount; ++blend)
   {
     [pipelineStateModel_[blend] release];
     if (blend < 2)
@@ -2359,10 +2368,17 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
         [renderEncoder setFragmentSamplerState:[self modelSampler:dmodel.maxAnisotropy] atIndex:0];
         const bool instanced = dmodel.instanceCount != 0;
         [renderEncoder setFrontFacingWinding:MTLWindingCounterClockwise];
-        [renderEncoder setCullMode:ModelCullMode(part, instanced, dmodel.scale)];
+        const auto cullMode = ModelCullMode(part, instanced, dmodel.scale);
+        [renderEncoder setCullMode:cullMode];
         const bool coverage =
             part.alphaMode == 1 && dmodel.alphaToCoverage && sampleCount_ > 1 && !blend;
-        const int mode     = coverage ? 2 : int(blend);
+        // A discard-free fragment lets Metal remove hidden surfaces before shading.
+        // Mirror clipping, dither, masks and fragment winding still need the general path.
+        const bool fullCoverage = instanced ? dmodel.fullInstanceCoverage
+                                            : dmodel.coverage.x == 0 && dmodel.coverage.y == 1;
+        const bool solid = !mirror && !blend && part.alphaMode == 0 && fullCoverage &&
+                           (part.doubleSided || cullMode != MTLCullModeNone);
+        const auto mode = solid ? Solid : coverage ? AlphaToCoverage : blend ? Blended : Standard;
         auto shader = dmodel.shader.get();
         auto parameters = dmodel.parameters;
         simd_float4 outline{};

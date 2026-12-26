@@ -9,6 +9,7 @@
 #include <metal_stdlib>
 using namespace metal;
 constant bool AlphaCoverage [[function_constant(0)]];
+constant bool SolidSurface [[function_constant(1)]];
 
 struct v2f
 {
@@ -397,21 +398,25 @@ fragment half4 modelFrag3d(
 #endif
 )
 {
-  ApplyModelCoverage(in.position.xy, in.coverage);
-  if (cameraData.planar.x < 0 &&
-      (sunlight.viewToWorld * float4(in.viewPosition, 1)).y <= cameraData.planar.y + .01f)
-    discard_fragment();
-  // Fragment culling allows mixed mirrored placements in one instance batch.
   const bool front = frontFacing != bool(in.mirrored);
-  if (!front && material.parameters.z == 0)
-    discard_fragment();
+  if (!SolidSurface)
+  {
+    ApplyModelCoverage(in.position.xy, in.coverage);
+    if (cameraData.planar.x < 0 &&
+        (sunlight.viewToWorld * float4(in.viewPosition, 1)).y <= cameraData.planar.y + .01f)
+      discard_fragment();
+    // Fragment culling allows mixed mirrored placements in one instance batch.
+    if (!front && material.parameters.z == 0)
+      discard_fragment();
+  }
   half4 baseColor = in.color * tex.sample(colorSampler, in.texcoord).rgba;
   // Keep the binary-cutout discard outside the derivative branch. In particular,
   // discarded samples must never update depth when a later opaque draw overlaps.
-  if (material.parameters.x == 1 && !AlphaCoverage && float(baseColor.a) < material.parameters.y)
+  if (!SolidSurface && material.parameters.x == 1 && !AlphaCoverage &&
+      float(baseColor.a) < material.parameters.y)
     discard_fragment();
   float maskCoverage = 1;
-  if (material.parameters.x == 1 && AlphaCoverage)
+  if (!SolidSurface && material.parameters.x == 1 && AlphaCoverage)
   {
     float alpha = float(baseColor.a);
     maskCoverage =
@@ -419,7 +424,7 @@ fragment half4 modelFrag3d(
     if (maskCoverage <= 0)
       discard_fragment();
   }
-  if (material.parameters.x != 2)
+  if (SolidSurface || material.parameters.x != 2)
     baseColor.a = half(maskCoverage);
   // Placement alpha is an explicit application fade, applied after glTF alpha rules.
   baseColor *= half4(in.modelColor);
