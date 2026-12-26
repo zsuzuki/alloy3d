@@ -372,7 +372,7 @@ bool HasSkin(const cgltf_primitive &p)
 
 // 3 floats each for position and normal, 2 for UV, 4 halfs for color,
 // 4 floats for tangent. Joint numbers and weights follow only on rigged meshes.
-size_t Stride(bool skin) { return skin ? 88 : 56; }
+constexpr size_t Stride(bool skin) { return skin ? 88 : 56; }
 size_t Width(size_t count) { return count <= 65536 ? 2 : 4; }
 
 bool Cacheable(const cgltf_data &data)
@@ -412,7 +412,51 @@ bool Cacheable(const cgltf_data &data)
   return estimate >= threshold;
 }
 
-bool Pack(const cgltf_data &data, bool standalone, const Digest &digest, Buffer &out)
+// Only for non-indexed, non-morphed rigid streams. Compare the wire bytes,
+// not the padded SIMD objects. Keep first occurrence order and rewrite each
+// corner in place; no triangle or attribute can move across a material seam.
+size_t ShareVertices(uint8_t *vertices, std::span<uint32_t> indices)
+{
+  constexpr size_t      stride = Stride(false);
+  std::vector<uint32_t> table(std::bit_ceil(indices.size() * 2), UINT32_MAX);
+  const size_t          mask = table.size() - 1;
+  size_t                kept = 0;
+  for (auto &index : indices)
+  {
+    auto  *src  = vertices + index * stride;
+    auto   key  = std::string_view(reinterpret_cast<const char *>(src), stride);
+    size_t slot = std::hash<std::string_view>{}(key) & mask;
+    // Bound work even for pathological input. On overflow keep a duplicate.
+    uint32_t match = UINT32_MAX;
+    for (size_t probe = 0; probe < 16; ++probe)
+    {
+      auto &candidate = table[slot];
+      if (candidate == UINT32_MAX)
+      {
+        candidate = static_cast<uint32_t>(kept);
+        break;
+      }
+      if (memcmp(src, vertices + candidate * stride, stride) == 0)
+      {
+        match = candidate;
+        break;
+      }
+      slot = (slot + probe + 1) & mask;
+    }
+    if (match != UINT32_MAX)
+      index = match;
+    else
+    {
+      if (index != kept)
+        memcpy(vertices + kept * stride, src, stride);
+      index = static_cast<uint32_t>(kept++);
+    }
+  }
+  return kept;
+}
+
+bool Pack(const cgltf_data &data, bool standalone, const Digest &digest, Buffer &out,
+          ConvertOptions options = {})
 {
   // Cache files hold no scene. Only the explicit converter rewrites GLB metadata.
   Buffer compact;
@@ -468,8 +512,17 @@ bool Pack(const cgltf_data &data, bool standalone, const Digest &digest, Buffer 
         put(&v.weights, 16);
       }
     }
+    if (options.shareVertices && !p.indices && !skin && !p.targets_count)
+    {
+      auto *vertices = out.data() + start + sizeof(info);
+      count          = ShareVertices(vertices, g.indices);
+      info[1]        = static_cast<uint32_t>(count);
+      memcpy(out.data() + start, info, sizeof(info));
+      dst = vertices + count * Stride(false);
+    }
     for (auto index : g.indices)
       put(&index, Width(count));
+    out.resize(dst - out.data());
     return true;
   };
   if (!EachTriangle(data, append))
@@ -656,7 +709,8 @@ Document::~Document()
   [storage_ release];
 }
 
-bool Convert(const std::filesystem::path &input, const std::filesystem::path &output)
+bool Convert(const std::filesystem::path &input, const std::filesystem::path &output,
+             ConvertOptions options)
 {
   std::error_code ec;
   if (std::filesystem::equivalent(input, output, ec))
@@ -666,6 +720,6 @@ bool Convert(const std::filesystem::path &input, const std::filesystem::path &ou
   if (!data || !data->file_data || !Internal(*data) || data->file_size > MaxBytes)
     return false;
   Buffer bytes;
-  return Pack(*data, true, {}, bytes) && Save(output, bytes);
+  return Pack(*data, true, {}, bytes, options) && Save(output, bytes);
 }
 } // namespace alloy3d::a3m

@@ -143,12 +143,35 @@ static void TestExternal(Harness &h, const fs::path &file, const fs::path &dir)
 static void TestModel(Harness &h, const fs::path &src, const fs::path &dir, size_t indexWidth = 0)
 {
   auto dst = dir / "scene.a3m", cache = dir / "render-cache";
-  Check(Convert(src, dst), "model conversion failed");
+  const bool share = src.filename() == "repeated.glb";
+  if (share)
+  {
+    Check(Convert(src, dst), "default conversion failed");
+    Document regular(dst);
+    Geometry g;
+    Check(regular.get() && regular.geometry(regular.get()->meshes[0].primitives[0], nullptr, g) &&
+              g.vertices.size() == 15, "default conversion merged vertices");
+  }
+  Check(Convert(src, dst, {.shareVertices = share}), "model conversion failed");
   Document original(src, false), cooked(dst);
   Check(cooked.get() && original.get(), "scene data missing");
   // Tiny scenes may retain the original if rewriting the JSON would cost more.
   if (src.filename() != "textured_parts.glb")
     Check(cooked.get()->bin_size < original.get()->bin_size, "duplicate geometry retained");
+  if (share)
+  {
+    Geometry base, morph;
+    auto    *meshes = cooked.get()->meshes;
+    Check(cooked.geometry(meshes[0].primitives[0], nullptr, base) &&
+              cooked.geometry(meshes[1].primitives[0], nullptr, morph),
+          "missing repeated geometry");
+    Check(base.vertices.size() == 7 &&
+              base.indices == std::vector<uint32_t>{0, 1, 2, 3, 1, 2, 4, 1, 2, 5, 1, 2, 6, 1, 2},
+          "lost vertex seam or changed corner order");
+    Check(morph.vertices.size() == 15, "morph correspondence lost");
+    for (size_t i = 0; i < morph.indices.size(); ++i)
+      Check(morph.indices[i] == i, "morph index remapped");
+  }
   auto reference = h.Load(src);
   auto scene     = h.Load(dst);
   setenv("ALLOY3D_MODEL_CACHE_DIR", cache.c_str(), 1);
@@ -156,6 +179,12 @@ static void TestModel(Harness &h, const fs::path &src, const fs::path &dir, size
   Check(Document(src).cached(), "model loader did not populate cache");
   auto warm = h.Load(src);
   unsetenv("ALLOY3D_MODEL_CACHE_DIR");
+  if (share)
+  {
+    Check(scene.parts[0].vertexBuffer.length == 7 * 56, "GPU did not use compact vertices");
+    for (auto model : {reference, cold, warm})
+      Check(model.parts[0].vertexBuffer.length == 15 * 56, "GLB/cache unexpectedly shared vertices");
+  }
   alloy3d::CameraData camera;
   auto                render = [&](MetalModel *model)
   {
@@ -229,6 +258,7 @@ int main(int argc, char **argv)
         TestModel(h, root / "rendering/textured_parts.glb", scratch.path);
         TestModel(h, root / "animation/rig_25.glb", scratch.path);
         TestModel(h, fs::path(argv[4]) / "shared-morph.glb", scratch.path);
+        TestModel(h, fs::path(argv[4]) / "repeated.glb", scratch.path);
         TestModel(h, fs::path(argv[4]) / "index-65536.glb", scratch.path, 2);
         TestModel(h, fs::path(argv[4]) / "index-65537.glb", scratch.path, 4);
       }

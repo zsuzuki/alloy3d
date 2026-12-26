@@ -35,7 +35,12 @@ struct Geometry
 simd_float4 MaterialBaseColor(const cgltf_material *material);
 // Empty means retain the original scene (unsupported layout or no size benefit).
 std::vector<uint8_t> CompactScene(const cgltf_data &data);
-bool Convert(const std::filesystem::path &input, const std::filesystem::path &output);
+struct ConvertOptions
+{
+  bool shareVertices = false;
+};
+bool Convert(const std::filesystem::path &input, const std::filesystem::path &output,
+             ConvertOptions options = {});
 
 class Document
 {

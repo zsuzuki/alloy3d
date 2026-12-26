@@ -47,3 +47,33 @@ for count in (65536, 65537):
                           dict(bufferView=1, componentType=5125, count=3, type='SCALAR')],
                meshes=[dict(primitives=[dict(attributes=dict(POSITION=0), indices=1)])])
     write(folder / f'index-{count}.glb', doc, binary)
+
+# Repeated triangle corners must not merge across normal, UV, color or tangent
+# seams. A second primitive uses the same base attributes with a morph target.
+corners = [(-1, -1, 0), (1, -1, 0), (0, 1, 0)]
+attrs = {
+    'POSITION': corners * 5,
+    'NORMAL': [(0, 0, 1)] * 15,
+    'TEXCOORD_0': [(0, 0)] * 15,
+    'COLOR_0': [(1, 1, 1, 1)] * 15,
+    'TANGENT': [(1, 0, 0, 1)] * 15,
+}
+attrs['NORMAL'][3] = (0, 1, 0)
+attrs['TEXCOORD_0'][6] = (0, 1)
+attrs['COLOR_0'][9] = (1, 0, 0, 1)
+attrs['TANGENT'][12] = (1, 0, 0, -1)
+views, accessors, binary = [], [], bytearray()
+for name, values in attrs.items():
+    width = len(values[0])
+    views.append(dict(buffer=0, byteOffset=len(binary), byteLength=4*width*len(values)))
+    accessors.append(dict(bufferView=len(views)-1, componentType=5126,
+                          count=len(values), type=f'VEC{width}'))
+    for value in values:
+        binary.extend(struct.pack(f'<{width}f', *value))
+accessors[0].update(min=[-1, -1, 0], max=[1, 1, 0])
+base = dict(attributes={name: i for i, name in enumerate(attrs)})
+doc = dict(asset=dict(version='2.0'), scene=0, scenes=[dict(nodes=[0, 1])],
+           nodes=[dict(mesh=0), dict(mesh=1)], buffers=[dict(byteLength=len(binary))],
+           bufferViews=views, accessors=accessors,
+           meshes=[dict(primitives=[base]), dict(primitives=[dict(base, targets=[dict(POSITION=0)])])])
+write(folder / 'repeated.glb', doc, binary)
