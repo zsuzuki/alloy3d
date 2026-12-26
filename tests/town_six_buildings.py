@@ -27,6 +27,8 @@ levels = {a: json.loads((d / 'building-lod.json').read_text())['levels'] for a, 
 sizes = {a: json.loads((d / 'sizes.json').read_text())['displays'] for a, d in folders.items()}
 far_only = {a: json.loads((d / 'sizes.json').read_text())['components']['far.glb']['triangles']
             for a, d in folders.items()}
+static_manifest = root / 'building-distant/sizes.json'
+static_sizes = json.loads(static_manifest.read_text()) if static_manifest.is_file() else None
 
 
 def replay(*args, overrides=None, error=None, manifest=root / 'assets/town.json'):
@@ -56,7 +58,10 @@ def check_stream(rows, expected, distant=None):
     triangles = {(a, str(k)): sizes[a][f'lod{k}']['triangles'] for a in folders for k in range(3)}
     if distant:
         for a in folders:
-            triangles[a, '3'] = far_only[a] if distant == 'omit' else triangles[a, '2']
+            if distant == 'static':
+                triangles[a, '3'] = static_sizes[a]['distant']['triangles']
+            else:
+                triangles[a, '3'] = far_only[a] if distant == 'omit' else triangles[a, '2']
     assert list(dict.fromkeys(int(r['sample']) for r in rows)) == list(range(len(expected)))
     for i, row in enumerate(rows):
         active = row['building_levels']
@@ -354,16 +359,18 @@ with tempfile.TemporaryDirectory() as tmp:
 
 # Repeated cells have independent LOD and equipment, even when the mesh
 # prototype is shared. Verify the highest mask bit and a mixed near/far view.
-def check_grid(rows, side, separate):
+def check_grid(rows, side, separate, static=False):
     blocks = side * side
     for r in rows:
         assert int(r['blocks']) == blocks and int(r['asset_sets']) == (blocks if separate else 1)
         levels = r['building_levels']
         assert len(levels) == blocks * 6 and r.get('failed', '0') == '0'
-        mask = sum(1 << i for i in range(blocks) if set(levels[6*i:6*i+6]) <= {'2', '3'})
+        eligible = {'3'} if static else {'2', '3'}
+        mask = sum(1 << i for i in range(blocks) if set(levels[6*i:6*i+6]) <= eligible)
         if 'hlod' in r:
             assert int(r['hlod_mask']) == mask
-            assert int(r['hlod']) == bin(mask).count('1') and r['hlod_parts'] == '13'
+            assert int(r['hlod']) == bin(mask).count('1')
+            assert r['hlod_parts'] == ('1' if static else '13')
         else:
             assert r['hlod_mask'] == '0'
 
@@ -446,11 +453,11 @@ with tempfile.TemporaryDirectory() as tmp:
             frozen = replay(*route, '--hlod', '--hz', '10', '--distance-limit', '--distant', 'shared')
             for key in ('pixel_hash', 'reused'):
                 assert [r[key] for r in frozen] == [r[key] for r in capped]
-            for mode in ('omit', 'shared'):
+            for mode in (['omit', 'shared', 'static'] if static_sizes is not None else ['omit', 'shared']):
                 distant = (*route, '--distant', mode)
                 options = (*distant, '--hlod', '--distance-limit')
                 expected = replay(*options, '--world-shadows')
-                check_grid(expected, side, False)
+                check_grid(expected, side, False, mode == 'static')
                 assert expected[0]['building_levels'] == expected[-1]['building_levels'] == '3'*384
                 assert set(expected[10]['building_levels']) == set('0123')
                 if mode == 'shared':
@@ -459,13 +466,22 @@ with tempfile.TemporaryDirectory() as tmp:
                 else:
                     assert expected[0]['pixel_hash'] != limited[0]['pixel_hash']
                     assert int(expected[0]['draws']) < int(limited[0]['draws'])
+                if mode == 'static':
+                    assert expected[0]['draws'] == expected[0]['shadow_draws'] == '64'
+                    assert int(expected[0]['building_triangles']) == 9593 * 64
+                    assert expected[10]['pixel_hash'] == limited[10]['pixel_hash']
+                    individual = replay(*distant, '--distance-limit', '--world-shadows')
+                    assert individual[0]['shadow_draws'] == '384'
+                    for a, b in zip(individual, expected):
+                        assert a['building_triangles'] == b['building_triangles']
+                        assert int(a['shadow_draws']) - int(b['shadow_draws']) == 5 * int(b['hlod'])
                 flags = (*options, '--stream', '--prioritize', '--adaptive')
                 rows = replay(*flags)
-                check_grid(rows, side, False)
+                check_grid(rows, side, False, mode == 'static')
                 check_stream(rows, expected, mode)
                 compare_observed(rows, trace, route=distant)
                 rows = replay(*flags, '--separate-assets', '--settle')
-                check_grid(rows, side, True)
+                check_grid(rows, side, True, mode == 'static')
                 check_stream(rows, expected, mode)
                 compare(settled(rows), expected)
                 assert int(rows[-1]['released']) == int(rows[-1]['evicted']) > 0
@@ -505,6 +521,19 @@ with tempfile.TemporaryDirectory() as tmp:
             shutil.copyfile(path, broken / path.name)
     options = ('--grid', '2', '--hlod', '--distance-limit', '--stream', '--settle')
     replay(*options, '--distant', 'shared', overrides={baker: broken}, error='missing building GLB')
+    if static_sizes is not None:
+        flags = (*options, '--distant', 'static')
+        failed = replay(*flags, overrides={baker: broken})
+        compare_observed(failed, trace, route=('--grid', '2', '--distant', 'static'))
+        assert any(r['failed'] == '1' for r in failed)
+        assert failed[0]['failed'] == failed[-1]['failed'] == '0'
+        assert all(level == '3' for r in failed
+                   for asset, level in zip(assets * 4, r['building_levels']) if asset == baker)
+        # A bad initial exterior must not be published as a valid HLOD input.
+        shutil.copyfile(source / 'far.glb', broken / 'distant.glb')
+        replay(*flags, overrides={baker: broken}, error='expected a single opaque distant exterior')
+        (broken / 'distant.glb').unlink()
+        replay(*flags, overrides={baker: broken}, error='missing building GLB')
     for missing in (True, False):
         if not missing:
             data = (source / 'equipment.glb').read_bytes()

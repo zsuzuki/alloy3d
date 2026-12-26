@@ -46,6 +46,7 @@ private:
   std::unordered_map<void *, size_t> references_;
   size_t                             bytes_ = 0;
 
+public:
   // Only examine a private, newly loaded model. The cache must never publish
   // an incomplete model, even if the general GLB loader can draw a fallback.
   static const char *validate(MetalModel *model, uint32_t key, const Spec &spec)
@@ -57,6 +58,9 @@ private:
     if (key != Lod::Equipment &&
         (![model lights].empty() || ![model lightSwitches].empty() || [model animationCount]))
       return "unexpected equipment in static building component";
+    if (key == Lod::Distant &&
+        (model.parts.count != 1 || ((ModelPart *)model.parts.firstObject).alphaMode != 0))
+      return "expected a single opaque distant exterior";
     size_t triangles = 0;
     for (ModelPart *mesh in model.parts)
       triangles += mesh.indexCount / 3;
@@ -68,6 +72,7 @@ private:
     return nullptr;
   }
 
+private:
   static Cache::Loader loader(id<MTLDevice> device, std::vector<Source> sources)
   {
     auto owner = std::shared_ptr<void>((void *)[device retain], [](void *p) { [(id)p release]; });
@@ -122,7 +127,7 @@ public:
   };
 
   BuildingStream(id<MTLDevice> device, const std::vector<Source> &sources, NSHashTable *buffers,
-                 unsigned initialLevel = 2, size_t sharedEquipment = 0)
+                 Lod initial = {}, size_t sharedEquipment = 0)
       : cache_(loader(device, sources)), buffers_(buffers), requests_(sources.size()),
         sharedEquipment_(sharedEquipment), previous_(sources.size()), failures_(sources.size())
   {
@@ -131,7 +136,7 @@ public:
     for (;;)
     {
       for (size_t asset = 0; asset < sources.size(); ++asset)
-        include(asset, Lod{initialLevel, initialLevel});
+        include(asset, initial);
       update();
       if (!cache_.Failures().empty())
         throw std::runtime_error(cache_.Failures().begin()->second);

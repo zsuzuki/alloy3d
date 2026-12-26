@@ -18,8 +18,11 @@ MODES = {'detail': ['--level', '0'], 'preload': [], 'stream': ['--stream'],
          'limited': ['--stream', '--prioritize', '--adaptive', '--distance-limit'],
          'limited-hlod': ['--stream', '--prioritize', '--adaptive', '--distance-limit', '--hlod'],
          'preload-hlod': ['--hlod'], 'stream-hlod': ['--stream', '--hlod']}
-for equipment in ('omit', 'shared'):
+MODES['static'] = MODES['limited'] + ['--distant', 'static']
+for equipment in ('omit', 'shared', 'static'):
     MODES[equipment + '-hlod'] = MODES['limited-hlod'] + ['--distant', equipment]
+for mode in ('limited-hlod', 'static', 'static-hlod'):
+    MODES[mode + '-preload'] = [flag for flag in MODES[mode] if flag not in MODES['both']]
 ROUTES = {'walk': [], 'bank': ['--bank']}
 WARMUP = 60
 
@@ -30,9 +33,13 @@ def distribution(values):
     return n, median(values), values[math.ceil(.95*n)-1], values[math.ceil(.99*n)-1], values[-1]
 
 
-def far_mask(levels):
-    levels = levels.replace('3', '2')
-    return sum(1 << i for i in range(len(levels)//6) if levels[6*i:6*i+6] == '222222')
+def far_mask(levels, mode):
+    if mode.startswith('static'):
+        group = '333333'
+    else:
+        levels = levels.replace('3', '2')
+        group = '222222'
+    return sum(1 << i for i in range(len(levels)//6) if levels[6*i:6*i+6] == group)
 
 
 def detail_wait(run):
@@ -65,7 +72,9 @@ def approach(run, index):
             break
         if run[i]['building_levels'][index] == '0':
             return i - start, sum(float(r['commit_interval_ms']) for r in run[start+1:i+1])
-    raise ValueError('first bakery never reached the requested detail')
+    # A fast unpaced renderer can leave the street before the worker
+    # finishes. This is a missed request, not a zero-length wait.
+    return None
 
 
 def report(writer, route, mode, runs, target=None):
@@ -89,9 +98,14 @@ def report(writer, route, mode, runs, target=None):
                     raise ValueError('invalid integration count or pending queue')
             batches.append(sum(size > 1 for size in sizes))
         writer.writerow([route, mode, 'batch_frames', *distribution(batches)])
-        frames, delay = zip(*(approach(run, target) for run in runs))
-        writer.writerow([route, mode, 'approach_frames', *distribution(frames)])
-        writer.writerow([route, mode, 'approach_ms', *distribution(delay)])
+        approaches = [approach(run, target) for run in runs]
+        writer.writerow([route, mode, 'missed_approaches', *distribution(
+            int(result is None) for result in approaches)])
+        completed = [result for result in approaches if result is not None]
+        if completed:
+            frames, delay = zip(*completed)
+            writer.writerow([route, mode, 'approach_frames', *distribution(frames)])
+            writer.writerow([route, mode, 'approach_ms', *distribution(delay)])
         if 'pace_hz' in first[0]:
             # Intentional sleeps must never enter throughput statistics.
             longest, missed = zip(*(detail_wait(run) for run in runs))
@@ -119,7 +133,7 @@ def report(writer, route, mode, runs, target=None):
             record('hlod_blocks', rows, 'hlod')
     # Measure the same block boundaries with or without HLOD.
     boundary = [r for run in runs for prev, r in zip(run, run[1:])
-                if far_mask(prev['building_levels']) != far_mask(r['building_levels'])]
+                if far_mask(prev['building_levels'], mode) != far_mask(r['building_levels'], mode)]
     record('boundary_interval_ms', boundary, 'commit_interval_ms')
     if 'blocks' in first[0]:
         far = [r for r in rows if float(r['time_s']) < 3]
@@ -180,9 +194,17 @@ def main():
                         help='compare projected LOD with and without the distance cap on --grid or --visit')
     parser.add_argument('--distant', action='store_true',
                         help='compare live, omitted and shared equipment on a distance-limited HLOD grid')
+    parser.add_argument('--static', action='store_true',
+                        help='include individual and grouped distant.glb in the --distant comparison')
+    parser.add_argument('--preload', action='store_true',
+                        help='isolate rendering in --distant --static with all levels preloaded')
     parser.add_argument('--pace', action='store_true',
                         help='measure only real-time grid approach delay at 120 Hz')
     args = parser.parse_args()
+    if args.static and not args.distant:
+        parser.error('use --static with --distant')
+    if args.preload and (not args.static or args.pace):
+        parser.error('use --preload with --distant --static without --pace')
     if args.grid and args.visit:
         parser.error('the grid uses its own route')
     if args.distance_limit and (args.schedule or not (args.grid or args.visit)):
@@ -213,6 +235,11 @@ def main():
         target = blocks // 2 * 6 + ids.index('baker')
     if args.distant:
         order = ('limited-hlod', 'omit-hlod', 'shared-hlod')
+        if args.preload:
+            order = ('limited-hlod-preload', 'static-preload', 'static-hlod-preload')
+            target = None
+        elif args.static:
+            order += ('static', 'static-hlod')
         orders = [order] if args.pace else [order, order[::-1]]
     elif args.schedule or args.distance_limit:
         modes = ('both', 'limited') if args.distance_limit else ('stream', 'priority', 'adaptive', 'both')
@@ -271,7 +298,7 @@ def main():
                         raise ValueError(f'invalid grid: {path}')
                     if '--hlod' in MODES[mode] and any(
                             not int(r['hlod_parts']) or
-                            int(r.get('hlod_mask', r['hlod'])) != far_mask(r['building_levels'])
+                            int(r.get('hlod_mask', r['hlod'])) != far_mask(r['building_levels'], mode)
                             for r in rows):
                         raise ValueError(f'inactive or mistimed HLOD: {path}')
                     if route == 'bank' and mode != 'detail' and any(

@@ -32,7 +32,8 @@ enum class DistantEquipment
 {
   Live,
   Omit,
-  Shared
+  Shared,
+  Static
 };
 
 struct BuildingRun
@@ -42,6 +43,13 @@ struct BuildingRun
   bool                        separate = false, pace = false;
   bool                        prioritize = false, adaptive = false;
   bool                        distanceLimit = false;
+  river_town::BuildingLod     initialLod() const
+  {
+    using Lod = river_town::BuildingLod;
+    if (distant == DistantEquipment::Live)
+      return {};
+    return {Lod::distant, Lod::distant, distant == DistantEquipment::Static};
+  }
   size_t                      cells() const { return grid ? grid * grid : 1; }
   Path                        folder, reference, capture;
   std::map<std::string, Path> additions;
@@ -83,8 +91,14 @@ BuildingRun ParseBuilding(int argc, char **argv)
     else if (flag == "--distant" && i + 1 < argc && run.distant == DistantEquipment::Live)
     {
       std::string_view mode(argv[++i]);
-      Check(mode == "omit" || mode == "shared", "expected distant equipment omit or shared");
-      run.distant = mode == "omit" ? DistantEquipment::Omit : DistantEquipment::Shared;
+      if (mode == "static")
+        run.distant = DistantEquipment::Static;
+      else
+      {
+        Check(mode == "omit" || mode == "shared",
+              "expected distant equipment omit, shared or static");
+        run.distant = mode == "omit" ? DistantEquipment::Omit : DistantEquipment::Shared;
+      }
     }
     else if (flag == "--hlod" && !run.hlod)
       run.hlod = true;
@@ -156,8 +170,9 @@ BuildingRun ParseBuilding(int argc, char **argv)
   Check(!run.prioritize || run.stream, "priority requires --stream");
   Check(!run.adaptive || run.stream, "adaptive integration requires --stream");
   Check(run.distant == DistantEquipment::Live ||
-            (run.grid && run.hlod && (run.distanceLimit || !run.reference.empty())),
-        "distant equipment requires grid HLOD and distance limit");
+            (run.grid && (run.hlod || run.distant == DistantEquipment::Static) &&
+             (run.distanceLimit || !run.reference.empty())),
+        "distant equipment requires grid and distance limit, plus HLOD for omit/shared");
   Check(!run.distanceLimit || (run.level < 0 && run.reference.empty()),
         "distance limit requires automatic LOD");
   Check(!run.pace || (run.grid && run.stream && run.hz && !run.verify),
@@ -332,13 +347,14 @@ struct BuildingAsset
 {
   using Lod = river_town::BuildingLod;
   std::string                             id, equipmentFile;
-  std::array<std::vector<std::string>, 3> names;
+  std::array<std::vector<std::string>, 4> names;
   std::map<std::string, Model>            models;
   alloy3d::Bounds3D                       bounds;
 
   BuildingAsset(Harness &h, NSArray *items, const BuildingRun &run, const Path &root,
-                const std::string &expected, river_town::BuildingStream::Source &source,
-                std::set<void *> &resident, size_t &residentBytes)
+                NSDictionary *distantSizes, const std::string &expected,
+                river_town::BuildingStream::Source &source, std::set<void *> &resident,
+                size_t &residentBytes)
   {
     source.root          = root;
     NSDictionary *spec   = ReadObject(root / "building-lod.json");
@@ -379,6 +395,14 @@ struct BuildingAsset
                   members[0].begin(), members[0].end(), members[1].begin(), members[1].end()),
           "expected LOD 1 subset of LOD 0 and separate far exterior");
     auto &specs = source.specs;
+    NSDictionary *distantAsset = distantSizes[spec[@"asset"]];
+    if (distantSizes)
+    {
+      Check([distantAsset isKindOfClass:[NSDictionary class]], "missing distant asset");
+      names[Lod::distant].emplace_back(Lod::files[Lod::Distant]);
+    }
+    else
+      names[Lod::distant] = names[2];
     // The projected-size path only used height. The distance cap needs
     // the full LOD 0 extent, including the horizontal footprint.
     auto checkDistanceBounds = [&](const alloy3d::Bounds3D &combined)
@@ -388,7 +412,7 @@ struct BuildingAsset
                   simd_all(simd_abs(combined.max - bounds.max) < 1e-4f),
               "inconsistent distance bounds");
     };
-    if (run.partDelay || run.stream)
+    if (run.partDelay || run.stream || distantSizes)
     {
       Check(equipmentFile == Lod::files[Lod::Equipment], "unexpected building equipment");
       for (unsigned level = 0; level < 3; ++level)
@@ -405,14 +429,19 @@ struct BuildingAsset
       bounds.min = Vector(box[0]);
       bounds.max = Vector(box[1]);
       Check(bounds.isValid(), "invalid detailed bounds");
-      if (run.stream)
+      if (run.stream || distantSizes)
       {
         NSDictionary *components = sizes[@"components"];
         Check([components isKindOfClass:[NSDictionary class]], "missing component specs");
         alloy3d::Bounds3D combined;
         for (size_t key = 0; key < Lod::Count; ++key)
         {
-          NSDictionary *entry = components[[NSString stringWithUTF8String:Lod::files[key].data()]];
+          if (key == Lod::Distant && !distantSizes)
+            continue;
+          NSDictionary *entry =
+              key == Lod::Distant
+                  ? distantAsset[@"distant"]
+                  : components[[NSString stringWithUTF8String:Lod::files[key].data()]];
           Check([entry isKindOfClass:[NSDictionary class]], "missing building component");
           NSArray *extent = entry[@"bounds_m"];
           Check([extent isKindOfClass:[NSArray class]] && extent.count == 2,
@@ -429,6 +458,14 @@ struct BuildingAsset
           if (Lod::parts(0)[key])
             combined.include(part.bounds);
         }
+        if (distantSizes)
+        {
+          const auto &far = specs[Lod::Far].bounds;
+          const auto &d   = specs[Lod::Distant].bounds;
+          Check(simd_all(simd_abs(far.min - d.min) < 1e-4f) &&
+                    simd_all(simd_abs(far.max - d.max) < 1e-4f),
+                "inconsistent distant exterior bounds");
+        }
         checkDistanceBounds(combined);
         Check(std::abs(combined.min.y - bounds.min.y) < 1e-4f &&
                   std::abs(combined.max.y - bounds.max.y) < 1e-4f,
@@ -438,13 +475,17 @@ struct BuildingAsset
     if (!run.stream)
     {
       alloy3d::Bounds3D actual;
-      for (unsigned level = 0; level < 3; ++level)
+      for (unsigned level = 0; level < (distantSizes ? 4u : 3u); ++level)
         for (const auto &name : names[level])
         {
           auto &part = models[name];
           if (part)
             continue;
           part = Load(h, root / name);
+          if (level == Lod::distant)
+            if (auto error = river_town::BuildingStream::validate(
+                    part.get(), Lod::Distant, specs[Lod::Distant]))
+              throw std::runtime_error(error);
           Check(!part.get().textureLoadFailed, "missing or invalid building texture");
           if (name != equipmentFile)
             Check([part.get() lightSwitches].empty() && ![part.get() animationCount],
@@ -497,7 +538,7 @@ struct Building
   template <class Lookup> void assemble(unsigned level, Lookup lookup)
   {
     auto &scene = scenes[level];
-    const auto &names = asset.names[std::min(level, 2u)];
+    const auto &names = asset.names[level];
     scene.reserve(names.size());
     std::set<void *> active;
     triangles[level] = levelBytes[level] = 0;
@@ -552,12 +593,13 @@ struct Building
 
   Building(const BuildingAsset &source, const Placement &p, size_t i, size_t assetIndex,
            const river_town::BuildingStream *stream, bool reuse, river_town::BuildingState &initial,
-           NSDictionary *items, DistantEquipment mode, Model shared)
+           NSDictionary *items, const BuildingRun &run, Model shared)
       : asset(source), placement(p), index(i), slot(assetIndex), frozen(std::move(shared)),
         state(initial), definitions(items)
   {
+    const auto mode = run.distant;
     if (stream && mode != DistantEquipment::Live)
-      lod.active = lod.requested = Lod::distant;
+      lod = run.initialLod();
     else
     {
       equipment = makeEquipment(stream, reuse);
@@ -667,6 +709,7 @@ struct BuildingBlock
   std::vector<Placement>  hlods;
   std::string members;
   size_t      hlodBytes = 0;
+  bool                    staticExterior = false;
 
   BuildingBlock(Harness &h, NSDictionary *town, const Building::Scene &base, const BuildingRun &run,
                 river_town::EquipmentState &state)
@@ -675,6 +718,9 @@ struct BuildingBlock
     std::set<void *>              resident;
     const size_t                  types = 1 + run.additions.size();
     const size_t                  sets  = run.separate ? run.cells() : 1;
+    staticExterior                      = run.distant == DistantEquipment::Static;
+    NSDictionary *distantSizes =
+        staticExterior ? ReadObject(run.folder / "../building-distant/sizes.json") : nil;
     std::vector<Stream::Source>   sources(types * sets);
     std::map<std::string, size_t> slots;
     assets.reserve(sources.size());
@@ -686,7 +732,7 @@ struct BuildingBlock
       {
         const auto  slot  = assets.size();
         const auto &asset = assets.emplace_back(
-            h, items, run, root, expected, sources[slot], resident, residentBytes);
+            h, items, run, root, distantSizes, expected, sources[slot], resident, residentBytes);
         if (run.stream && run.distant != DistantEquipment::Live)
         {
           // Reject incompatible equipment before handoff, even when the
@@ -722,11 +768,8 @@ struct BuildingBlock
       const bool distant = run.distant != DistantEquipment::Live;
       const bool shared  = run.distant == DistantEquipment::Shared && run.stream;
       if (run.stream)
-        stream = std::make_unique<Stream>(h.device,
-                                          sources,
-                                          buffers,
-                                          distant ? river_town::BuildingLod::distant : 2,
-                                          shared ? types : 0);
+        stream = std::make_unique<Stream>(
+            h.device, sources, buffers, run.initialLod(), shared ? types : 0);
       std::vector<MetalModel *> first(assets.size());
       std::vector<Model>        frozen(types);
       for (size_t i = 0; i < base.size(); ++i)
@@ -759,7 +802,7 @@ struct BuildingBlock
                                                 first[slot] != nullptr,
                                                 initial,
                                                 definitions,
-                                                run.distant,
+                                                run,
                                                 proxy);
         for (const auto &[name, on] : initial.lamps)
           lights += on;
@@ -810,7 +853,8 @@ struct BuildingBlock
         for (size_t i = 0; i < cellSize; ++i)
         {
           const auto &b     = buildings[cell * cellSize + i];
-          const auto &scene = b.scenes[b.lod.active];
+          const auto  level = staticExterior ? river_town::BuildingLod::distant : b.lod.active;
+          const auto &scene = b.scenes[level];
           if (!cell)
           {
             auto id = river_town::Name(items[b.index][@"id"]);
@@ -823,7 +867,7 @@ struct BuildingBlock
           }
           // Do not move glass past another transparent submission in a depth tie.
           const auto &modelEquipment =
-              b.lod.active == river_town::BuildingLod::distant ? b.frozen : b.equipment;
+              level == river_town::BuildingLod::distant ? b.frozen : b.equipment;
           if (!b.placement.shadow || scene.size() != (modelEquipment ? 2u : 1u) ||
               (modelEquipment && scene.back().model != modelEquipment) ||
               b.index != buildings.front().index + cell * cellSize + i)
@@ -863,7 +907,11 @@ struct BuildingBlock
     for (size_t i = 0; i < hlods.size(); ++i)
     {
       auto cell = std::span(buildings).subspan(i * cellSize, cellSize);
-      if (std::ranges::all_of(cell, [](const Building &b) { return b.lod.active >= 2; }))
+      // A baked block already includes every door. Mixed blocks need
+      // individual submissions for both the color and shadow passes.
+      const unsigned minimum = staticExterior ? river_town::BuildingLod::distant : 2;
+      if (std::ranges::all_of(cell,
+                              [minimum](const Building &b) { return b.lod.active >= minimum; }))
         mask |= uint64_t{1} << i;
     }
     return mask;
@@ -1901,7 +1949,7 @@ int main(int argc, char **argv)
             "--distance-limit] [--hz N] "
             "[--verify] [--world-shadows | --split-shadows] "
             "[--hold-half | --bank | --visit | --grid 2|4|8 [--separate-assets] [--pace] "
-            "[--distant omit|shared]] [--hlod] "
+            "[--distant omit|shared|static]] [--hlod] "
             "[--capture directory] "
             "[--lod-reference file] [--part-delay N | --stream "
             "[--settle] [--prioritize] [--adaptive]] [--load-stats]");

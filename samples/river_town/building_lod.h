@@ -87,11 +87,12 @@ struct BuildingLod
     Shell,
     Visible,
     Interior,
+    Distant,
     Count
   };
   using Parts = std::bitset<Count>;
   static constexpr std::array<std::string_view, Count> files{
-      "equipment.glb", "far.glb", "shell.glb", "visible.glb", "interior.glb"};
+      "equipment.glb", "far.glb", "shell.glb", "visible.glb", "interior.glb", "distant.glb"};
   static Parts parts(unsigned level)
   {
     Parts result;
@@ -104,6 +105,11 @@ struct BuildingLod
   }
 
   unsigned requested = 2, active = 2;
+  bool     staticExterior = false;
+  Parts    required(unsigned level) const
+  {
+    return staticExterior && level == distant ? Parts{}.set(Distant) : parts(level);
+  }
   // Hysteresis follows the camera even while a previous request is pending.
   void request(float height, bool preferDetail, float distanceSquared = 0,
                bool deferEquipment = false)
@@ -138,13 +144,13 @@ struct BuildingLod
 
   // The next cache update drops obsolete parts after handoff. The renderer
   // must separately retain resources used by frames still in flight.
-  Parts desired() const { return parts(active) | parts(requested); }
+  Parts desired() const { return required(active) | required(requested); }
 
   void handoff(Parts ready)
   {
-    if ((parts(active) & ~ready).any())
+    if ((required(active) & ~ready).any())
       throw std::logic_error("current building LOD was evicted before handoff");
-    if ((parts(requested) & ~ready).none())
+    if ((required(requested) & ~ready).none())
       active = requested;
   }
 };
@@ -233,7 +239,7 @@ public:
     wanted_.at(asset) |= lod.desired();
     if (priority.first >= 3)
       return;
-    const auto missing = Lod::parts(lod.requested) & ~ready_.at(asset);
+    const auto missing = lod.required(lod.requested) & ~ready_.at(asset);
     for (unsigned part = 0; part < Lod::Count; ++part)
       if (missing[part])
       {

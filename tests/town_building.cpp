@@ -24,7 +24,8 @@ void CheckTransitions()
   Check(far.count() == 2 && far[Lod::Equipment] && far[Lod::Far], "initial components");
   Check(middle.count() == 3 && middle[Lod::Equipment] && middle[Lod::Shell] && middle[Lod::Visible],
         "middle components");
-  Check(detail == Lod::Parts(middle).set(Lod::Interior) && all.all(), "detailed components");
+  Check(detail == Lod::Parts(middle).set(Lod::Interior) && all.count() == 5 && !all[Lod::Distant],
+        "detailed components");
 
   lod.request(.3f, false);
   Check(lod.desired() == (far | middle), "retain far exterior");
@@ -252,7 +253,8 @@ void CheckDistanceLimit()
   lod.handoff(Lod::parts(2) | Lod::parts(0));
   check(160, 2);
   lod.handoff(Lod::parts(0));
-  Check(lod.active == 0 && lod.desired().all(), "lost detail waiting for far exterior");
+  Check(lod.active == 0 && lod.desired() == (Lod::parts(0) | Lod::parts(2)),
+        "lost detail waiting for far exterior");
   check(3, 0);
   lod.handoff(Lod::parts(0) | Lod::parts(2));
   Check(lod.active == 0 && !lod.desired()[Lod::Far], "late far exterior replaced detail");
@@ -287,9 +289,33 @@ void CheckDistantEquipment()
   Check(lod.active == 0 && lod.desired() == Lod::parts(0), "direct approach");
   request(120);
   lod.handoff(Lod::parts(0));
-  Check(lod.active == 0 && lod.desired().all(), "retired detail before far exterior");
+  Check(lod.active == 0 && lod.desired() == (Lod::parts(0) | farOnly),
+        "retired detail before far exterior");
   lod.request(2.f, true, 120.f * 120.f);
   Check(lod.requested == 2, "distant equipment must be opt-in");
+
+  lod              = Lod{Lod::distant, Lod::distant, true};
+  const auto baked = Lod::Parts{}.set(Lod::Distant);
+  Check(lod.desired() == baked, "static exterior must not require far or equipment");
+  request(90);
+  const auto both = baked | Lod::parts(2);
+  Check(lod.desired() == both, "lost distant exterior during approach");
+  for (auto missing : {Lod::Equipment, Lod::Far})
+  {
+    lod.handoff(Lod::Parts(both).reset(missing));
+    Check(lod.active == Lod::distant, "partial far handoff");
+  }
+  lod.handoff(both);
+  Check(lod.active == 2 && lod.desired() == Lod::parts(2), "failed distant retirement");
+  request(111);
+  lod.handoff(Lod::parts(2));
+  Check(lod.active == 2 && lod.desired() == both, "partial distant handoff");
+  request(90);
+  lod.handoff(both);
+  Check(lod.active == 2 && lod.desired() == Lod::parts(2), "late distant replacement");
+  request(111);
+  lod.handoff(both);
+  Check(lod.active == Lod::distant && lod.desired() == baked, "lost static exterior");
 }
 
 void CheckIntegrationBudget()
