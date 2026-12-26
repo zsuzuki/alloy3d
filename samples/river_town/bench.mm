@@ -25,7 +25,7 @@ struct Placement
 
 struct BuildingRun
 {
-  Path                        folder;
+  Path                        folder, reference;
   std::map<std::string, Path> additions;
   int                         level     = -1;
   unsigned                    hz        = 0;
@@ -50,6 +50,11 @@ BuildingRun ParseBuilding(int argc, char **argv)
       Path        root  = argv[++i];
       Check(!asset.empty() && !root.empty() && run.additions.emplace(asset, root).second,
             "expected unique additional asset and directory");
+    }
+    else if (flag == "--visit-reference" && run.reference.empty() && i + 1 < argc)
+    {
+      run.reference = argv[++i];
+      Check(!run.reference.empty(), "empty reference path");
     }
     else if (flag == "--stream" && !run.stream)
       run.stream = true;
@@ -94,10 +99,16 @@ BuildingRun ParseBuilding(int argc, char **argv)
   Check(!run.stream || (run.level < 0 && !run.partDelay),
         "stream requires automatic LOD without simulated delay");
   Check(!run.settle || (run.verify && run.stream), "settle requires --stream --verify");
-  Check(!run.visit || (run.level < 0 && !run.holdHalf && !run.settle),
-        "visit requires automatic LOD and the authored door motion without --settle");
-  Check(run.additions.empty() || (!run.visit && !run.split && !run.partDelay),
-        "additional buildings cannot use visit, split shadows or simulated delay");
+  Check(!run.visit || (run.level < 0 && !run.holdHalf && (!run.settle || !run.additions.empty())),
+        "visit requires automatic LOD and door motion, settle only on the three-shop walk");
+  Check(!run.visit || run.additions.empty() ||
+            (run.additions.size() == 1 && run.additions.contains("shop_house_02")),
+        "shop visits require exactly the two bakeries in addition to spindle");
+  Check(run.additions.empty() || (!run.split && !run.partDelay),
+        "additional buildings cannot use split shadows or simulated delay");
+  Check(run.reference.empty() ||
+            (run.visit && !run.additions.empty() && run.redraw && run.verify && !run.stream),
+        "visit reference requires three shops, --verify --world-shadows and preload");
   return run;
 }
 
@@ -356,14 +367,17 @@ struct Building
 {
   using Lod   = river_town::BuildingLod;
   using Scene = std::vector<Placement>;
-  const BuildingAsset  &asset;
-  const Placement      &placement;
-  size_t                index, slot;
-  Lod                   lod;
-  std::array<Scene, 3>  scenes;
-  std::array<size_t, 3> triangles{}, levelBytes{};
-  Model                 equipment;
-  float                 centerY, radius;
+  const BuildingAsset         &asset;
+  const Placement             &placement;
+  size_t                       index, slot;
+  Lod                          lod;
+  std::array<Scene, 3>         scenes;
+  std::array<size_t, 3>        triangles{}, levelBytes{};
+  Model                        equipment;
+  float                        centerY, radius;
+  river_town::BuildingState   &state;
+  river_town::EquipmentBinding binding;
+  float                        doorTime = 0;
 
   // Keep manifest order for both the color and shadow passes. The cache's
   // priority order must never determine the order of transparent surfaces.
@@ -399,18 +413,25 @@ struct Building
              });
   }
 
+  Model makeEquipment(const river_town::BuildingStream *stream, bool reuse) const
+  {
+    // Mesh buffers and textures are shared. Poses and switches belong to a placement.
+    auto prototype =
+        stream ? stream->find(slot, Lod::Equipment) : asset.models.at(asset.equipmentFile);
+    return reuse ? Model([prototype.get() newInstance], [](MetalModel *m) { [m release]; })
+                 : prototype;
+  }
+
   Building(const BuildingAsset &source, const Placement &p, size_t i, size_t assetIndex,
-           const river_town::BuildingStream *stream, bool reuse)
-      : asset(source), placement(p), index(i), slot(assetIndex)
+           const river_town::BuildingStream *stream, bool reuse, river_town::BuildingState &initial,
+           NSDictionary *definitions)
+      : asset(source), placement(p), index(i), slot(assetIndex),
+        equipment(makeEquipment(stream, reuse)), state(initial),
+        binding(equipment, definitions, state)
   {
     const auto &bounds = asset.bounds;
     centerY            = (bounds.min.y + bounds.max.y) * .5f;
     radius             = (bounds.max.y - bounds.min.y) * .5f;
-    // Mesh buffers and textures are shared. Poses and switches belong to a placement.
-    auto prototype =
-        stream ? stream->find(slot, Lod::Equipment) : asset.models.at(asset.equipmentFile);
-    equipment = reuse ? Model([prototype.get() newInstance], [](MetalModel *m) { [m release]; })
-                      : prototype;
     if (stream)
       assembleStreamed(*stream);
     else
@@ -418,14 +439,32 @@ struct Building
         assemble(level, [&](const std::string &name) { return asset.models.at(name); });
   }
 
-  float request(const alloy3d::CameraData &camera, const river_town::WalkPoint &point)
+  bool applyDoor(float time, bool visit, float duration, size_t &lights)
+  {
+    // An unkeyed point observes the state left by the previous visit.
+    if (time < 0 || time == doorTime)
+      return false;
+    auto      &door    = state.doors.at("Door_01");
+    auto      &lamp    = state.lamps.at("shop_lamp");
+    const bool closing = visit && time < doorTime;
+    door               = river_town::Door{closing};
+    door.request(!closing && time > 0);
+    door.advance(closing ? duration - time : time, duration);
+    doorTime = time;
+    lights -= lamp;
+    lamp = time > 0;
+    lights += lamp;
+    binding.sync(state);
+    return true;
+  }
+
+  float request(const alloy3d::CameraData &camera, simd_float3 eye, bool inPassage)
   {
     auto center = placement.transform.position;
     center.y += centerY;
     const float height = alloy3d::ProjectedHeight3D(camera, center, radius);
-    const auto  offset = point.eye - placement.transform.position;
-    lod.request(height,
-                river_town::NeedsInterior(point.area) || std::hypot(offset.x, offset.z) < 9.f);
+    const auto  offset = eye - placement.transform.position;
+    lod.request(height, inPassage || std::hypot(offset.x, offset.z) < 9.f);
     return height;
   }
 };
@@ -471,10 +510,10 @@ struct BuildingBlock
   std::unique_ptr<Stream>                     stream;
   std::vector<Building>                       buildings;
   std::array<std::vector<Building::Scene>, 3> retired;
-  size_t spindle = SIZE_MAX, residentBytes = 0, otherLights = 0;
+  size_t                                      spindle = SIZE_MAX, residentBytes = 0, lights = 0;
 
   BuildingBlock(Harness &h, NSDictionary *town, const Building::Scene &base, const BuildingRun &run,
-                const river_town::EquipmentState &state)
+                river_town::EquipmentState &state)
   {
     NSArray                      *items = town[@"placements"];
     std::set<void *>              resident;
@@ -500,11 +539,20 @@ struct BuildingBlock
       {
         if (base[i].model)
           continue;
-        const auto  id       = river_town::Name(items[i][@"id"]);
-        const auto &initial  = state.at(id);
-        const auto  slot     = slots.at(initial.asset);
-        auto       &building = buildings.emplace_back(
-            assets[slot], base[i], i, slot, stream.get(), first[slot] != nullptr);
+        const auto    id          = river_town::Name(items[i][@"id"]);
+        auto         &initial     = state.at(id);
+        const auto    slot        = slots.at(initial.asset);
+        NSDictionary *definitions = town[@"equipment"][items[i][@"asset"]];
+        auto         &building    = buildings.emplace_back(assets[slot],
+                                                           base[i],
+                                                           i,
+                                                           slot,
+                                                           stream.get(),
+                                                           first[slot] != nullptr,
+                                                           initial,
+                                                           definitions);
+        for (const auto &[name, on] : initial.lamps)
+          lights += on;
         if (id == "spindle")
         {
           Check(slot == 0 && base[i].transform.rotation.y == 0,
@@ -513,16 +561,10 @@ struct BuildingBlock
         }
         else
         {
-          // Only spindle is animated by walk.json. Restore the authored pose
-          // and lights of each other placement once, independent of LOD.
-          NSDictionary                *definitions = town[@"equipment"][items[i][@"asset"]];
-          river_town::EquipmentBinding binding(building.equipment, definitions, initial);
-          binding.sync(initial);
+          building.binding.sync(initial);
           if (run.verify && first[slot])
             VerifyEquipmentIsolation(
-                first[slot], building.equipment.get(), definitions, binding, initial);
-          for (const auto &[name, on] : initial.lamps)
-            otherLights += on;
+                first[slot], building.equipment.get(), definitions, building.binding, initial);
         }
         if (!first[slot])
           first[slot] = building.equipment.get();
@@ -556,6 +598,29 @@ struct BuildingBlock
     return rebuilt;
   }
 
+  river_town::Passage passage(const Building &shop, river_town::VisitArea area, bool open,
+                              const Stream::Snapshot &resources) const
+  {
+    // A failed component on a neighbouring shop must not block this doorway.
+    bool retired = true;
+    bool failed  = stream && stream->failed(shop.slot, 0);
+    if (area == river_town::VisitArea::Bank)
+    {
+      // Only the checkpoint between laps waits for the entire block.
+      failed = false;
+      for (const auto &b : buildings)
+      {
+        Check(b.lod.requested == 2, "visit endpoint does not request the far exterior");
+        retired &= b.lod.active == 2;
+        failed |= stream && stream->failed(b.slot, 2);
+      }
+      const auto &c = resources.cache;
+      retired &= !stream ||
+                 (!c.pending && c.resident == 2 * assets.size() && c.evicted == resources.released);
+    }
+    return river_town::CheckPassage(area, shop.lod.active, open, failed, retired);
+  }
+
   void submit(Harness &h, std::span<const Placement> base) const
   {
     for (const auto &b : buildings)
@@ -577,82 +642,140 @@ struct BuildingBlock
   }
 };
 
+// Re-render the exact camera samples and observed LODs, including repeated
+// entrance frames and skipped interiors. No cache, waits or shadow reuse.
+std::vector<std::string> VisitReference(const Path &file, std::vector<river_town::WalkPoint> &path)
+{
+  std::ifstream input(file);
+  Check(bool(input), "cannot read visit reference");
+  std::vector<std::string>           levels;
+  std::vector<river_town::WalkPoint> samples;
+  size_t                             previous = 0;
+  while (input >> std::ws && !input.eof())
+  {
+    size_t      index;
+    std::string row;
+    Check((input >> index >> row) && index < path.size() && index >= previous &&
+              row.size() == river_town::Shops.size() &&
+              row.find_first_not_of("012") == std::string::npos,
+          "invalid visit sample or LOD");
+    samples.push_back(path[index]);
+    levels.push_back(row);
+    previous = index;
+  }
+  Check(!levels.empty() && input.eof(), "incomplete visit reference");
+  path = std::move(samples);
+  return levels;
+}
+
 void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionary *town,
                     std::vector<Placement> &base, const BuildingRun &run)
 {
   using namespace river_town;
-  auto          state = ReadEquipment(town);
-  auto         &shop  = state.at("spindle");
-  const auto    begin = Clock::now();
-  BuildingBlock block(h, town, base, run, state);
-  auto         &building = block.buildings[block.spindle];
-  auto         &lod      = building.lod;
-  const bool    multiple = block.buildings.size() > 1;
+  auto                                 state   = ReadEquipment(town);
+  auto                                &spindle = state.at("spindle");
+  const auto                           begin   = Clock::now();
+  BuildingBlock                        block(h, town, base, run, state);
+  const bool                           multiple = block.buildings.size() > 1;
+  const bool                           tour     = run.visit && multiple;
+  std::array<Building *, Shops.size()> stops{};
+  stops[0]         = &block.buildings[block.spindle];
   auto          ms = [](auto dt) { return std::chrono::duration<double, std::milli>(dt).count(); };
   const double  initMs     = ms(Clock::now() - begin);
   const auto    firstFrame = std::make_shared<std::atomic<double>>(0);
   auto          lastCommit = begin;
-  NSDictionary *items      = town[@"equipment"][[NSString stringWithUTF8String:shop.asset.c_str()]];
-  EquipmentBinding binding(building.equipment, items, shop);
-  NSDictionary    *walk   = ReadObject(run.folder / "walk.json");
-  NSArray         *frames = walk[@"frames"];
+  NSDictionary *items  = town[@"equipment"][[NSString stringWithUTF8String:spindle.asset.c_str()]];
+  NSDictionary *walk   = ReadObject(run.folder / "walk.json");
+  NSArray      *frames = walk[@"frames"];
   Check(Number(walk[@"version"]) == 1 && [walk[@"unit"] isEqual:@"m"] &&
             [walk[@"up"] isEqual:@"+Y"] && [walk[@"placement"] isEqual:@"spindle"] &&
             [walk[@"equipment"] isEqual:@"Door_01"] &&
             [walk[@"clip"] isEqual:items[@"Door_01"][@"clip"]] &&
             [frames isKindOfClass:[NSArray class]],
         "invalid spindle walk");
-  auto m = building.equipment.get();
+  auto m = stops[0]->equipment.get();
   Check([m setAnimationName:walk[@"clip"]], "missing walk clip");
+  // A tour may visit another shop first. Apply spindle's initial switches
+  // before submitting any frame, including when streaming the equipment.
+  stops[0]->binding.sync(spindle);
   const float            duration = [m currentAnimationDuration];
   std::vector<WalkPoint> points;
   VisitMarkers           markers;
-  for (NSDictionary *f in frames)
+  if (tour)
   {
-    Check([f isKindOfClass:[NSDictionary class]], "invalid walk point");
-    const float time = Number(f[@"door_time_s"]);
-    Check(time >= 0 && time < duration, "invalid walk door time");
-    if (run.visit)
+    Check(block.buildings.size() == Shops.size(), "expected three v1 shops");
+    for (size_t k = 0; k < Shops.size(); ++k)
     {
-      id   stop = f[@"stop"];
-      auto mark = [&](size_t &index)
-      {
-        Check(index == 0 && !points.empty(), "duplicate or misplaced visit marker");
-        index = points.size();
-      };
-      if ([stop isEqual:@"spindle.WalkOrigin"])
-        mark([f[@"leg"] isEqual:@"return"] ? markers.exit : markers.origin);
-      else if ([stop isEqual:@"door_half"])
-        mark(markers.half);
-      else if ([stop isEqual:@"door_open"])
-        mark(markers.open);
+      const auto &stop    = Shops[k];
+      auto       &initial = state.at(std::string(stop.id));
+      auto it = std::ranges::find_if(block.buildings,
+                                     [&](const Building &b) { return &b.state == &initial; });
+      Check(it != block.buildings.end() &&
+                simd_distance(it->placement.transform.position, stop.origin) < .001f &&
+                std::abs(it->placement.transform.rotation.y - stop.yaw) < .0001f,
+            "unexpected shop placement on visit route");
+      auto model = it->equipment.get();
+      Check(!initial.doors.at("Door_01").targetOpen() && !initial.lamps.at("shop_lamp") &&
+                [model setAnimationName:walk[@"clip"]] &&
+                std::abs([model currentAnimationDuration] - duration) < 1e-5f,
+            "incompatible shop door or initial state");
+      stops[k] = &*it;
     }
-    points.push_back({Number(f[@"time_s"]),
-                      Vector(f[@"eye"]),
-                      Vector(f[@"target"]),
-                      run.holdHalf ? duration * .5f : time});
   }
-  const auto path =
-      run.visit ? VisitWalk(points, markers, duration, run.hz) : Resample(points, run.hz);
+  else
+    for (NSDictionary *f in frames)
+    {
+      Check([f isKindOfClass:[NSDictionary class]], "invalid walk point");
+      const float time = Number(f[@"door_time_s"]);
+      Check(time >= 0 && time < duration, "invalid walk door time");
+      if (run.visit)
+      {
+        id   stop = f[@"stop"];
+        auto mark = [&](size_t &index)
+        {
+          Check(index == 0 && !points.empty(), "duplicate or misplaced visit marker");
+          index = points.size();
+        };
+        if ([stop isEqual:@"spindle.WalkOrigin"])
+          mark([f[@"leg"] isEqual:@"return"] ? markers.exit : markers.origin);
+        else if ([stop isEqual:@"door_half"])
+          mark(markers.half);
+        else if ([stop isEqual:@"door_open"])
+          mark(markers.open);
+      }
+      points.push_back({Number(f[@"time_s"]),
+                        Vector(f[@"eye"]),
+                        Vector(f[@"target"]),
+                        run.holdHalf ? duration * .5f : time});
+    }
+  auto                     path = tour        ? ShopWalk(duration, run.hz)
+                                  : run.visit ? VisitWalk(points, markers, duration, run.hz)
+                                              : Resample(points, run.hz);
+  std::vector<std::string> reference;
+  if (!run.reference.empty())
+    reference = VisitReference(run.reference, path);
   shadow.mode = run.redraw ? alloy3d::DirectionalShadowMode3D::WorldSpace
                            : alloy3d::DirectionalShadowMode3D::CachedWorldSpace;
   [h.draw setDirectionalShadow:shadow];
   struct Sample
   {
-    unsigned                 level;
-    unsigned                 requested;
-    Passage                  passage;
-    bool                     targetOpen, lamp;
-    size_t                   readyParts, point;
-    std::string              levels;
-    size_t                   rebuilt;
-    BuildingStream::Snapshot resources;
-    size_t                   triangles, levelBytes;
-    double                   streamMs, interval;
-    size_t                   draws, shadows, shadowBytes;
-    bool                     reused;
-    float                    height;
-    double                   update, submit, encode;
+    unsigned                        level;
+    unsigned                        requested;
+    Passage                         passage;
+    bool                            targetOpen, lamp;
+    float                           doorTime;
+    std::array<float, Shops.size()> doors;
+    std::array<bool, Shops.size()>  lamps;
+    size_t                          readyParts, point;
+    std::string                     levels;
+    size_t                          rebuilt;
+    BuildingStream::Snapshot        resources;
+    size_t                          triangles, levelBytes;
+    double                          streamMs, interval;
+    size_t                          draws, shadows, shadowBytes;
+    bool                            reused;
+    float                           height;
+    double                          update, submit, encode;
   } samples[3]{};
   DelayedParts delayed;
   std::cout
@@ -660,6 +783,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
          "draws,shadow_draws,reused,update_ms,submit_ms,encode_ms,gpu_ms,pixel_hash,shadow_bytes";
   if (run.visit)
     std::cout << ",visit,area,passage,door_target_open";
+  if (tour)
+    std::cout << ",sample,visit_shop,shop_doors,shop_lamps";
   if (run.partDelay)
     std::cout << ",requested_level,sim_ready_parts";
   if (run.stream)
@@ -680,7 +805,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     Check(cmd.status == MTLCommandBufferStatusCompleted, "building GPU command failed");
     const auto &s     = samples[slot];
     const auto &point = path[s.point];
-    std::cout << i << ',' << point.time << ',' << point.doorTime << ',' << s.lamp << ',' << s.level
+    std::cout << i << ',' << point.time << ',' << s.doorTime << ',' << s.lamp << ',' << s.level
               << ',' << s.height << ',' << s.triangles << ',' << s.levelBytes << ','
               << s.resources.bytes << ',' << s.draws << ',' << s.shadows << ',' << s.reused << ','
               << s.update << ',' << s.submit << ',' << s.encode << ',';
@@ -701,6 +826,15 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       constexpr const char *actions[] = {"advance", "wait", "blocked"};
       std::cout << ',' << point.visit << ',' << areas[size_t(point.area)] << ','
                 << actions[size_t(s.passage)] << ',' << s.targetOpen;
+    }
+    if (tour)
+    {
+      std::cout << ',' << s.point << ',' << Shops[point.shop].id;
+      for (size_t k = 0; k < Shops.size(); ++k)
+        std::cout << (k ? '|' : ',') << s.doors[k];
+      std::cout << ',';
+      for (bool on : s.lamps)
+        std::cout << on;
     }
     if (run.partDelay)
       std::cout << ',' << s.requested << ',' << s.readyParts;
@@ -738,11 +872,14 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       const auto &p        = path[point];
       const auto &previous = samples[(i + 2) % 3];
       h.Begin(slot);
-      auto       camera = MakeCamera(p.eye, p.target);
-      const auto start  = Clock::now();
+      auto       camera   = MakeCamera(p.eye, p.target);
+      const auto start    = Clock::now();
+      auto      &building = *stops[p.shop];
+      auto      &lod      = building.lod;
+      auto      &shop     = building.state;
       for (auto &b : block.buildings)
       {
-        const float height = b.request(camera, p);
+        const float height = b.request(camera, p.eye, &b == &building && NeedsInterior(p.area));
         if (&b == &building)
           s.height = height;
       }
@@ -764,6 +901,9 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       else
         for (auto &b : block.buildings)
           b.lod.active = run.level < 0 ? b.lod.requested : unsigned(run.level);
+      if (!reference.empty())
+        for (size_t k = 0; k < block.buildings.size(); ++k)
+          block.buildings[k].lod.active = reference[point][k] - '0';
       if (multiple)
       {
         s.levels.clear();
@@ -775,30 +915,23 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       s.levelBytes = building.levelBytes[s.level];
       if (!run.stream)
         s.resources.bytes = block.residentBytes;
-      auto &door = shop.doors.at("Door_01");
-      if (i == 0 || path[previous.point].doorTime != p.doorTime)
+      const bool  moved = building.applyDoor(p.doorTime, run.visit, duration, block.lights);
+      const auto &door  = shop.doors.at("Door_01");
+      s.doorTime        = building.doorTime;
+      s.lamp            = shop.lamps.at("shop_lamp");
+      s.targetOpen      = door.targetOpen();
+      s.passage         = Passage::Advance;
+      if (run.visit && reference.empty())
       {
-        // Only the authored keyframes drive state; LOD changes never reset it.
-        const bool closing = run.visit && i && path[previous.point].doorTime > p.doorTime;
-        door               = Door{closing};
-        door.request(!closing && p.doorTime > 0);
-        door.advance(closing ? duration - p.doorTime : p.doorTime, duration);
-        shop.lamps.at("shop_lamp") = p.doorTime > 0;
-      }
-      s.lamp       = shop.lamps.at("shop_lamp");
-      s.targetOpen = door.targetOpen();
-      s.passage    = Passage::Advance;
-      if (run.visit)
-      {
-        Check(p.area != VisitArea::Bank || lod.requested == 2,
-              "visit endpoint does not request the far exterior");
-        const auto &c = s.resources.cache;
-        const bool  retired =
-            !run.stream || (!c.pending && c.resident == 2 && c.evicted == s.resources.released);
         const bool open = s.targetOpen && door.fraction() * duration >= duration - .0011f;
-        s.passage       = CheckPassage(p.area, s.level, open, c.failed != 0, retired);
+        s.passage       = block.passage(building, p.area, open, s.resources);
       }
-      binding.sync(shop);
+      if (tour)
+        for (size_t k = 0; k < stops.size(); ++k)
+        {
+          s.doors[k] = stops[k]->doorTime;
+          s.lamps[k] = stops[k]->state.lamps.at("shop_lamp");
+        }
       const auto updated = Clock::now();
       block.submit(h, base);
       if (run.split)
@@ -826,17 +959,26 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       s.reused      = [h.draw lightStats].directionalShadowReused;
       if (run.verify)
       {
-        const bool changed = i == 0 || previous.level != s.level || previous.levels != s.levels ||
-                             path[previous.point].doorTime != p.doorTime;
+        const bool changed = i == 0 || moved ||
+            (multiple ? previous.levels != s.levels : previous.level != s.level);
         Check(s.reused == (!run.redraw && !changed) && s.reused == (s.shadows == 0),
               "incorrect building shadow invalidation");
       }
-      Check([h.draw lightStats].submitted == block.otherLights + size_t(p.doorTime > 0),
+      Check([h.draw lightStats].submitted == block.lights,
             "lost building lamp");
       if (s.passage == Passage::Blocked)
       {
         // A failed load is terminal for this attempt, not permission to enter.
-        point = path.size();
+        if (tour && p.area == VisitArea::Entrance)
+        {
+          // Resume outside at the next street action, without crossing the door.
+          do
+            ++point;
+          while (point < path.size() && NeedsInterior(path[point].area));
+          waitingSince = Clock::now();
+        }
+        else
+          point = path.size();
         continue;
       }
       if (s.passage == Passage::Wait)
@@ -1310,7 +1452,8 @@ int main(int argc, char **argv)
             "--cargo-replay OR shaders town.json --equipment-replay OR shaders town.json "
             "--building-lod directory [--add-lod asset directory] [--level 0|1|2] [--hz N] "
             "[--verify] [--world-shadows | --split-shadows] "
-            "[--hold-half | --visit] [--part-delay N | --stream [--settle]] [--load-stats]");
+            "[--hold-half | --visit [--visit-reference file]] [--part-delay N | --stream "
+            "[--settle]] [--load-stats]");
       Options opt;
       if (argc == 4 && std::string_view(argv[3]) == "--cargo-replay")
         opt.replay = true;

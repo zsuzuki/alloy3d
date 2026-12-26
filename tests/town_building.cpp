@@ -263,6 +263,58 @@ void CheckVisits()
   }
 }
 
+void CheckShopWalk()
+{
+  using Area = VisitArea;
+  constexpr std::array<size_t, 6> order{1, 0, 2, 1, 0, 2};
+  for (unsigned hz : {0u, 1u, 60u, 120u})
+  {
+    const auto                      path = ShopWalk(.9f, hz);
+    std::array<float, Shops.size()> doors{};
+    size_t                          entered = 0, exited = 0, banks = 0;
+    float                           previous = -1;
+    simd_float3                     outside{};
+    for (const auto &p : path)
+    {
+      Check(p.time > previous && p.shop < Shops.size() &&
+                simd_length_squared(simd_cross(p.target - p.eye, simd_float3{0, 1, 0})) > 1e-8f,
+            "invalid tour time, camera or shop");
+      previous = p.time;
+      if (p.doorTime >= 0)
+        doors[p.shop] = p.doorTime;
+      if (p.area == Area::Entrance)
+      {
+        Check(entered == exited && entered < order.size() && p.shop == order[entered] &&
+                  p.visit == entered / 3 + 1,
+              "unexpected store entrance");
+        // Deterministic missing-floor test, independent of the actual worker.
+        Check(CheckPassage(p.area, 1, true, false, true) == Passage::Wait &&
+                  CheckPassage(p.area, 0, true, false, true) == Passage::Advance,
+              "invalid tour readiness gate");
+        outside = p.eye;
+        ++entered;
+      }
+      if (NeedsInterior(p.area))
+        Check(entered == exited + 1 && p.shop == order[exited] && doors[p.shop] == .899f,
+              "lost open door during tour");
+      if (p.area == Area::Exit)
+      {
+        Check(simd_distance(outside, p.eye) < .001f, "did not return outside");
+        ++exited;
+      }
+      if (p.area == Area::Bank)
+      {
+        ++banks;
+        Check(exited == 3 * banks && simd_distance(path.front().eye, p.eye) < .001f,
+              "missed tour checkpoint");
+        Check(doors == (banks == 1 ? std::array{.899f, .45f, .899f} : std::array{0.f, 0.f, 0.f}),
+              "lost independent door states");
+      }
+    }
+    Check(banks == 2 && exited == order.size(), "incomplete tour");
+  }
+}
+
 int main()
 {
   try
@@ -271,6 +323,7 @@ int main()
     CheckCache();
     CheckBlock();
     CheckVisits();
+    CheckShopWalk();
 
     std::vector<WalkPoint> walk    = {{0, {0, 1, 0}, {0, 2, 0}, 0},
                                       {1, {4, 1, 0}, {4, 2, 0}, 0},

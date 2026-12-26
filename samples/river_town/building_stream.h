@@ -125,7 +125,11 @@ public:
 
   void       include(size_t asset, const Lod &lod) { requests_.include(asset, lod); }
   Lod::Parts ready(size_t asset) const { return requests_.ready(asset); }
-  size_t     requestedCount() const { return requests_.count(); }
+  bool       failed(size_t asset, unsigned level) const
+  {
+    return (failures_.at(asset) & Lod::parts(level)).any();
+  }
+  size_t requestedCount() const { return requests_.count(); }
 
   void update()
   {

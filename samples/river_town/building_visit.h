@@ -1,5 +1,6 @@
 #pragma once
 #include "building_lod.h"
+#include <numbers>
 
 namespace river_town
 {
@@ -90,6 +91,125 @@ inline std::vector<WalkPoint> VisitWalk(const std::vector<WalkPoint> &source, Vi
     }
   }
   return result;
+}
+
+// Fixed cameras for the v1 block, indexed independently of town.json order.
+// At a new stop the previous door state is observed, never reset on arrival.
+struct ShopStop
+{
+  std::string_view id;
+  simd_float3      origin;
+  float            yaw;
+};
+inline constexpr std::array<ShopStop, 3> Shops{{
+    {"spindle", {5, 0, -11}, 0},
+    {"baker", {-4, 0, -11}, 0},
+    {"lane", {27, 0, -4}, -std::numbers::pi_v<float> / 2},
+}};
+
+inline std::vector<WalkPoint> ShopWalk(float duration, unsigned hz)
+{
+  if (!std::isfinite(duration) || std::abs(duration - .9f) > 1e-5f || hz > 120)
+    throw std::invalid_argument("expected v1 shop door and walk frequency");
+  constexpr float        hold = -1, half = .45f, open = .899f;
+  constexpr simd_float3  bank{-40, 1.755f, 0}, view{5, 3, -6};
+  std::vector<WalkPoint> path;
+  for (unsigned visit : {1u, 2u})
+  {
+    size_t shop = 1;
+    // Keep every waypoint, including the exact first and last sample of a
+    // crossing. Interpolated points leaving the store still require its floor.
+    auto move = [&](simd_float3 eye,
+                    simd_float3 target,
+                    VisitArea   area = VisitArea::Street,
+                    float       from = hold,
+                    float       to   = hold)
+    {
+      WalkPoint p{0, eye, target, to, area, visit, shop};
+      if (!path.empty())
+      {
+        const auto a  = path.back();
+        float      dt = std::max(simd_distance(a.eye, eye) / 1.55f, std::abs(to - from));
+        if (!dt)
+          dt = .25f;
+        p.time = a.time + dt;
+        for (unsigned j = 1; hz && float(j) / hz < dt - .0001f; ++j)
+        {
+          float      t       = float(j) / hz / dt;
+          const auto between = area == VisitArea::Inside || area == VisitArea::Exit
+                                   ? VisitArea::Inside
+                                   : VisitArea::Street;
+          path.push_back({a.time + float(j) / hz,
+                          a.eye + (eye - a.eye) * t,
+                          a.target + (target - a.target) * t,
+                          from + (to - from) * t,
+                          between,
+                          visit,
+                          shop});
+        }
+      }
+      path.push_back(p);
+    };
+
+    auto enter = [&](size_t index)
+    {
+      shop              = index;
+      const auto &stop  = Shops[shop];
+      auto        local = [&](float x, float y, float z)
+      {
+        const float c = std::cos(stop.yaw), s = std::sin(stop.yaw);
+        return stop.origin + simd_float3{c * x + s * z, y, c * z - s * x};
+      };
+      const float counter = index == 0 ? -2.08f : -1.82f;
+      const auto  outside = local(0, 1.8f, 6.32f), front = local(0, 1.5f, 1);
+      const auto  aisle = local(-.2f, 1.8f, 3.62f), goods = local(counter, 1.35f, -.82f);
+      move(outside, front);
+      if (visit == 1)
+        move(outside, front, VisitArea::Street, 0, half);
+      if (visit == 1 || index == 1)
+        move(outside, front, VisitArea::Entrance, half, open);
+      else
+        move(outside, front, VisitArea::Entrance);
+      move(aisle, goods, VisitArea::Inside);
+      move(local(counter, 1.8f, 2.19f), goods, VisitArea::Inside);
+      move(aisle, goods, VisitArea::Inside);
+      move(outside, front, VisitArea::Exit);
+      if (visit == 2 || index == 1)
+        move(outside, front, VisitArea::Street, open, half);
+      if (visit == 2)
+        move(outside, front, VisitArea::Street, half, 0);
+    };
+
+    // Cross the bridge, visit both orientations of the bakery and the shop
+    // between them. Retrace the street to retire both sets of interiors.
+    if (visit == 1)
+      move(bank, view);
+    move(simd_float3{-20, 1.755f, 0}, view);
+    move(simd_float3{-4, 1.755f, 0}, simd_float3{-4, 1.6f, -10});
+    enter(1);
+    enter(0);
+    struct Corner
+    {
+      simd_float3 eye, target;
+    };
+    constexpr std::array<Corner, 4> street{{
+        {{9.4f, 1.755f, -4.68f}, {17, 2, -6}},
+        {{9.8f, 1.755f, -4.28f}, {19, 2, -6}},
+        {{10.5f, 1.787f, -4.28f}, {21, 2, -6}},
+        {{10.8f, 1.787f, -3.98f}, {23, 2, -6}},
+    }};
+    for (const auto &corner : street)
+      move(corner.eye, corner.target);
+    enter(2);
+    for (auto it = street.rbegin(); it != street.rend(); ++it)
+      move(it->eye, it->target);
+    move(simd_float3{5, 1.8f, -4.68f}, simd_float3{5, 1.5f, -10});
+    move(simd_float3{-4, 1.8f, -4.68f}, simd_float3{-4, 1.5f, -10});
+    move(simd_float3{-4, 1.755f, 0}, view);
+    move(simd_float3{-20, 1.755f, 0}, view);
+    move(bank, view, VisitArea::Bank);
+  }
+  return path;
 }
 
 enum class Passage

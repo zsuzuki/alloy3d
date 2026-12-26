@@ -30,6 +30,7 @@ struct WalkPoint
   float       doorTime;
   VisitArea   area  = VisitArea::Street;
   unsigned    visit = 0;
+  size_t      shop  = 0; // Index into Shops for the three-store walk only.
 };
 
 // Preserve the endpoints, including a final fractional sample interval.

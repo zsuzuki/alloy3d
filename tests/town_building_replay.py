@@ -164,6 +164,101 @@ def check_visits(selected):
         assert rows[0]['pixel_hash'] == rows[-1]['pixel_hash']
 
 
+def check_shop_visits(other):
+    args = ('--add-lod', 'shop_house_02', other, '--visit')
+    order = ['baker', 'spindle', 'lane'] * 2
+    shops = ('spindle', 'baker', 'lane')
+
+    def check_frames(rows, reference_args):
+        # Render what the worker actually delivered, including repeated waits.
+        # A reference uses intact GLBs even when the test removed an interior.
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / 'observed.txt'
+            trace.write_text(''.join(f"{r['sample']} {r['building_levels']}\n" for r in rows))
+            refs = replay(*reference_args, '--world-shadows', '--visit-reference', trace)
+        assert len(rows) == len(refs)
+        for i, (r, ref) in enumerate(zip(rows, refs)):
+            for key in ('time_s', 'visit_shop', 'area', 'level', 'door_s', 'lamp',
+                        'shop_doors', 'shop_lamps', 'draws', 'pixel_hash'):
+                assert r[key] == ref[key], (i, key)
+            if r['reused'] == '0':
+                assert r['shadow_draws'] == ref['shadow_draws']
+            k = shops.index(r['visit_shop'])
+            assert r['level'] == r['building_levels'][k]
+            assert r['lamp'] == r['shop_lamps'][k]
+            assert r['door_s'] == r['shop_doors'].split('|')[k]
+            if i:
+                prev = rows[i-1]
+                assert 0 <= int(r['loaded']) - int(prev['loaded']) <= 1
+                for j in range(3):
+                    if j != k:
+                        assert r['shop_lamps'][j] == prev['shop_lamps'][j]
+                        assert r['shop_doors'].split('|')[j] == prev['shop_doors'].split('|')[j]
+            if r['passage'] == 'wait':
+                assert r['area'] in ('entrance', 'bank')
+                assert rows[i+1]['sample'] == r['sample']
+                if r['area'] == 'entrance':
+                    assert r['level'] != '0' and r['requested_level'] == '0'
+            if r['area'] in ('inside', 'exit') or (
+                    r['area'] == 'entrance' and r['passage'] == 'advance'):
+                assert r['level'] == '0' and r['lamp'] == r['door_target_open'] == '1'
+                assert r['door_s'] == '0.899'
+
+    ref = replay(*args, '--world-shadows')
+    settled = replay(*args, '--stream', '--settle')
+    last = {r['sample']: r for r in settled}
+    assert len(last) == len(ref)
+    for row in ref:
+        for key in ('draws', 'pixel_hash', 'building_levels', 'shop_lamps', 'shop_doors'):
+            assert last[row['sample']][key] == row[key]
+
+    rows = replay(*args, '--stream')
+    check_frames(rows, args)
+    assert all(r['failed'] == '0' and r['passage'] != 'blocked' for r in rows)
+    for area in ('entrance', 'exit'):
+        assert [r['visit_shop'] for r in rows
+                if r['area'] == area and r['passage'] == 'advance'] == order
+    assert sum(r['area'] == 'inside' for r in rows) == 18
+    banks = [r for r in rows if r['area'] == 'bank' and r['passage'] == 'advance']
+    assert [(r['shop_doors'], r['shop_lamps']) for r in banks] == [
+        ('0.899|0.45|0.899', '111'), ('0|0|0', '000')]
+    assert all(r['building_levels'] == '222' and r['resident'] == '4' and
+               r['pending'] == '0' and r['released'] == r['evicted'] and
+               r['live_buffers'] == rows[0]['live_buffers'] for r in banks)
+    assert int(banks[1]['released']) > int(banks[0]['released']) > 0
+    assert rows[0]['pixel_hash'] == banks[-1]['pixel_hash']
+    # The first shop is still half closed when we return. The two other
+    # doors remain open until we have walked back out of those shops.
+    arrival = next(r for r in rows if r['visit'] == '2' and r['visit_shop'] == 'baker')
+    assert arrival['door_s'] == '0.45' and arrival['door_target_open'] == '0'
+    exits = [r['shop_lamps'] for r in rows if r['area'] == 'exit']
+    assert exits == ['010', '110', '111', '111', '101', '001']
+
+    # A failed request for spindle can overlap a successful bakery entrance.
+    # A failed shared interior instead blocks both bakeries, not spindle.
+    for broken, blocked in [(root / 'building-lod', {'spindle'}), (other, {'baker', 'lane'})]:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / 'incomplete'
+            folder.mkdir()
+            for name in ['building-lod.json', 'sizes.json', 'equipment.glb', 'shell.glb',
+                         'visible.glb', 'far.glb', *[p.name for p in broken.glob('*.png')]]:
+                shutil.copyfile(broken / name, folder / name)
+            if broken != other:
+                shutil.copyfile(broken / 'walk.json', folder / 'walk.json')
+            failed = replay('--visit', '--stream', '--settle', '--add-lod', 'shop_house_02',
+                            folder if broken == other else other,
+                            folder=folder if broken != other else root / 'building-lod')
+        check_frames(failed, args)
+        denied = [r for r in failed if r['passage'] == 'blocked']
+        assert [r['visit_shop'] for r in denied] == [s for s in order if s in blocked]
+        assert all(r['area'] == 'entrance' and r['failed'] == '1' for r in denied)
+        assert all(r['visit_shop'] not in blocked for r in failed if r['area'] in ('inside', 'exit'))
+        assert [r['visit_shop'] for r in failed if r['area'] == 'exit'] == [
+            s for s in order if s not in blocked]
+        assert any(r['area'] == 'inside' and r['failed'] == '1' for r in failed)
+        assert failed[-1]['area'] == 'bank' and failed[-1]['passage'] == 'advance'
+
+
 def check_block():
     # Use spindle geometry at the baker/lane transforms. The two asset IDs
     # have the same v1 equipment contract. Never touch the production package.
@@ -199,6 +294,7 @@ def check_block():
             spindle, baker, lane = map(int, row['building_levels'])
             assert int(row['resident']) == len(parts[spindle]) + len(parts[baker] | parts[lane])
             assert row['released'] == row['evicted'] and row['pending'] == '0'
+        check_shop_visits(other)
         # Same filename, different asset. Only the two additional placements
         # must keep their previous level when this interior is unavailable.
         (other / 'interior.glb').unlink()
@@ -209,6 +305,10 @@ def check_block():
 
 
 check_block()
+bakery = root / 'building-lod-shop_house_02'
+if (bakery / 'building-lod.json').is_file():
+    check_shop_visits(bakery)
+
 for mode in [[], ['--hold-half']]:
     selected = replay(*mode)
     split = replay(*mode, '--split-shadows')

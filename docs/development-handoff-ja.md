@@ -1,6 +1,6 @@
 # Alloy3D 開発の引き継ぎ
 
-**Phase 5.2b の雑貨店1棟は Step 3（入口の準備待ち・退出・再訪）まで検証済み。複数棟の共通キューと棟別の描画リストを実装し、3棟の往復を確認。複数店舗への入退店と街区HLODは未実施。** 初回の記録は本体 `main` の `378111e` が基準。開発方針は [AGENTS.md](../AGENTS.md)、以後の進捗は [大規模描画の開発計画](large-scene-plan-ja.md) とGit履歴を確認する。
+**Phase 5.2b の雑貨店1棟は Step 3（入口の準備待ち・退出・再訪）まで検証済み。複数棟の共通キューと棟別の描画リストを実装し、3店舗への入退店・再訪・読み込み失敗時の動作を確認。街区HLODは未実施。** 初回の記録は本体 `main` の `378111e` が基準。開発方針は [AGENTS.md](../AGENTS.md)、以後の進捗は [大規模描画の開発計画](large-scene-plan-ja.md) とGit履歴を確認する。
 
 ## 最初の10分
 
@@ -31,7 +31,8 @@
 4. **読み込み前のLOD判定。** 遅延試験で検証した `sizes.json` の `displays.lod0.bounds_m` を使い、部材ごとの記録から求めた上下端と照合し、読み込み時に各部材の境界を検査する。現在の軽量モデル自身の境界で再判定しない。投影高さの試験値は接近時0.30と1.00、離脱時0.85と0.26。中心から水平9m未満は詳細優先。全建物共通の仕様ではない。
 5. **Step 3は専用経路で検証済み。** `--visit` は [building_visit.h](../samples/river_town/building_visit.h) を使い、扉の開閉途中と全開で離脱・再訪し、2回入退店する。 状態の識別子は配置IDと設備ID。GLB名、ポインター、クリップ番号ではない。扉は開度と動作方向、灯火は点灯状態を保持し、初期の全閉・消灯は初回のみ。再読み込み時は操作先を解決し直す。入口で必要な床・壁・設備が間に合わなければ進入を待ち、入室中や出口で必要な部材は外さない。描画省略を通行許可にしない。現在の経路は撮影用で、実行時の衝突判定やディスクへのセーブは未実装。
 
-6. **[複数棟のストリーミング](../samples/river_town/README.md#複数棟のストリーミング)を実装。** `--add-lod shop_house_02 ディレクトリ` で `baker` と `lane` をまとめて置換する。部材はアセット単位で共有し、設備の操作とLODは配置単位で分ける。自動試験は雑貨店を複製した合成3棟。制作中の `shop_house_02` もチェックサム確認済みのコピーで85地点を試した。正式な基準データには加えていない。
+6. **[複数棟のストリーミング](../samples/river_town/README.md#複数棟のストリーミング)を実装。** `--add-lod shop_house_02 ディレクトリ` で `baker` と `lane` をまとめて置換する。部材はアセット単位で共有し、設備の操作とLODは配置単位で分ける。自動試験は雑貨店を複製した合成3棟でも動く。
+7. **[3店舗への入退店と再訪](../samples/river_town/README.md#3店舗への入退店と再訪)を検証。** 制作側の `8b947a8` でパン屋が確定。`--add-lod shop_house_02 ディレクトリ --visit` は `baker` → `spindle` → `lane` を2周する。入店は訪問先の必要部材だけで判断し、失敗した店内を飛ばして次の店舗へ進む。対岸では両アセットの遠景・設備だけに戻るまで待つ。実景の60Hz補間4走行は入口待ちなし。初期化の中央値は先読み5.878ms、非同期2.251ms。GPU時間はほぼ同じで、切替時の送信間隔は延びた。
 
 ### 完了の判断基準
 
@@ -63,9 +64,12 @@ ctest --test-dir build -j 3 --output-on-failure
 t="$PWD/../alloy3d-river-town/build"
 (cd "$t" && shasum -a 256 -c ../layout/harbour-v1.sha256)
 (cd "$t/building-lod" && shasum -a 256 -c assets.sha256)
+if test -d "$t/building-lod-shop_house_02"; then
+  (cd "$t/building-lod-shop_house_02" && shasum -a 256 -c assets.sha256)
+fi
 ```
 
-初回街区20件と部材関連12件が基準。差があれば生成や上書きをせず、版と制作状況を確認する。次の例は標準設定と分けてビルドする。片方しかない場合は該当する指定だけを使う。
+初回街区20件と各部材セット12件を照合する。パン屋の対応表があれば `town_building_replay` は実物での入退店試験も実行する。差があれば生成や上書きをせず、版と制作状況を確認する。次の例は標準設定と分けてビルドする。片方しかない場合は該当する指定だけを使う。
 
 ```sh
 b=build/town-tests
@@ -97,6 +101,9 @@ walk --stream --verify > "$out/stream-check.csv"
 walk --stream --verify --settle > "$out/settled.csv"
 walk --visit --part-delay 20 --verify > "$out/visit-delay.csv"
 walk --visit --stream --verify > "$out/visit.csv"
+if test -f "$t/building-lod-shop_house_02/building-lod.json"; then
+  walk --add-lod shop_house_02 "$t/building-lod-shop_house_02" --visit --stream --verify > "$out/shops.csv"
+fi
 walk --hz 60 --load-stats > "$out/preload.csv"
 walk --hz 60 --stream > "$out/stream.csv"
 walk --hz 60 --verify --world-shadows > "$out/reference.csv"
@@ -165,7 +172,7 @@ walk --hz 60 --level 0 > "$out/fixed2.csv"
 
 次の順序は、性能の支配要因と制作側の進捗に応じて見直す。
 
-1. `shop_house_02` の制作版が確定したら3棟の実景で検証を継続する。複数店舗の入口を通る経路では、準備待ち・失敗・入室中の保持を訪問先ごとに判断する。現在の `--visit` は雑貨店のみ。次の部材候補は `shop_house_03`（`herbs`）、`warehouse_01`（`wharf`、`east_store`）。大量配置の合成試験は本体側で生成し、実景と区別する。
+1. 現在の3店舗の入退店は初回街区の固定経路。全6棟への展開に向けた次の部材候補は `shop_house_03`（`herbs`）、`warehouse_01`（`wharf`、`east_store`）。大量配置の合成試験は本体側で生成し、実景と区別する。
 2. 街区HLODは静的な外観だけを集約する。入室可能な建物を基本とし、橋・路地・開口を残す。扉・灯火・水面・可動荷物を焼き込まない。集約対象の配置IDを記録し、個別表示と同時に描かない。[場面の設計](large-scene-samples-ja.md)・[資産の分担](river-town-assets-ja.md)
 3. 実景でのGPU選別、区画単位の永続配置更新、テクスチャ常駐管理を測定する。影の分離は負荷条件が変わったときに再評価する。
 4. Phase 6の室内外の可視判定・Hi-Zは未実施。Apple GPUでの深度保存・追加パスの費用を含め、通常・逆深度、MSAA、開口、急旋回、遮蔽物の消失を検証する。不確かな場合は描画する。
