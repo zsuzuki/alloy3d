@@ -1,6 +1,6 @@
 # Alloy3D 開発の引き継ぎ
 
-**Phase 5.2b の雑貨店は Step 1（CPU側の常駐管理とLOD切替）まで完了。次は Step 2、実際のGLBの非同期読み込みと解放。** 初回の記録は本体 `main` の `378111e` が基準。開発方針は [AGENTS.md](../AGENTS.md)、以後の進捗は [大規模描画の開発計画](large-scene-plan-ja.md) とGit履歴を確認する。
+**Phase 5.2b の雑貨店は Step 2（GLBの非同期読み込みと解放）まで完了。次は Step 3、入口での準備待ち・退出と再訪の検証。** 初回の記録は本体 `main` の `378111e` が基準。開発方針は [AGENTS.md](../AGENTS.md)、以後の進捗は [大規模描画の開発計画](large-scene-plan-ja.md) とGit履歴を確認する。
 
 ## 最初の10分
 
@@ -9,11 +9,11 @@
 3. [街のベンチと最新の実測](../samples/river_town/README.md) を読む。`samples/river_town/bench.mm` の `Building` と `ReplayBuilding()`、`building_lod.h` の `BuildingLod`、`tests/town_building.cpp` と `tests/town_building_replay.py` を確認する。
 4. 下記の手順で変更前の基準を再現する。履歴をたどるなら `7076bfd`（設備状態）→ `6f09bd9`（部材別LOD）→ `378111e`（影の分離試験）。既定の経路を残したまま新しい方式を比較できるようにする。
 
-## 次の実装：部材の非同期読み込み
+## 雑貨店の部材ストリーミングと次の実装
 
 ### 現在できること、できないこと
 
-`--building-lod` は元の配置順を保って `spindle` だけを置換する。5部材を先読みし、3段階の提出リストを作り、全段階で同一の設備モデルを共有する。`--part-delay N` で部材ごとの準備待ちを再現できる。**Metalではまだ5部材を保持し、表示する部材が減っても資源は解放されない。**
+`--building-lod` は元の配置順を保って `spindle` だけを置換する。5部材を先読みし、3段階の提出リストを作り、全段階で同一の設備モデルを共有する。`--part-delay N` で部材ごとの準備待ちを再現できる。実際に読み替える場合は代わりに [`--stream`](../samples/river_town/README.md#雑貨店の非同期読み込みと解放phase-52b-step-2) を指定する。
 
 | 段階 | 使用部材（各 `.glb`） | 三角形 / パーツ | 参照するMetal資源 |
 | --- | --- | ---: | ---: |
@@ -21,15 +21,15 @@
 | 1 | `shell`、`visible`、`equipment` | 10,169 / 55 | 8,156,318 B |
 | 2 | `far`、`equipment` | 3,879 / 17 | 7,511,058 B |
 
-5部材の合計は重複を除き8,546,256 B。`level_bytes` はその段階が参照する資源、`resident_bytes` は全5部材の資源であり、プロセス全体や解放後の実メモリではない。設備と画像が共通なので、三角形数に比例してメモリが減るとは限らない。
+5部材の合計は重複を除き8,546,256 B。`level_bytes` はその段階が参照する資源、`resident_bytes` は取り込み済みで参照が残る部材の資源（先読み版は全5部材）であり、プロセス全体や解放後の実メモリではない。設備と画像が共通なので、三角形数に比例してメモリが減るとは限らない。
 
-### 実装を分ける案
+### 実装状況と残る作業
 
 1. **CPUの常駐管理は検証済み。** 最初に `far` と `equipment` を確保する。以降は `request` → `updateCache` → `handoff` の順に使う。表示中と要求中の部材の和を保持し、そろったフレームで色と影を一緒に切り替える。実際のキャッシュとテスト用の値で失敗・取り消し・遅着を検証し、描画側では `DelayedParts` で遅延を制御している。
-2. **実際の読み込みと接続する。** [StreamingCache](../include/alloy3d/streaming_cache.h) と [谷の実装](../samples/open_world/world.h) を先に調べる。`Update()` は要求集合に含まれない常駐項目を外すため、次のLODだけを渡すと現在表示中の部材まで失う。逆に、現在の3つの `scenes` が全モデルへの強い参照を持ったままでは解放できない。部材の識別情報と常駐中の実体を分ける。
-3. **スレッドと寿命を確認する。** アプリの `CreateModelLoader()` はワーカーから利用可能だが、描画・モデル操作は所有側で行う。`StreamingCache` は単一ワーカーで、破棄時に終了を待つ。依存する資源を先に壊さない。街のベンチはアプリの `ModelPtr` ではなく `tests/render_harness.h` と `MetalModel` を使う。アプリのAPIをそのまま呼べるとは限らない。`application/src/renderer.mm` のデバイス保持と `@autoreleasepool` を参考にし、描画用の `Harness` 全体をワーカーから操作しない。
+2. **GLBの非同期読み込みは実装済み。** [BuildingStream](../samples/river_town/building_stream.h) は雑貨店専用の [StreamingCache](../include/alloy3d/streaming_cache.h) を持つ。起動後の取り込みは1フレーム最大1件。必須の遠景と設備がなければ起動失敗、内装の読み込みが失敗しても表示は維持する。
+3. **スレッドと寿命。** ワーカーは保持したデバイスとファイルパスを使う。描画側で部材を組み立て、同じスロットのGPU完了後に古い提出リストを手放す。非同期版は他の段階のリストを常駐させない。`--verify` の弱参照で頂点・インデックスバッファが往復後に34個に戻ることを確認した。
 4. **読み込み前のLOD判定。** 遅延試験で検証した `sizes.json` の `displays.lod0.bounds_m` を使い、詳細版がそろった時点で実際の上下端と照合する。現在の軽量モデル自身の境界で再判定しない。投影高さの試験値は接近時0.30と1.00、離脱時0.85と0.26。中心から水平9m未満は詳細優先。全建物共通の仕様ではない。
-5. **設備状態と通行を守る。** 状態の識別子は配置IDと設備ID。GLB名、ポインター、クリップ番号ではない。扉は開度と動作方向、灯火は点灯状態を保持し、初期の全閉・消灯は初回のみ。再読み込み時は操作先を解決し直す。入口で必要な床・壁・設備が間に合わなければ進入を待ち、入室中や出口で必要な部材は外さない。描画省略を通行許可にしない。現在の経路は撮影用で、実行時の衝突判定やディスクへのセーブは未実装。
+5. **次のStep 3で設備状態と通行を検証する。** 状態の識別子は配置IDと設備ID。GLB名、ポインター、クリップ番号ではない。扉は開度と動作方向、灯火は点灯状態を保持し、初期の全閉・消灯は初回のみ。再読み込み時は操作先を解決し直す。入口で必要な床・壁・設備が間に合わなければ進入を待ち、入室中や出口で必要な部材は外さない。描画省略を通行許可にしない。現在の経路は撮影用で、実行時の衝突判定やディスクへのセーブは未実装。
 
 ### 完了の判断基準
 
@@ -91,6 +91,9 @@ walk() { town --building-lod "$t/building-lod" "$@"; }
 town --equipment-replay > "$out/equipment.csv"
 walk --verify > "$out/walk.csv"
 walk --hold-half --verify > "$out/half.csv"
+walk --stream --verify > "$out/stream-check.csv"
+walk --hz 60 --load-stats > "$out/preload.csv"
+walk --hz 60 --stream > "$out/stream.csv"
 walk --hz 60 --verify --world-shadows > "$out/reference.csv"
 walk --hz 60 --verify --split-shadows > "$out/split-check.csv"
 python3 - "$out" <<'PY'
@@ -157,7 +160,7 @@ walk --hz 60 --level 0 > "$out/fixed2.csv"
 
 次の順序は、性能の支配要因と制作側の進捗に応じて見直す。
 
-1. 雑貨店の非同期読み込みを検証後、制作側の部材がそろえば `shop_house_02`（`baker`、`lane`）、`shop_house_03`（`herbs`）、`warehouse_01`（`wharf`、`east_store`）へ拡大する。大量配置の合成試験は本体側で生成し、実景と区別する。
+1. 雑貨店の入退店と再訪を検証後、制作側の部材がそろえば `shop_house_02`（`baker`、`lane`）、`shop_house_03`（`herbs`）、`warehouse_01`（`wharf`、`east_store`）へ拡大する。大量配置の合成試験は本体側で生成し、実景と区別する。
 2. 街区HLODは静的な外観だけを集約する。入室可能な建物を基本とし、橋・路地・開口を残す。扉・灯火・水面・可動荷物を焼き込まない。集約対象の配置IDを記録し、個別表示と同時に描かない。[場面の設計](large-scene-samples-ja.md)・[資産の分担](river-town-assets-ja.md)
 3. 実景でのGPU選別、区画単位の永続配置更新、テクスチャ常駐管理を測定する。影の分離は負荷条件が変わったときに再評価する。
 4. Phase 6の室内外の可視判定・Hi-Zは未実施。Apple GPUでの深度保存・追加パスの費用を含め、通常・逆深度、MSAA、開口、急旋回、遮蔽物の消失を検証する。不確かな場合は描画する。

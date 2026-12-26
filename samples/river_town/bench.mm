@@ -1,7 +1,8 @@
 // Optional, external River Town v1 dataset. Never rewrite the source assets.
 #include "render_harness.h"
 #include "equipment_binding.h"
-#include "building_lod.h"
+#include "building_stream.h"
+#include <atomic>
 #include <charconv>
 #include <iostream>
 #include <fstream>
@@ -27,6 +28,7 @@ struct BuildingRun
   int      level     = -1;
   unsigned hz        = 0;
   unsigned partDelay = 0;
+  bool     stream = false, loadStats = false;
   bool     verify = false, redraw = false, holdHalf = false, split = false;
 };
 
@@ -40,6 +42,10 @@ BuildingRun ParseBuilding(int argc, char **argv)
     std::string_view flag(argv[i]);
     if (flag == "--verify" && !run.verify)
       run.verify = true;
+    else if (flag == "--stream" && !run.stream)
+      run.stream = true;
+    else if (flag == "--load-stats" && !run.loadStats)
+      run.loadStats = true;
     else if (flag == "--hold-half" && !run.holdHalf)
       run.holdHalf = true;
     else if (flag == "--split-shadows" && !run.split && !run.redraw)
@@ -72,6 +78,8 @@ BuildingRun ParseBuilding(int argc, char **argv)
       throw std::invalid_argument("invalid building option");
   }
   Check(!run.partDelay || run.level < 0, "part delay requires automatic LOD");
+  Check(!run.stream || (run.level < 0 && !run.partDelay),
+        "stream requires automatic LOD without simulated delay");
   return run;
 }
 
@@ -188,14 +196,75 @@ alloy3d::CameraData Camera(NSArray *view)
 
 struct Building
 {
-  std::array<std::vector<Placement>, 3> scenes;
-  std::array<size_t, 3>                 triangles{}, levelBytes{};
-  size_t                                residentBytes = 0;
-  Model                                 equipment;
-  float                                 centerY, radius;
-  simd_float3                           origin;
+  using Lod   = river_town::BuildingLod;
+  using Scene = std::vector<Placement>;
+  const Scene                                &base;
+  size_t                                      index = 0;
+  std::array<std::vector<std::string>, 3>     names;
+  std::array<std::shared_ptr<Scene>, 3>       scenes;
+  std::array<size_t, 3>                       triangles{}, levelBytes{};
+  size_t                                      residentBytes = 0;
+  Model                                       equipment;
+  alloy3d::Bounds3D                           bounds;
+  float                                       centerY, radius;
+  simd_float3                                 origin;
+  std::unique_ptr<river_town::BuildingStream> stream;
 
-  Building(Harness &h, NSDictionary *town, std::vector<Placement> &base, const BuildingRun &run)
+  // Keep manifest order for both the color and shadow passes. The cache's
+  // priority order must never determine the order of transparent surfaces.
+  template <class Lookup> void assemble(unsigned level, Lookup lookup)
+  {
+    auto scene = std::make_shared<Scene>();
+    scene->reserve(base.size() - 1 + names[level].size());
+    scene->insert(scene->end(), base.begin(), base.begin() + index);
+    std::set<void *> active;
+    triangles[level] = levelBytes[level] = 0;
+    alloy3d::Bounds3D actual;
+    for (const auto &name : names[level])
+    {
+      auto p  = base[index];
+      p.model = lookup(name);
+      Check(bool(p.model), "missing resident building component");
+      if (level == 0)
+      {
+        alloy3d::Bounds3D box;
+        Check([p.model.get() getBounds:&box] && box.isValid(), "invalid LOD bounds");
+        actual.include(box);
+      }
+      for (ModelPart *mesh in p.model.get().parts)
+      {
+        triangles[level] += mesh.indexCount / 3;
+        for (auto resource : [mesh resourceFootprints])
+          if (active.insert(resource.identity).second)
+            levelBytes[level] += resource.bytes;
+      }
+      scene->push_back(std::move(p));
+    }
+    if (level == 0)
+    {
+      if (bounds.isValid())
+        Check(std::abs(actual.min.y - bounds.min.y) < 1e-4f &&
+                  std::abs(actual.max.y - bounds.max.y) < 1e-4f,
+              "spindle height disagrees with LOD 0");
+      else
+        bounds = actual;
+    }
+    scene->insert(scene->end(), base.begin() + index + 1, base.end());
+    scenes[level] = std::move(scene);
+  }
+
+  void assembleStreamed(unsigned level)
+  {
+    assemble(level,
+             [&](const std::string &name)
+             {
+               const auto key = std::ranges::find(Lod::files, name) - Lod::files.begin();
+               return stream->find(uint32_t(key));
+             });
+  }
+
+  Building(Harness &h, NSDictionary *town, const Scene &placements, const BuildingRun &run)
+      : base(placements)
   {
     const auto   &root  = run.folder;
     NSDictionary *spec  = ReadObject(root / "building-lod.json");
@@ -203,7 +272,6 @@ struct Building
     Check(Number(spec[@"version"]) == 1 && [spec[@"placement"] isEqual:@"spindle"] &&
               [levels isKindOfClass:[NSArray class]] && levels.count == 3,
           "invalid spindle LOD manifest");
-    size_t index = 0;
     while (index < base.size() && ![items[index][@"id"] isEqual:spec[@"placement"]])
       ++index;
     Check(index < base.size() && [items[index][@"asset"] isEqual:spec[@"asset"]] &&
@@ -211,75 +279,37 @@ struct Building
           "expected original spindle placement");
     origin = base[index].transform.position;
     Check(!base[index].model, "original spindle model was not replaced");
-    std::map<std::string, Model>         files;
+    const auto                           equipmentFile = river_town::Name(spec[@"equipment_file"]);
+    std::set<std::string>                files;
     std::array<std::set<std::string>, 3> members;
-    std::set<void *>                     resident;
-    alloy3d::Bounds3D                    bounds;
     for (unsigned level = 0; level < 3; ++level)
     {
-      auto &scene = scenes[level];
-      scene.insert(scene.end(), base.begin(), base.begin() + index);
-      NSArray *names = levels[level];
-      Check([names isKindOfClass:[NSArray class]] && names.count == 4 - level,
+      NSArray *list = levels[level];
+      Check([list isKindOfClass:[NSArray class]] && list.count == 4 - level,
             "unexpected building component count");
-      auto            &unique = members[level];
-      std::set<void *> active;
-      bool             controls = false;
-      for (NSString *name in names)
+      for (NSString *name in list)
       {
         auto key = river_town::Name(name);
         Path file(key);
-        Check(file == file.filename() && file.extension() == ".glb" && unique.insert(key).second,
+        Check(file == file.filename() && file.extension() == ".glb" &&
+                  members[level].insert(key).second,
               "expected unique local building GLB");
-        auto &part = files[key];
-        if (!part)
-          part = Load(h, root / file);
-        if ([name isEqual:spec[@"equipment_file"]])
-        {
-          controls  = true;
-          equipment = part;
-        }
-        else
-          Check([part.get() lightSwitches].empty() && ![part.get() animationCount],
-                "unexpected equipment in static component");
-        auto p  = base[index];
-        p.model = part;
-        scene.push_back(p);
-        if (level == 0)
-        {
-          alloy3d::Bounds3D box;
-          Check([part.get() getBounds:&box] && box.isValid(), "invalid LOD bounds");
-          bounds.include(box);
-        }
-        for (ModelPart *mesh in part.get().parts)
-        {
-          triangles[level] += mesh.indexCount / 3;
-          for (auto resource : [mesh resourceFootprints])
-          {
-            if (active.insert(resource.identity).second)
-              levelBytes[level] += resource.bytes;
-            if (resident.insert(resource.identity).second)
-              residentBytes += resource.bytes;
-          }
-        }
+        files.insert(key);
+        names[level].push_back(key);
       }
-      Check(controls, "missing shared building equipment");
-      scene.insert(scene.end(), base.begin() + index + 1, base.end());
+      Check(members[level].contains(equipmentFile), "missing shared building equipment");
     }
     Check(files.size() == 5 &&
               std::includes(
                   members[0].begin(), members[0].end(), members[1].begin(), members[1].end()),
           "expected LOD 1 subset of LOD 0 and separate far exterior");
-    if (run.partDelay)
+    if (run.partDelay || run.stream)
     {
-      using Lod = river_town::BuildingLod;
-      Check([spec[@"equipment_file"] isEqual:@"equipment.glb"], "unexpected spindle equipment");
+      Check(equipmentFile == Lod::files[Lod::Equipment], "unexpected spindle equipment");
       for (unsigned level = 0; level < 3; ++level)
         for (size_t key = 0; key < Lod::Count; ++key)
           Check(members[level].contains(std::string(Lod::files[key])) == Lod::parts(level)[key],
                 "spindle components disagree with residency policy");
-
-      // Use the same fixed LOD 0 extent that a cold start can read without loading geometry.
       NSDictionary *sizes    = ReadObject(root / "sizes.json");
       NSDictionary *displays = sizes[@"displays"];
       Check([displays isKindOfClass:[NSDictionary class]], "missing building displays");
@@ -287,12 +317,47 @@ struct Building
       Check([detail isKindOfClass:[NSDictionary class]], "missing detailed building");
       NSArray *box = detail[@"bounds_m"];
       Check([box isKindOfClass:[NSArray class]] && box.count == 2, "missing detailed bounds");
-      const auto low = Vector(box[0]), high = Vector(box[1]);
-      Check(simd_all(low <= high) && high.y > low.y && std::abs(low.y - bounds.min.y) < 1e-4f &&
-                std::abs(high.y - bounds.max.y) < 1e-4f,
-            "spindle height disagrees with LOD 0");
-      bounds.min = low;
-      bounds.max = high;
+      bounds.min = Vector(box[0]);
+      bounds.max = Vector(box[1]);
+      Check(bounds.isValid(), "invalid detailed bounds");
+    }
+    if (run.stream)
+    {
+      auto buffers = run.verify ? [NSHashTable weakObjectsHashTable] : nil;
+      // Drain temporary references from startup just as we do on every frame.
+      @autoreleasepool
+      {
+        stream = std::make_unique<river_town::BuildingStream>(h.device, root, buffers);
+        equipment = stream->find(Lod::Equipment);
+        for (size_t i = 0; i < [equipment.get() lightSwitches].size(); ++i)
+          Check([equipment.get() setLightSwitch:i enabled:false], "cannot disable lamp");
+        assembleStreamed(2);
+      }
+    }
+    else
+    {
+      std::map<std::string, Model> models;
+      std::set<void *>             resident;
+      for (unsigned level = 0; level < 3; ++level)
+        assemble(level,
+                 [&](const std::string &name)
+                 {
+                   auto &part = models[name];
+                   if (!part)
+                   {
+                     part = Load(h, root / name);
+                     if (name == equipmentFile)
+                       equipment = part;
+                     else
+                       Check([part.get() lightSwitches].empty() && ![part.get() animationCount],
+                             "unexpected equipment in static component");
+                     for (ModelPart *mesh in part.get().parts)
+                       for (auto resource : [mesh resourceFootprints])
+                         if (resident.insert(resource.identity).second)
+                           residentBytes += resource.bytes;
+                   }
+                   return part;
+                 });
     }
     centerY = (bounds.min.y + bounds.max.y) * .5f;
     radius  = (bounds.max.y - bounds.min.y) * .5f;
@@ -304,10 +369,15 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
                     std::vector<Placement> &base, const BuildingRun &run)
 {
   using namespace river_town;
-  auto             state = ReadEquipment(town);
-  auto            &shop  = state.at("spindle");
-  Building         building(h, town, base, run);
-  NSDictionary    *items = town[@"equipment"][[NSString stringWithUTF8String:shop.asset.c_str()]];
+  auto          state = ReadEquipment(town);
+  auto         &shop  = state.at("spindle");
+  const auto    begin = Clock::now();
+  Building      building(h, town, base, run);
+  auto          ms = [](auto dt) { return std::chrono::duration<double, std::milli>(dt).count(); };
+  const double  initMs     = ms(Clock::now() - begin);
+  const auto    firstFrame = std::make_shared<std::atomic<double>>(0);
+  auto          lastCommit = begin;
+  NSDictionary *items      = town[@"equipment"][[NSString stringWithUTF8String:shop.asset.c_str()]];
   EquipmentBinding binding(building.equipment, items, shop);
   NSDictionary    *walk   = ReadObject(run.folder / "walk.json");
   NSArray         *frames = walk[@"frames"];
@@ -337,13 +407,17 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
   [h.draw setDirectionalShadow:shadow];
   struct Sample
   {
-    unsigned level;
-    unsigned requested;
-    size_t   readyParts;
-    size_t   draws, shadows, shadowBytes;
-    bool     reused;
-    float    height;
-    double   update, submit, encode;
+    unsigned                         level;
+    unsigned                         requested;
+    size_t                           readyParts;
+    std::shared_ptr<Building::Scene> pin;
+    BuildingStream::Snapshot         resources;
+    size_t                           triangles, levelBytes;
+    double                           streamMs, interval;
+    size_t                           draws, shadows, shadowBytes;
+    bool                             reused;
+    float                            height;
+    double                           update, submit, encode;
   } samples[3]{};
   BuildingLod  lod;
   DelayedParts delayed;
@@ -352,6 +426,13 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
          "draws,shadow_draws,reused,update_ms,submit_ms,encode_ms,gpu_ms,pixel_hash,shadow_bytes";
   if (run.partDelay)
     std::cout << ",requested_level,sim_ready_parts";
+  if (run.stream)
+    std::cout
+        << ",requested_level,resident,pending,failed,loaded,evicted,discarded,released,stream_ms";
+  if (run.stream && run.verify)
+    std::cout << ",live_buffers";
+  if (run.loadStats || run.stream)
+    std::cout << ",init_ms,first_frame_ms,commit_interval_ms";
   std::cout << '\n';
   auto collect = [&](size_t i)
   {
@@ -361,10 +442,10 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     Check(cmd.status == MTLCommandBufferStatusCompleted, "building GPU command failed");
     const auto &s = samples[slot];
     std::cout << i << ',' << path[i].time << ',' << path[i].doorTime << ','
-              << (path[i].doorTime > 0) << ',' << s.level << ',' << s.height << ','
-              << building.triangles[s.level] << ',' << building.levelBytes[s.level] << ','
-              << building.residentBytes << ',' << s.draws << ',' << s.shadows << ',' << s.reused
-              << ',' << s.update << ',' << s.submit << ',' << s.encode << ',';
+              << (path[i].doorTime > 0) << ',' << s.level << ',' << s.height << ',' << s.triangles
+              << ',' << s.levelBytes << ',' << s.resources.bytes << ',' << s.draws << ','
+              << s.shadows << ',' << s.reused << ',' << s.update << ',' << s.submit << ','
+              << s.encode << ',';
     if (cmd.GPUStartTime > 0 && cmd.GPUEndTime > cmd.GPUStartTime)
       std::cout << 1000 * (cmd.GPUEndTime - cmd.GPUStartTime);
     std::cout << ',';
@@ -378,6 +459,22 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     std::cout << ',' << s.shadowBytes;
     if (run.partDelay)
       std::cout << ',' << s.requested << ',' << s.readyParts;
+    if (run.stream)
+    {
+      const auto &c = s.resources.cache;
+      std::cout << ',' << s.requested << ',' << c.resident << ',' << c.pending << ',' << c.failed
+                << ',' << c.loaded << ',' << c.evicted << ',' << c.discarded << ','
+                << s.resources.released << ',' << s.streamMs;
+      if (run.verify)
+        std::cout << ',' << s.resources.buffers;
+    }
+    if (run.loadStats || run.stream)
+    {
+      if (i == 0)
+        std::cout << ',' << initMs << ',' << firstFrame->load() << ',';
+      else
+        std::cout << ",,," << s.interval;
+    }
     std::cout << '\n';
   };
   for (size_t i = 0; i < path.size(); ++i)
@@ -396,7 +493,24 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       s.height          = alloy3d::ProjectedHeight3D(camera, center, building.radius);
       const auto offset = p.eye - building.origin;
       lod.request(s.height, std::hypot(offset.x, offset.z) < 9.f);
-      if (run.partDelay)
+      if (run.stream)
+      {
+        const auto streamStart = Clock::now();
+        // Begin has waited for and released the previous command in this slot.
+        s.pin.reset();
+        const auto prior = lod.active;
+        lod.handoff(building.stream->update(lod));
+        if (prior != lod.active)
+        {
+          building.assembleStreamed(lod.active);
+          building.scenes[prior].reset();
+        }
+        s.pin       = building.scenes[lod.active];
+        s.resources = building.stream->snapshot();
+        s.requested = lod.requested;
+        s.streamMs  = ms(Clock::now() - streamStart);
+      }
+      else if (run.partDelay)
       {
         delayed.update(lod, i, run.partDelay);
         s.requested  = lod.requested;
@@ -404,7 +518,11 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       }
       else
         lod.handoff(BuildingLod::Parts{}.set());
-      s.level    = run.level < 0 ? lod.active : unsigned(run.level);
+      s.level      = run.level < 0 ? lod.active : unsigned(run.level);
+      s.triangles  = building.triangles[s.level];
+      s.levelBytes = building.levelBytes[s.level];
+      if (!run.stream)
+        s.resources.bytes = building.residentBytes;
       auto &door = shop.doors.at("Door_01");
       if (i == 0 || path[i - 1].doorTime != p.doorTime)
       {
@@ -420,21 +538,30 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
                        position:building.origin
                        rotation:simd_float3 {}
                           scale:(simd_float3{1, 1, 1})];
-      Submit(h, building.scenes[s.level]);
+      Submit(h, *building.scenes[s.level]);
       if (run.split)
         [h.draw setDynamicShadowModel:m];
       const auto queued = Clock::now();
       h.Encode(slot, camera);
       const auto encoded = Clock::now();
+      if ((run.stream || run.loadStats) && !i)
+        [h.commands[slot] addCompletedHandler:^(id<MTLCommandBuffer>) {
+          firstFrame->store(ms(Clock::now() - begin));
+        }];
       [h.commands[slot] commit];
-      auto ms   = [](auto dt) { return std::chrono::duration<double, std::milli>(dt).count(); };
-      s.update  = ms(updated - start);
-      s.submit  = ms(queued - updated);
-      s.encode  = ms(encoded - queued);
-      s.draws   = [h.draw modelDrawCallCount];
-      s.shadows = [h.draw shadowDrawCallCount];
+      if (run.stream || run.loadStats)
+      {
+        const auto committed = Clock::now();
+        s.interval           = ms(committed - lastCommit);
+        lastCommit           = committed;
+      }
+      s.update      = ms(updated - start);
+      s.submit      = ms(queued - updated);
+      s.encode      = ms(encoded - queued);
+      s.draws       = [h.draw modelDrawCallCount];
+      s.shadows     = [h.draw shadowDrawCallCount];
       s.shadowBytes = [h.draw memoryStats].shadowMapBytes;
-      s.reused  = [h.draw lightStats].directionalShadowReused;
+      s.reused      = [h.draw lightStats].directionalShadowReused;
       if (run.verify)
       {
         const bool changed =
@@ -891,7 +1018,7 @@ int main(int argc, char **argv)
             "[--no-cull] [--frames N] [--capture new-directory] OR shaders town_a.json "
             "--cargo-replay OR shaders town.json --equipment-replay OR shaders town.json "
             "--building-lod directory [--level 0|1|2] [--hz N] [--verify] [--world-shadows | --split-shadows] "
-            "[--hold-half]");
+            "[--hold-half] [--part-delay N | --stream] [--load-stats]");
       Options opt;
       if (argc == 4 && std::string_view(argv[3]) == "--cargo-replay")
         opt.replay = true;
