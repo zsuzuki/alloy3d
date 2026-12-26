@@ -43,11 +43,32 @@ assert run['scenery_cells'] == dict(color=24, shadow=16, submitted=30)
 assert run['worst_p99_ms'] == 3 and run['times']['all']['cpu_ms']['maximum'] == 1
 assert run['times']['all']['gpu_interval_ms']['over_60'] == 1
 assert run['times']['switch']['gpu_interval_ms']['maximum'] == 20
+assert run['longest_completion_interval'] == dict(
+    frame=1801, sample=1801, area='entrance', cpu_ms=1, gpu_ms=2, gpu_interval_ms=20,
+    commit_interval_ms=4, start_after_previous_end_ms=18, commit_interval_3_later_ms=4)
+assert run['lod']['far_requests'] == 0 and run['lod']['max_far_wait_ms'] is None
 paced = summarize((dict(r, pace_hz='120') for r in rows), True, True)
 assert 'gpu_interval_ms' not in paced['times']['all'] and 'worst_p99_ms' not in paced
+assert 'longest_completion_interval' not in paced
+
+# A request can finish after several unchanged samples, or be withdrawn.
+delayed = rows.copy()
+for i, (wanted, shown) in enumerate(('23', '22', '02', '02', '00', '33', '23', '33', '03'), 10):
+    delayed[i] = dict(rows[i], requested_levels=wanted+'3'*383, building_levels=shown+'3'*383)
+delayed[24] = dict(rows[24], requested_levels='13'+'3'*382, building_levels='21'+'3'*382)
+for paced in (False, True):
+    result = summarize((dict(r, pace_hz='120') if paced else r for r in delayed), True, paced)
+    assert result['lod'] == dict(coarser_frames=6, finer_frames=run['lag_frames'] + 1,
+                                 max_detail_wait_ms=8, missed_detail_requests=1, far_requests=2,
+                                 missed_far_requests=1, delayed_far_requests=1, max_far_wait_ms=4)
+
+last = rows[:-1] + [dict(rows[-1], gpu_interval_ms='30')]
+assert summarize(last, True, False)['longest_completion_interval']['commit_interval_3_later_ms'] is None
 
 for i, changes in [(0, {'pixel_hash': '123'}), (120, {'gpu_ms': ''}), (200, {'gpu_ms': 'nan'}),
                    (0, {'init_ms': 'nan'}), (-1, {'peak_rss_bytes': '0'}),
+                   (12, {'commit_interval_ms': 'nan'}), (1800, {'building_levels': '4'*384}),
+                   (1800, {'requested_levels': '-'*384}),
                    (120, {'scenery_submitted_cells': '5'}), (12, {'scenery_color_cells': '65'}),
                    (10, {'scenery_shadow_cells': '3'}),
                    (1800, {'visit_cell': '1'}), (1802, {'level': '2'}), (-1, {'pending': '1'}),

@@ -5,15 +5,17 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 from statistics import median
 import subprocess
 
-from measure import WARMUP, distribution
+from measure import WARMUP, detail_wait, distribution, far_transitions
 
 
 VISITS = [(str(lap), str(cell), shop) for lap in (1, 2) for cell in (0, 1)
           for shop in ('baker', 'spindle', 'herbs', 'lane', 'wharf', 'east_store')]
 BUDGET = ('cpu_ms', 'gpu_ms', 'gpu_interval_ms')
+LEVELS = re.compile(r'[0-3]{384}')
 
 
 def timings(values):
@@ -36,14 +38,17 @@ def summarize(rows, stream, paced):
         fields += ('stream_ms',)
     first = prev = None
     point = peak = lag = 0
+    coarser = finer = 0
+    slowest = None
+    transitions, elapsed = [], 0.0
     submitted, color, shadow = [], [], []
     overviews = []
     for i, r in enumerate(rows):
         if (int(r['frame']) != i or int(r['sample']) != point or r['pixel_hash'] or
                 r.get('failed', '0') != '0' or r['passage'] not in ('advance', 'wait') or
                 r['placements'] != '4352' or r['blocks'] != '64' or r['asset_sets'] != '64' or
-                len(r['building_levels']) != 384 or stream != ('requested_levels' in r) or
-                (stream and len(r['requested_levels']) != 384) or
+                not LEVELS.fullmatch(r['building_levels']) or stream != ('requested_levels' in r) or
+                (stream and not LEVELS.fullmatch(r['requested_levels'])) or
                 r.get('pace_hz') != ('120' if paced else None)):
             raise ValueError(f'invalid district timing frame {i}')
         if first is None:
@@ -61,7 +66,23 @@ def summarize(rows, stream, paced):
                 r['level'] != '0' or r['door_s'] != '0.899' or r['lamp'] != '1'):
             raise ValueError(f'unsafe crossing at frame {i}')
         peak = max(peak, int(r['resident_bytes']))
-        lag += stream and r['requested_levels'] != r['building_levels']
+        if stream:
+            wanted, shown = r['requested_levels'], r['building_levels']
+            if wanted != shown:
+                lag += 1
+                # A single flight frame can have buildings in both directions.
+                coarser += any(a > w for a, w in zip(shown, wanted))
+                finer += any(a < w for a, w in zip(shown, wanted))
+            # Only changes can start or finish a request. Keep elapsed CPU
+            # submission time across identical frames, including paced waits.
+            interval = float(r['commit_interval_ms']) if i else 0
+            if not math.isfinite(interval) or interval < 0:
+                raise ValueError(f'invalid submission interval at frame {i}')
+            elapsed += interval
+            if not prev or wanted != prev['requested_levels'] or shown != prev['building_levels']:
+                transitions.append(dict(requested_levels=wanted, building_levels=shown,
+                                        commit_interval_ms=elapsed))
+                elapsed = 0.0
         combined = int(r['scenery_submitted_cells'])
         visible = int(r['scenery_color_cells'])
         casters = int(r['scenery_shadow_cells'])
@@ -82,6 +103,18 @@ def summarize(rows, stream, paced):
                     raise ValueError(f'invalid {field} at frame {i}')
                 for group in groups:
                     samples[group].setdefault(field, []).append(value)
+            if not paced:
+                interval = float(r['gpu_interval_ms'])
+                if not slowest or interval > slowest['gpu_interval_ms']:
+                    slowest = dict(frame=i, sample=int(r['sample']), area=area,
+                                   cpu_ms=float(r['cpu_ms']), gpu_ms=float(r['gpu_ms']),
+                                   gpu_interval_ms=interval,
+                                   commit_interval_ms=float(r['commit_interval_ms']),
+                                   start_after_previous_end_ms=interval - float(r['gpu_ms']),
+                                   commit_interval_3_later_ms=None)
+                elif i == slowest['frame'] + 3:
+                    # Reuse of the same in-flight slot waits for GPU completion.
+                    slowest['commit_interval_3_later_ms'] = float(r['commit_interval_ms'])
         prev = r
     if (not prev or point - WARMUP < 1800 or prev['area'] != 'overview' or
             prev['passage'] != 'advance' or any(v != VISITS for v in passed.values()) or
@@ -102,11 +135,20 @@ def summarize(rows, stream, paced):
                   peak_rss_bytes=int(prev['peak_rss_bytes']), times=stats)
     if stream:
         result['loads'] = int(prev['loaded']) - int(first['loaded'])
+        detail_ms, missed_detail = detail_wait(transitions)
+        far, missed_far = far_transitions(transitions)
+        # The compact trace preserves durations, not the original frame counts.
+        result['lod'] = dict(coarser_frames=coarser, finer_frames=finer,
+                             max_detail_wait_ms=detail_ms, missed_detail_requests=missed_detail,
+                             far_requests=len(far) + missed_far, missed_far_requests=missed_far,
+                             delayed_far_requests=sum(n > 0 for n, _ in far),
+                             max_far_wait_ms=max((ms for _, ms in far), default=None))
     if not (0 < result['init_ms'] <= result['first_frame_ms'] < math.inf and
             result['peak_rss_bytes'] > 0 and result['initial_bytes'] > 0):
         raise ValueError('missing startup or memory statistics')
     if not paced:
         result['worst_p99_ms'] = max(stats['all'][f]['p99'] for f in BUDGET)
+        result['longest_completion_interval'] = slowest
     return result
 
 
