@@ -26,6 +26,18 @@ python3 samples/model_bench/run.py build/a3m-release assets/samples/forest/groun
 - `load_ms` は描画環境の初期化後、モデル読み込みを呼び出して戻るまで。初回キャッシュの変換と保存は含み、配布用A3Mの事前変換、描画、画像比較は含まない。`peak_rss_bytes` は読み込み直後までのプロセス全体の最大常駐量で、モデル単独のメモリ量ではない。
 - `buffer_bytes` と `texture_bytes` はモデルのMetal資源を重複排除した割当量。`file_bytes` と `cache_bytes` はディスク上のデータ長。`draws` はモデルの描画命令数。`gpu_median_ms` と `gpu_p95_ms` は最初の5枚を除外した30枚のGPU時間。毎回完了を待って画素を読み戻すため、実ウィンドウのfpsを表すものではない。
 
+## 重なりの多い連続描画
+
+```sh
+python3 samples/model_bench/run.py build/a3m-release assets/samples/forest/rock.glb \
+  assets/tests/normals/flat.glb assets/tests/rendering/opaque_parts.glb \
+  --layers 64 --repeat 3 --save-reference build/layers-ref > build/layers.csv
+```
+
+`--layers 1〜256` は描画負荷の比較用。視線方向にモデルを重ね、最も遠い配置から順に一括描画する。前後の間隔の合計は視点からモデル中心までの距離の20%。最大3枚を並行処理し、画素の読み戻しは最後の1枚だけにする。計測対象は準備5枚を除く30枚の各コマンドバッファのGPU時間で、表示fpsやCPU待ちを含む経過時間ではない。基準画像名に層数が付く。指定なしでは従来どおり単体を同期描画する。
+
+`triangles` は1モデルの三角形数、`submitted_triangles` は配置数を掛けた値で、画面に残る数ではない。大規模モデルではまず少ない層数から試す。半透明パーツは通常の描画と同じく個別に並べ替える。
+
 ## GPUデータ変更前後の比較
 
 ```sh

@@ -40,10 +40,10 @@ def grid(path, side):
     return path
 
 
-def compare(build, src, folder, repeat, save, check):
+def compare(build, src, folder, repeat, save, check, layers):
     packed = folder / 'model.a3m'
     subprocess.run([build / 'alloy3d-convert', src, packed], check=True, stdout=subprocess.DEVNULL)
-    name = src.name + '.bgra'
+    name = src.name + (f'.layers{layers}' if layers else '') + '.bgra'
     reference = (check / name).read_bytes() if check else None
     for run in range(repeat):
         cache = folder / f'cache-{run}'
@@ -59,7 +59,7 @@ def compare(build, src, folder, repeat, save, check):
             asset = packed if mode == 'a3m' else src
             image = folder / 'frame.bgra'
             output = subprocess.check_output([build / 'alloy3d_model_bench', build / 'shaders/shaders.metallib',
-                                              asset, image], env=env)
+                                              asset, image, *([str(layers)] if layers else [])], env=env)
             result = json.loads(output)
             if bool(result['cache_hit']) != (mode == 'cached'):
                 raise RuntimeError(f'{src}: unexpected cache status for {mode}')
@@ -81,10 +81,13 @@ def main():
     parser.add_argument('build', type=Path)
     parser.add_argument('models', type=Path, nargs='*')
     parser.add_argument('--repeat', type=int, default=1)
+    parser.add_argument('--layers', type=int, help='overlapping instances, three frames in flight (1-256)')
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--save-reference', type=Path, help='write one new BGRA image per input')
     group.add_argument('--check-reference', type=Path, help='compare all paths against a previous build')
     args = parser.parse_args()
+    if args.layers is not None and not 1 <= args.layers <= 256:
+        parser.error('--layers must be between 1 and 256')
     if args.save_reference:
         args.save_reference.mkdir(parents=True, exist_ok=True)
     if args.repeat < 1:
@@ -100,7 +103,7 @@ def main():
             folder = root / str(i)
             folder.mkdir()
             for row in compare(args.build.resolve(), src.resolve(), folder, args.repeat,
-                               args.save_reference, args.check_reference):
+                               args.save_reference, args.check_reference, args.layers):
                 if writer is None:
                     writer = csv.DictWriter(sys.stdout, fieldnames=list(row))
                     writer.writeheader()
