@@ -4,7 +4,7 @@
 
 ## 最初の10分
 
-1. 本体で `git status -sb`、`git log -5 --oneline` を確認する。統合試験は `1203c4d` から開発し、街区の選別は `6bd8d5c`、起動時間の短縮は `899c449`、切替の分析は `f014ace`。ローカルの未pushコミットがあるので、別環境では `git merge-base --is-ancestor f014ace HEAD` で確認する。見つからなくてもリセットしない。
+1. 本体で `git status -sb`、`git log -5 --oneline` を確認する。統合試験は `1203c4d` から開発し、街区の選別は `6bd8d5c`、起動時間の短縮は `899c449`、切替の分析は `f014ace`、切替画像の照合は `3942d5f`。ローカルの未pushコミットがあるので、別環境では `git merge-base --is-ancestor 3942d5f HEAD` と、その後の[外観の予測読み込み](../samples/river_town/district-ja.md#次の外観だけを準備する)が `district.h` にあるかを確認する。見つからなくてもリセットしない。
 2. `git --no-optional-locks -C ../alloy3d-river-town status -sb` で制作側も確認する。超遠景の静的外観の計測時は `7e17c39`。4種類・6棟の通常部材と追加の `building-distant` を使用する。計測にはローカルの `build/` から照合済みの出力をコピーして使った。**本体の担当は制作側を変更しない。** 別環境で不足している場合は制作担当から提供を受けるか、外部データ不要の試験から進める。
 3. 経路は [district.h](../samples/river_town/district.h)、読み込みと描画は [bench.mm](../samples/river_town/bench.mm) の `BuildingBlock` と `ReplayBuilding()`。実際のLODでの画像比較は [town_district.py](../tests/town_district.py)、時間・メモリの判定は [district.py](../samples/river_town/district.py) にある。
 4. 下記の手順で変更前の基準を確保する。新しい方式は先読みの同じLODで画像が一致すること、全速での処理時間と実時間での準備待ちを分けて比較できることを確認する。原因を切り分けるときは [街の個別ベンチ](../samples/river_town/README.md) と [谷の固定経路](open-world-ja.md#フレーム番号で同じ経路を再生する) に戻る。
@@ -199,6 +199,6 @@ walk --hz 60 --level 0 > "$out/fixed2.csv"
 
 ### 次に何を測るか
 
-1. 既存の経路で未達があれば、[遅れた場面](../samples/river_town/district-ja.md#遅れた場面の探し方)を切り出す。入口の待ちは対象部材の要求と到着、完了間隔の突出はCPU処理・送信間隔・GPU実行を同じフレーム番号で追う。最初の起動時間の比較では変更前後ともGPU完了間隔のp99が8.33msを超えた。再測定で再現しなかったため、原因は未特定。
+1. まず[GPU完了間隔が延びた場面](../samples/river_town/district-ja.md#遅れた場面の探し方)を切り出す。起動時間の比較と120Hz相当の全速走行で、変更前後ともにp99が8.33msを超える場合があった。走行によって変わり、原因は未特定。CPU処理・送信間隔・GPU実行・前回の完了から次の開始までの空きを同じフレーム番号で追い、3枚後の送信待ちと区別する。入口の待ちが出た場合は対象部材の要求と到着を調べる。
 2. 予算内なら、次の規模で増える要素を一つ変える。優先は異なる建物・テクスチャを使う街区での初回表示と最大常駐量。制作側に新しい出力がある場合だけ、既存街区と分けて照合する。[場面の設計](large-scene-samples-ja.md)・[資産の分担](river-town-assets-ja.md)
 3. GPU選別、永続配置、影の分離、室内外の可視判定やHi-Zは、対応する区間が予算を超える場合に比較する。街区ID、扉、距離のしきい値はサンプル側に残す。一般のGLB読み込みに街固有の設定や外部資産を要求しない。

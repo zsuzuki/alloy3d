@@ -11,6 +11,19 @@ inline constexpr size_t DistrictPlacements = 68;
 inline constexpr size_t VisitedCells       = 2;
 inline constexpr size_t DistrictStops      = VisitedCells * Shops.size();
 
+// Project from the predicted eye with the current orientation. Only the
+// request copy changes. Let the actual camera decide when to show it.
+inline BuildingLod PredictExterior(const alloy3d::CameraData &camera, const BuildingView &view,
+                                   const alloy3d::Bounds3D &bounds, simd_float3 center,
+                                   float radius, BuildingLod lod, bool allowStatic)
+{
+  const auto  shifted = center + (view.eye - view.predicted);
+  const float height  = alloy3d::ProjectedHeight3D(camera, shifted, radius);
+  lod.request(height, false, DistanceSquared(view.predicted, bounds), allowStatic);
+  lod.requested = std::max(lod.requested, 1u); // Never load rooms speculatively.
+  return lod;
+}
+
 inline simd_float3 DistrictOffset(size_t cell, unsigned side)
 {
   auto axis = [](size_t i) { return DistrictPitch * (i % 2 ? -float(i / 2 + 1) : float(i / 2)); };

@@ -562,7 +562,27 @@ void CheckGrid()
 void CheckDistrict()
 {
   using Area = VisitArea;
-  Lod jump{0, Lod::distant, true};
+  alloy3d::CameraData camera;
+  camera.buildPerspective(1, 1, .05f, 1600);
+  camera.buildModelView({0, 0, 0}, {0, 0, -1}, {0, 1, 0});
+  WalkPoint          now{1, {}, {0, 0, -1}, -1};
+  const BuildingView in(camera, now, {.9f, {0, 0, 5}, now.target, -1});
+  const BuildingView out(camera, now, {.9f, {0, 0, -5}, now.target, -1});
+  const Lod          far{2, 2, true}, middle{1, 1, true};
+  auto               predict = [&](const BuildingView &view, float z, Lod lod, bool closed = true)
+  {
+    const simd_float3 center{0, 0, z};
+    return PredictExterior(camera, view, {center - 1, center + 1}, center, 4, lod, closed);
+  };
+  // At 30 m, a 10 m approach crosses the projected height threshold.
+  const auto next = predict(in, -30, far);
+  Check(next.requested == 1 && next.active == 2 && !next.desired()[Lod::Interior] &&
+            predict(in, -12, far).requested == 1 && predict(out, -20, middle).requested == 2,
+        "approach and retreat must prefetch only exterior parts");
+  Check(predict(out, -105, far).requested == Lod::distant &&
+            predict(out, -105, far, false).requested == 2,
+        "a changed building cannot prefetch the static exterior for itself");
+  Lod  jump{0, Lod::distant, true};
   auto available = jump.required(Lod::distant) | jump.required(1);
   jump.handoff(available);
   Check(jump.active == Lod::distant, "unexpected intermediate LOD away from the door");

@@ -789,12 +789,17 @@ struct Building
     return true;
   }
 
+  simd_float3 center() const
+  {
+    auto point = placement.transform.position;
+    point.y += centerY;
+    return point;
+  }
+
   float request(const alloy3d::CameraData &camera, simd_float3 eye, bool inPassage,
                 const BuildingRun &run)
   {
-    auto center = placement.transform.position;
-    center.y += centerY;
-    const float height = alloy3d::ProjectedHeight3D(camera, center, radius);
+    const float height = alloy3d::ProjectedHeight3D(camera, center(), radius);
     const auto  offset = eye - placement.transform.position;
     const float distanceSquared =
         run.distanceLimit && !inPassage ? river_town::DistanceSquared(eye, worldBounds) : 0.f;
@@ -1087,6 +1092,21 @@ struct BuildingBlock
         mask |= uint64_t{1} << i;
     }
     return mask;
+  }
+
+  void prefetchExteriors(const alloy3d::CameraData &camera, const river_town::BuildingView &view)
+  {
+    if (simd_all(view.eye == view.predicted))
+      return;
+    for (const auto &b : buildings)
+    {
+      if (b.lod.active != b.lod.requested || (b.lod.active != 1 && b.lod.active != 2))
+        continue;
+      const auto hint = river_town::PredictExterior(
+          camera, view, b.worldBounds, b.center(), b.radius, b.lod, b.state.canUseStaticExterior());
+      if (hint.requested != b.lod.requested)
+        stream->include(b.slot, hint); // Unranked, behind real requests in the same queue.
+    }
   }
 
   size_t update(size_t frame, const std::optional<river_town::BuildingView> &view,
@@ -1683,6 +1703,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
         std::optional<BuildingView> view;
         if (run.prioritize)
           view.emplace(camera, p, path[s.point ? s.point - 1 : 0]);
+        if (run.district && view)
+          block.prefetchExteriors(camera, *view);
         s.limit   = run.adaptive ? budget.limit(ms(streamStart - frameStart)) : 1;
         const bool atDoor = NeedsInterior(p.area) || p.area == VisitArea::Approach;
         s.rebuilt = block.update(i, view, atDoor ? &building : nullptr, s.limit, run.prefetch);
