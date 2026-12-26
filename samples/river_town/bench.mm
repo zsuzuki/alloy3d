@@ -32,7 +32,7 @@ struct BuildingRun
 {
   unsigned                    grid     = 0;
   bool                        separate = false, pace = false;
-  bool                        prioritize = false;
+  bool                        prioritize = false, adaptive = false;
   size_t                      cells() const { return grid ? grid * grid : 1; }
   Path                        folder, reference, capture;
   std::map<std::string, Path> additions;
@@ -67,6 +67,8 @@ BuildingRun ParseBuilding(int argc, char **argv)
       run.pace = true;
     else if (flag == "--prioritize" && !run.prioritize)
       run.prioritize = true;
+    else if (flag == "--adaptive" && !run.adaptive)
+      run.adaptive = true;
     else if (flag == "--hlod" && !run.hlod)
       run.hlod = true;
     else if (flag == "--capture" && run.capture.empty() && i + 1 < argc)
@@ -135,6 +137,7 @@ BuildingRun ParseBuilding(int argc, char **argv)
         "grid requires all four assets and its own automatic walk");
   Check(!run.separate || run.grid, "separate assets require a grid");
   Check(!run.prioritize || run.stream, "priority requires --stream");
+  Check(!run.adaptive || run.stream, "adaptive integration requires --stream");
   Check(!run.pace || (run.grid && run.stream && run.hz && !run.verify),
         "paced grid requires --stream --hz without readback");
   Check(!run.hlod || fullBlock, "block HLOD requires all four v1 building assets");
@@ -755,7 +758,7 @@ struct BuildingBlock
   }
 
   size_t update(size_t frame, const std::optional<river_town::BuildingView> &view,
-                const Building *entrance)
+                const Building *entrance, size_t limit)
   {
     // All submissions use one ordered Metal queue. Keep only superseded
     // patches until the last frame that submitted them has completed.
@@ -767,7 +770,7 @@ struct BuildingBlock
       else
         stream->include(b.slot, b.lod);
     }
-    stream->update();
+    stream->update(limit);
     size_t rebuilt = 0;
     for (auto &b : buildings)
     {
@@ -1029,7 +1032,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     std::string                     levels, requests;
     size_t                          buildingTriangles;
     uint64_t                        grouped;
-    size_t                          rebuilt;
+    size_t                          rebuilt, limit;
     BuildingStream::Snapshot        resources;
     size_t                          triangles, levelBytes;
     double                          streamMs, interval;
@@ -1039,6 +1042,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     double                          update, submit, encode;
   } samples[3]{};
   DelayedParts delayed;
+  IntegrationBudget budget;
   std::cout
       << "frame,time_s,door_s,lamp,level,height,triangles,level_bytes,resident_bytes,"
          "draws,shadow_draws,reused,update_ms,submit_ms,encode_ms,gpu_ms,pixel_hash,shadow_bytes";
@@ -1067,6 +1071,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     std::cout << ",blocks,asset_sets,hlod_mask";
   if (run.pace)
     std::cout << ",pace_hz";
+  if (run.adaptive)
+    std::cout << ",integration_limit";
   if (run.loadStats || run.stream)
     std::cout << ",init_ms,first_frame_ms,commit_interval_ms";
   std::cout << '\n';
@@ -1083,7 +1089,10 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
               << s.resources.bytes << ',' << s.draws << ',' << s.shadows << ',' << s.reused << ','
               << s.update << ',' << s.submit << ',' << s.encode << ',';
     if (cmd.GPUStartTime > 0 && cmd.GPUEndTime > cmd.GPUStartTime)
-      std::cout << 1000 * (cmd.GPUEndTime - cmd.GPUStartTime);
+    {
+      budget.gpuMs = 1000 * (cmd.GPUEndTime - cmd.GPUStartTime);
+      std::cout << budget.gpuMs;
+    }
     std::cout << ',';
     if (run.verify)
     {
@@ -1146,6 +1155,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
                 << s.grouped;
     if (run.pace)
       std::cout << ',' << run.hz;
+    if (run.adaptive)
+      std::cout << ',' << s.limit;
     if (run.loadStats || run.stream)
     {
       if (i == 0)
@@ -1171,8 +1182,14 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       const auto &p        = path[s.point];
       const auto &previous = samples[(i + 2) % 3];
       // For latency diagnostics only. No display sync or dropped samples.
+      auto frameStart = lastCommit;
       if (run.pace)
-        std::this_thread::sleep_until(routeStart + std::chrono::duration<double>(p.time));
+      {
+        const auto scheduled = routeStart + std::chrono::duration_cast<Clock::duration>(
+                                                std::chrono::duration<double>(p.time));
+        std::this_thread::sleep_until(scheduled);
+        frameStart = std::max(frameStart, scheduled);
+      }
       h.Begin(slot);
       auto       camera   = MakeCamera(p.eye, p.target, run.grid ? 650 : 350);
       const auto start    = Clock::now();
@@ -1192,7 +1209,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
         std::optional<BuildingView> view;
         if (run.prioritize)
           view.emplace(camera, p, path[s.point ? s.point - 1 : 0]);
-        s.rebuilt              = block.update(i, view, NeedsInterior(p.area) ? &building : nullptr);
+        s.limit   = run.adaptive ? budget.limit(ms(streamStart - frameStart)) : 1;
+        s.rebuilt = block.update(i, view, NeedsInterior(p.area) ? &building : nullptr, s.limit);
         s.resources            = block.stream->snapshot();
         s.requested            = lod.requested;
         s.streamMs             = ms(Clock::now() - streamStart);
@@ -1264,6 +1282,10 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       if (run.stream || run.loadStats)
       {
         const auto committed = Clock::now();
+        if (run.adaptive)
+          budget.record(ms(committed - start),
+                        s.streamMs,
+                        i ? s.resources.cache.loaded - previous.resources.cache.loaded : 0);
         s.interval           = ms(committed - lastCommit);
         lastCommit           = committed;
       }
@@ -1747,7 +1769,7 @@ int main(int argc, char **argv)
             "[--hold-half | --bank | --visit | --grid 2|4|8 [--separate-assets] [--pace]] [--hlod] "
             "[--capture directory] "
             "[--lod-reference file] [--part-delay N | --stream "
-            "[--settle] [--prioritize]] [--load-stats]");
+            "[--settle] [--prioritize] [--adaptive]] [--load-stats]");
       Options opt;
       if (argc == 4 && std::string_view(argv[3]) == "--cargo-replay")
         opt.replay = true;

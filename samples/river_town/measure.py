@@ -11,6 +11,10 @@ import subprocess
 MODES = {'detail': ['--level', '0'], 'preload': [], 'stream': ['--stream'],
          'priority': ['--stream', '--prioritize'],
          'priority-hlod': ['--stream', '--prioritize', '--hlod'],
+         'adaptive': ['--stream', '--adaptive'],
+         'adaptive-hlod': ['--stream', '--adaptive', '--hlod'],
+         'both': ['--stream', '--prioritize', '--adaptive'],
+         'both-hlod': ['--stream', '--prioritize', '--adaptive', '--hlod'],
          'preload-hlod': ['--hlod'], 'stream-hlod': ['--stream', '--hlod']}
 ROUTES = {'walk': [], 'bank': ['--bank']}
 WARMUP = 60
@@ -65,6 +69,15 @@ def report(writer, route, mode, runs, target=None):
                if row['building_levels'] != prev['building_levels']]
     first = [run[0] for run in runs]
     if target is not None:
+        batches = []
+        for run in runs:
+            sizes = [int(r['loaded']) - int(prev['loaded']) for prev, r in zip(run, run[1:])]
+            for size, row in zip(sizes, run[1:]):
+                limit = int(row['integration_limit']) if '--adaptive' in MODES[mode] else 1
+                if not (0 <= size <= limit <= 4 and limit >= 1 and int(row['pending']) <= 4):
+                    raise ValueError('invalid integration count or pending queue')
+            batches.append(sum(size > 1 for size in sizes))
+        writer.writerow([route, mode, 'batch_frames', *distribution(batches)])
         frames, delay = zip(*(approach(run, target) for run in runs))
         writer.writerow([route, mode, 'approach_frames', *distribution(frames)])
         writer.writerow([route, mode, 'approach_ms', *distribution(delay)])
@@ -174,7 +187,8 @@ def main():
         town = json.loads((args.town / 'assets/town.json').read_text())
         ids = [p['id'] for p in town['placements'] if p['enterable']]
         target = blocks // 2 * 6 + ids.index('baker')
-        order = tuple(m + ('-hlod' if args.hlod else '') for m in ('stream', 'priority'))
+        order = tuple(m + ('-hlod' if args.hlod else '')
+                      for m in ('stream', 'priority', 'adaptive', 'both'))
         orders = [order] if args.pace else [order, order[::-1]]
     hz = 120 if args.pace else 60
     cmd = [args.build / 'alloy3d_town_bench', args.build / 'shaders/shaders.metallib',

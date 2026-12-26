@@ -223,6 +223,52 @@ void CheckBlock()
   Check(shell.use_count() == 1 && cache.Stats().evicted == 3, "retained unrequested shell");
 }
 
+void CheckIntegrationBudget()
+{
+  using namespace std::chrono_literals;
+  IntegrationBudget budget;
+  Check(budget.limit(0) == 1, "budget has no previous frame");
+  budget.record(2, .3, 1);
+  Check(budget.limit(.1) == 4 && budget.limit(4) == 3 && budget.limit(4.5) == 2 &&
+            budget.limit(6) == 1,
+        "incorrect CPU headroom");
+  budget.gpuMs = 8;
+  Check(budget.limit(0) == 1, "slow GPU must restrict integrations");
+  budget.gpuMs = 1;
+  budget.record(6, 2, 1);
+  Check(budget.limit(0) == 1, "expensive integration ignored");
+  for (int i = 0; i < 20; ++i)
+    budget.record(1, .1, 0);
+  Check(budget.limit(0) == 4, "budget did not recover");
+
+  // Once the fourth load starts, at least three results are already queued.
+  // Test the owner-side limit independently of filesystem or worker latency.
+  std::binary_semaphore             fourth(0);
+  unsigned                          calls = 0;
+  alloy3d::StreamingCache<unsigned> cache(
+      [&](uint32_t key)
+      {
+        if (++calls == 4)
+          fourth.release();
+        return std::make_shared<unsigned>(key);
+      });
+  BuildingRequests requests(2);
+  auto             poll = [&](size_t limit)
+  {
+    requests.include(0, Lod{});
+    requests.include(1, Lod{});
+    requests.updateCache(cache, limit);
+  };
+  poll(1);
+  Check(fourth.try_acquire_for(3s), "worker did not reach fourth load");
+  poll(budget.limit(8));
+  Check(cache.Stats().loaded == 1, "slow frame integrated an extra result");
+  poll(budget.limit(5.5));
+  Check(cache.Stats().loaded == 3 && cache.Stats().pending == 1 &&
+            requests.ready(0) == Lod::parts(2) && !requests.ready(1)[Lod::Far],
+        "batch exceeded limit or lost a result");
+}
+
 void CheckPriority()
 {
   alloy3d::CameraData camera;
@@ -417,6 +463,7 @@ int main()
     CheckCache();
     CheckBlock();
     CheckPriority();
+    CheckIntegrationBudget();
     CheckVisits();
     CheckShopWalk(false);
     CheckShopWalk(true);

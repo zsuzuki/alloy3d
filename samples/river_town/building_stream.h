@@ -157,9 +157,9 @@ public:
   // belong to transient generations. Do not count it as a cache entry.
   void trackPermanent(MetalModel *model) { track(model, nullptr); }
 
-  void update()
+  void update(size_t limit = 1)
   {
-    requests_.updateCache(cache_);
+    requests_.updateCache(cache_, limit);
     for (const auto &[key, message] : cache_.Failures())
       if (!failures_[key / Lod::Count][key % Lod::Count])
         std::fprintf(stderr, "%s\n", message.c_str());

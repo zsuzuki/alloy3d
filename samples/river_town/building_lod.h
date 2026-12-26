@@ -157,6 +157,32 @@ struct BuildingView
   }
 };
 
+// Estimate headroom before polling the worker. Never wait for results, and
+// allow one completion even after a slow frame so an entrance cannot starve.
+struct IntegrationBudget
+{
+  static constexpr double targetMs       = 1000. / 120;
+  double                  previousTailMs = targetMs, gpuMs = 0, extraMs = .5;
+
+  size_t limit(double elapsedMs) const
+  {
+    const double slack = targetMs - 1. - std::max(elapsedMs + previousTailMs, gpuMs);
+    size_t       count = 1;
+    while (count < 4 && count * extraMs <= slack)
+      ++count;
+    return count;
+  }
+
+  void record(double tailMs, double streamMs, size_t loaded)
+  {
+    previousTailMs = tailMs;
+    // Include tracking and rebuilding in the estimate. Let spikes decay.
+    extraMs = std::max(.5, extraMs * .9);
+    if (loaded)
+      extraMs = std::max(extraMs, streamMs / loaded);
+  }
+};
+
 // Collect every placement before updating the shared cache. A second Update
 // for a different building would cancel the first building's requests.
 class BuildingRequests
@@ -198,7 +224,7 @@ public:
   Lod::Parts      ready(size_t asset) const { return ready_.at(asset); }
   size_t          count() const { return keys_.size(); }
 
-  template <class T> void updateCache(alloy3d::StreamingCache<T> &cache)
+  template <class T> void updateCache(alloy3d::StreamingCache<T> &cache, size_t limit = 1)
   {
     keys_.clear();
     // A shared key inherits the best priority only from placements that
@@ -216,7 +242,7 @@ public:
     for (auto k : ranked_)
       priorities_[k] = {3, 0};
     ranked_.clear();
-    cache.Update(keys_, 1);
+    cache.Update(keys_, limit);
     std::ranges::fill(wanted_, Lod::Parts{});
     std::ranges::fill(ready_, Lod::Parts{});
     for (const auto &[k, model] : cache.Residents())

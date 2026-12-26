@@ -62,7 +62,9 @@ def check_stream(rows, expected):
         assert int(row['released']) <= int(row['evicted']) and int(row['pending']) <= 4
         if i:
             prev = rows[i - 1]
-            assert 0 <= int(row['loaded']) - int(prev['loaded']) <= 1
+            limit = int(row.get('integration_limit', 1))
+            assert 1 <= limit <= 4
+            assert 0 <= int(row['loaded']) - int(prev['loaded']) <= limit
             assert sum(a != b for a, b in zip(prev['building_levels'], active)) == int(row['rebuilt'])
 
 
@@ -186,7 +188,7 @@ assert len(visits) == 157
 with tempfile.TemporaryDirectory() as tmp:
     directory = Path(tmp)
     trace = directory / 'trace.txt'
-    for mode in [(), ('--prioritize',), ('--settle',)]:
+    for mode in [(), ('--prioritize',), ('--prioritize', '--adaptive'), ('--settle',)]:
         rows = replay('--visit', '--stream', *mode)
         check_stream(rows, visits)
         assert all(r['failed'] == '0' for r in rows)
@@ -209,6 +211,9 @@ with tempfile.TemporaryDirectory() as tmp:
         failed = replay('--visit', '--stream', '--settle', overrides=overrides)
         compare_observed(failed, trace)
         check_visits(settled(failed), denied)
+        failed = replay('--visit', '--stream', '--prioritize', '--adaptive', overrides=overrides)
+        compare_observed(failed, trace)
+        check_visits(failed, denied)
         if asset == 'warehouse_01':
             failed = replay('--stream', '--settle', overrides=overrides)
             check_stream(failed, reference)
@@ -351,6 +356,7 @@ def check_grid(rows, side, separate):
 
 replay('--grid', '3', error='expected grid side')
 replay('--prioritize', error='priority requires')
+replay('--adaptive', error='adaptive integration requires')
 replay('--separate-assets', error='separate assets require a grid')
 replay('--grid', '2', '--visit', error='grid requires')
 replay('--grid', '2', '--stream', '--hz', '120', '--pace', error='paced grid requires')
@@ -373,18 +379,17 @@ with tempfile.TemporaryDirectory() as tmp:
             assert a['building_triangles'] == b['building_triangles']
         for separate in (False, True):
             inputs = (*route, '--separate-assets') if separate else route
-            prioritized = replay(*inputs, '--stream', '--hlod', '--prioritize')
-            check_grid(prioritized, side, separate)
-            check_stream(prioritized, grouped)
-            compare_observed(prioritized, trace, route=route)
-            rows = replay(*inputs, '--stream', '--hlod')
-            check_grid(rows, side, separate)
-            check_stream(rows, grouped)
             # Replaying the observed levels with one shared prototype also
             # checks the image against independently loaded per-cell models.
-            compare_observed(rows, trace, route=route)
+            for policy in [(), ('--prioritize',), ('--adaptive',), ('--prioritize', '--adaptive')]:
+                rows = replay(*inputs, '--stream', '--hlod', *policy)
+                assert ('integration_limit' in rows[0]) == ('--adaptive' in policy)
+                check_grid(rows, side, separate)
+                check_stream(rows, grouped)
+                compare_observed(rows, trace, route=route)
             if side == 2:
-                for flags, expected in [((), base), (('--hlod',), grouped)]:
+                for flags, expected in [((), base), (('--hlod',), grouped),
+                                        (('--hlod', '--prioritize', '--adaptive'), grouped)]:
                     rows = replay(*inputs, *flags, '--stream', '--settle')
                     check_grid(rows, side, separate)
                     check_stream(rows, expected)
