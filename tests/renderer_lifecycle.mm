@@ -1,4 +1,5 @@
 #import "renderer.h"
+#include "render_options.h"
 #include <cstdio>
 #include <cstdlib>
 #include <array>
@@ -82,6 +83,11 @@ int main(int argc, char **argv)
     auto device = MTLCreateSystemDefaultDevice();
     if (!device)
       return 77;
+    using alloy3d::internal::PreferredFPS;
+    if (PreferredFPS(120, nullptr) != 120 || PreferredFPS(120, "0") != 0 ||
+        PreferredFPS(60, "144") != 144 || PreferredFPS(120, "60hz") != 120 ||
+        PreferredFPS(120, "-1") != 120 || PreferredFPS(0, "4294967296") != 0)
+      throw std::runtime_error("invalid frame rate override handling");
     const int     frames = argc > 1 ? std::atoi(argv[1]) : 0;
     LifecycleLoop loop;
     for (int iteration = 0; iteration < 3; ++iteration)
@@ -91,10 +97,18 @@ int main(int argc, char **argv)
       view.colorPixelFormat        = MTLPixelFormatBGRA8Unorm;
       view.depthStencilPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
       view.sampleCount             = iteration == 1 ? 4 : 1;
-      auto renderer                = [[Renderer alloc]
-          initWithMetalKitView:view
-                 renderOptions:(alloy3d::RenderOptions{
-                                   uint32_t(view.sampleCount), iteration > 0, iteration > 0})];
+      // Zero leaves an existing preference untouched. This tests the request, not display Hz.
+      view.preferredFramesPerSecond = 30;
+      if (iteration == 2)
+        setenv("ALLOY3D_PREFERRED_FPS", "144", 1);
+      else
+        unsetenv("ALLOY3D_PREFERRED_FPS");
+      alloy3d::RenderOptions options{uint32_t(view.sampleCount), iteration > 0, iteration > 0};
+      options.preferredFPS = iteration == 0 ? 0 : 120;
+      auto renderer = [[Renderer alloc] initWithMetalKitView:view renderOptions:options];
+      const int expected[] = {30, 120, 144};
+      if (view.preferredFramesPerSecond != expected[iteration])
+        throw std::runtime_error("view did not receive requested frame rate");
       [renderer setApplicationLoop:&loop];
       [renderer startApplicationLoop];
       const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);

@@ -1,5 +1,26 @@
 # 描画品質の設定
 
+## 表示フレームレート
+
+```cpp
+alloy3d::RenderOptions GetRenderOptions() const override
+{
+    alloy3d::RenderOptions options;
+    options.sampleCount = 2;
+    options.preferredFPS = 120;
+    return options;
+}
+```
+
+同梱のMetalホストは起動時に `MTKView.preferredFramesPerSecond` を設定する。
+初期値0では設定せず、従来のビューの既定値（通常60）を維持する。
+既存の集成体初期化も使用できる。ライブラリとアプリは一緒に再ビルドする。
+
+比較用の環境変数 `ALLOY3D_PREFERRED_FPS=60`、`120`、`144` などを指定すると
+同じアプリで希望値を上書きできる。0はビュー既定、不正な値は無視する。
+実際の更新頻度は画面とOSが決める。60Hzの画面で120fpsの表示を保証する設定ではない。
+移動やアニメーションにはフレーム数ではなく経過秒数を使う。
+
 ## MSAA
 
 起動時の `ApplicationLoop::GetRenderOptions()` でサンプル数を指定します。

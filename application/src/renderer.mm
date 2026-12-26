@@ -4,6 +4,7 @@
 //
 #import "renderer.h"
 #include "frame_profile.h"
+#include "render_options.h"
 #include <atomic>
 #include <AppKit/AppKit.h>
 #import <Metal/Metal.h>
@@ -787,6 +788,10 @@ public:
   self = [super init];
   if (self != nil)
   {
+    const auto fps = alloy3d::internal::PreferredFPS(options.preferredFPS,
+                                                    std::getenv("ALLOY3D_PREFERRED_FPS"));
+    if (fps)
+      view.preferredFramesPerSecond = fps;
     device_          = view.device;
     renderSemaphore_ = dispatch_semaphore_create(MaxBuffersInFlight);
     commandQueue_    = [device_ newCommandQueue];

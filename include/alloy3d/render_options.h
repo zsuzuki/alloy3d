@@ -12,5 +12,7 @@ struct RenderOptions
   bool hdr = false;
   // Opaque color/depth snapshots for soft particles and screen-space surfaces; requires HDR.
   bool sceneEffects = false;
+  // A request to MTKView, not a guarantee. Zero preserves the view's default.
+  uint32_t preferredFPS = 0;
 };
 } // namespace alloy3d
