@@ -25,6 +25,30 @@ def timings(values):
                 over_60=sum(v > 1000/60 for v in values))
 
 
+def completion_overruns(samples):
+    """Compare each late completion with its submission and the next use of its slot."""
+    data = samples['all']
+    intervals = data['gpu_interval_ms']
+    slow = [i for i, t in enumerate(intervals) if t > 1000/120]
+    switches = samples['switch'].get('gpu_interval_ms', ())
+    result = dict(count=len(slow), switch_frames=sum(t > 1000/120 for t in switches))
+    if slow:
+        for field in ('cpu_ms', 'gpu_ms', 'commit_interval_ms'):
+            result[field] = timings([data[field][i] for i in slow])
+        # Keep signed gaps. Overlapping GPU execution can give a negative value.
+        gaps = [intervals[i] - data['gpu_ms'][i] for i in slow]
+        result['start_after_previous_end_ms'] = timings(gaps)
+        # The previous CPU frame began before its GPU work completed. Subtract
+        # even the time from that CPU start to this commit to avoid assuming
+        # synchronized CPU/GPU clock origins. Do not cross the warmup boundary.
+        lower = [max(0., gap - data['cpu_ms'][i-1] - data['commit_interval_ms'][i])
+                 for i, gap in zip(slow, gaps) if i > 0]
+        result['post_commit_gap_lower_bound_ms'] = timings(lower) if lower else None
+        later = [data['commit_interval_ms'][i+3] for i in slow if i+3 < len(intervals)]
+        result['commit_interval_3_later_ms'] = timings(later) if later else None
+    return result
+
+
 def summarize(rows, stream, paced):
     """Keep per-run tails. Never combine a paced interval with throughput samples."""
     areas = ('approach', 'entrance', 'exit')
@@ -149,6 +173,7 @@ def summarize(rows, stream, paced):
     if not paced:
         result['worst_p99_ms'] = max(stats['all'][f]['p99'] for f in BUDGET)
         result['longest_completion_interval'] = slowest
+        result['completion_overruns'] = completion_overruns(samples)
     return result
 
 

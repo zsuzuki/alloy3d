@@ -62,10 +62,37 @@ assert run['times']['switch']['gpu_interval_ms']['maximum'] == 20
 assert run['longest_completion_interval'] == dict(
     frame=1801, sample=1801, area='entrance', cpu_ms=1, gpu_ms=2, gpu_interval_ms=20,
     commit_interval_ms=4, start_after_previous_end_ms=18, commit_interval_3_later_ms=4)
+slow = run['completion_overruns']
+assert slow['count'] == 1 and slow['switch_frames'] == 1
+assert slow['start_after_previous_end_ms']['median'] == 18
+assert slow['post_commit_gap_lower_bound_ms']['median'] == 13
+assert slow['commit_interval_3_later_ms']['median'] == 4
 assert run['lod']['far_requests'] == 0 and run['lod']['max_far_wait_ms'] is None
 paced = summarize((dict(r, pace_hz='120') for r in rows), True, True)
 assert 'gpu_interval_ms' not in paced['times']['all'] and 'worst_p99_ms' not in paced
-assert 'longest_completion_interval' not in paced
+assert 'longest_completion_interval' not in paced and 'completion_overruns' not in paced
+
+# Exclude warmup, keep consecutive late frames separate and never wrap the last slot.
+steady = rows.copy()
+steady[0] = dict(rows[0], gpu_interval_ms='20')
+steady[1801] = dict(rows[1801], gpu_interval_ms='3')
+assert summarize(steady, True, False)['completion_overruns'] == dict(count=0, switch_frames=0)
+steady[-1] = dict(steady[-1], gpu_interval_ms='9', gpu_ms='10')
+tail = summarize(steady, True, False)['completion_overruns']
+assert tail['start_after_previous_end_ms']['median'] == -1
+assert tail['post_commit_gap_lower_bound_ms']['median'] == 0
+assert tail['commit_interval_3_later_ms'] is None
+steady[60] = dict(steady[60], gpu_interval_ms='9', commit_interval_ms='1')
+steady[61] = dict(steady[61], gpu_interval_ms='10', commit_interval_ms='2')
+steady[63] = dict(steady[63], commit_interval_ms='8')
+steady[64] = dict(steady[64], commit_interval_ms='18')
+mixed = summarize(steady, True, False)['completion_overruns']
+assert mixed['count'] == 3 and mixed['switch_frames'] == 1  # Last exit to overview.
+assert mixed['gpu_ms']['over_120'] == 1 and mixed['commit_interval_ms']['median'] == 2
+lower = mixed['post_commit_gap_lower_bound_ms']
+assert lower['count'] == 2 and lower['maximum'] == 5  # Exclude the first measured frame.
+later = mixed['commit_interval_3_later_ms']
+assert later['count'] == 2 and later['median'] == 13 and later['over_60'] == 1
 
 # A request can finish after several unchanged samples, or be withdrawn.
 delayed = rows.copy()
