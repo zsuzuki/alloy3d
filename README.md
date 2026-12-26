@@ -23,6 +23,7 @@ The forest includes AI-generated color textures with [recorded provenance](asset
 - [GLB Checker で描画・アニメーション・性能を確認](docs/glb-checker-ja.md)
 - [GLBの自動キャッシュとA3Mへの変換](docs/a3m-ja.md)
 - [モデル処理と描画性能の開発計画](docs/model-roadmap-ja.md)
+- [大規模描画の開発計画と検証条件](docs/large-scene-plan-ja.md)
 - [GLB・キャッシュ・A3Mの読み込みと描画を比較するサンプル](samples/model_bench/README.md)
 - [API概要](docs/api-ja.md)
 - [移行メモ](docs/migration-notes.md)
