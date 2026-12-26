@@ -26,6 +26,17 @@ python3 samples/model_bench/run.py build/a3m-release assets/samples/forest/groun
 - `load_ms` は描画環境の初期化後、モデル読み込みを呼び出して戻るまで。初回キャッシュの変換と保存は含み、配布用A3Mの事前変換、描画、画像比較は含まない。`peak_rss_bytes` は読み込み直後までのプロセス全体の最大常駐量で、モデル単独のメモリ量ではない。
 - `buffer_bytes` と `texture_bytes` はモデルのMetal資源を重複排除した割当量。`file_bytes` と `cache_bytes` はディスク上のデータ長。`draws` はモデルの描画命令数。`gpu_median_ms` と `gpu_p95_ms` は最初の5枚を除外した30枚のGPU時間。毎回完了を待って画素を読み戻すため、実ウィンドウのfpsを表すものではない。
 
+## GPUデータ変更前後の比較
+
+```sh
+python3 samples/model_bench/run.py build/a3m-release --save-reference build/baseline > build/before.csv
+# 変更後、シェーダーを含めて同じ設定で再ビルド
+python3 samples/model_bench/run.py build/a3m-release --check-reference build/baseline > build/after.csv
+```
+
+基準は入力ファイル名ごとに1枚。既存の画像は上書きしない。入力名の重複を避け、同じ機種・画面設定で比較する。
+`vertex_bytes` と `index_bytes` は各パーツの基本頂点と索引バッファの論理長の合計。モーフ用ページや関節行列、割当時の丸めは含まず、Metalの実際の割当量は `buffer_bytes` で確認する。
+
 ## 実測例
 
 Apple M3 Ultra、AppleClang 21、Release、MSAAなし。5モデル×4経路×3回、全60回でモデルごとの比較画像が一致。読み込み時間は3回の中央値（ms）。サイズは元のGLBではなく**重複除去前後のA3M同士**の比較。

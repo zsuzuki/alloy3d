@@ -46,10 +46,13 @@ static void Run(id<MTLDevice> device, const char *shader, const char *asset, con
     }
   std::sort(gpu.begin(), gpu.end());
   uint64_t                   bufferBytes = 0, textureBytes = 0, triangles = 0;
+  uint64_t vertexBytes = 0, indexBytes = 0;
   std::unordered_set<void *> seen;
   for (ModelPart *part in model.parts)
   {
     triangles += part.indexCount / 3;
+    vertexBytes += part.vertexBuffer.length;
+    indexBytes += part.indexBuffer.length;
     for (id<MTLResource> resource in [part resources])
       if (seen.insert((void *)resource).second)
       {
@@ -61,6 +64,7 @@ static void Run(id<MTLDevice> device, const char *shader, const char *asset, con
   }
   std::cout << "{\"load_ms\":" << load << ",\"cache_hit\":" << int(model.geometryCacheHit)
             << ",\"peak_rss_bytes\":" << usage.ru_maxrss << ",\"buffer_bytes\":" << bufferBytes
+            << ",\"vertex_bytes\":" << vertexBytes << ",\"index_bytes\":" << indexBytes
             << ",\"texture_bytes\":" << textureBytes << ",\"triangles\":" << triangles
             << ",\"draws\":" << [h.draw modelDrawCallCount]
             << ",\"gpu_median_ms\":" << (gpu[14] + gpu[15]) / 2 << ",\"gpu_p95_ms\":" << gpu[28]

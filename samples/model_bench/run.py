@@ -40,10 +40,11 @@ def grid(path, side):
     return path
 
 
-def compare(build, src, folder, repeat):
+def compare(build, src, folder, repeat, save, check):
     packed = folder / 'model.a3m'
     subprocess.run([build / 'alloy3d-convert', src, packed], check=True, stdout=subprocess.DEVNULL)
-    reference = None
+    name = src.name + '.bgra'
+    reference = (check / name).read_bytes() if check else None
     for run in range(repeat):
         cache = folder / f'cache-{run}'
         # Rotate pairs without allowing a warm read before the first fill.
@@ -65,6 +66,9 @@ def compare(build, src, folder, repeat):
             pixels = image.read_bytes()
             if reference is None:
                 reference = pixels
+                if save:
+                    with (save / name).open('xb') as snapshot:
+                        snapshot.write(pixels)
             if reference != pixels:
                 raise RuntimeError(f'{src}: different pixels for {mode} at run {run}')
             yield dict(model=src.name, run=run, mode=mode, file_bytes=asset.stat().st_size,
@@ -77,7 +81,12 @@ def main():
     parser.add_argument('build', type=Path)
     parser.add_argument('models', type=Path, nargs='*')
     parser.add_argument('--repeat', type=int, default=1)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--save-reference', type=Path, help='write one new BGRA image per input')
+    group.add_argument('--check-reference', type=Path, help='compare all paths against a previous build')
     args = parser.parse_args()
+    if args.save_reference:
+        args.save_reference.mkdir(parents=True, exist_ok=True)
     if args.repeat < 1:
         parser.error('--repeat must be positive')
     with TemporaryDirectory() as tmp:
@@ -90,7 +99,8 @@ def main():
         for i, src in enumerate(models):
             folder = root / str(i)
             folder.mkdir()
-            for row in compare(args.build.resolve(), src.resolve(), folder, args.repeat):
+            for row in compare(args.build.resolve(), src.resolve(), folder, args.repeat,
+                               args.save_reference, args.check_reference):
                 if writer is None:
                     writer = csv.DictWriter(sys.stdout, fieldnames=list(row))
                     writer.writeheader()
