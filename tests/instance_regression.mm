@@ -333,7 +333,7 @@ static void TestWorldInstances(Harness &h, const std::filesystem::path &root)
     Visible(reference[i]);
   }
   Check(reference[0] != reference[1], "world reference lacks contrast");
-  Check([h.draw setWorldInstanceLibrary:h.library], "world instance pipeline");
+  Check([h.draw setWorldInstanceLibrary:h.library indirect:true], "world instance pipeline");
   auto submit = [&]
   {
     [h.draw drawModelInstances:model instances:std::span(items).first(128)];
@@ -350,7 +350,7 @@ static void TestWorldInstances(Harness &h, const std::filesystem::path &root)
     h.Encode(slot, view);
     [h.commands[slot] commit];
     const auto reuse = [h.draw instanceReuse];
-    Check(reuse.worldSpace && reuse.visibleIDs == 4 &&
+    Check(reuse.worldSpace && reuse.visibleIDs == 4 && reuse.indirectDraws == 4 &&
               reuse.baseUniforms == (frame < 3 ? 0 : items.size()),
           "world prefix not reused");
   }
@@ -380,7 +380,7 @@ static void TestWorldInstances(Harness &h, const std::filesystem::path &root)
   for (int frame = 0; frame < 3; ++frame)
     h.Run(view, [] {});
   Check(![h.draw memoryStats].instanceBufferBytes, "world pages not released");
-  [h.draw setWorldInstanceLibrary:nil];
+  [h.draw setWorldInstanceLibrary:nil indirect:false];
   [h.draw setFrustumCulling:false];
   [model release];
 }

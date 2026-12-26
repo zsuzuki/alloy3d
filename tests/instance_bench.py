@@ -1,6 +1,7 @@
 """Check the synthetic grid against the unculled draw, without external assets."""
 import csv
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -9,7 +10,8 @@ exe, shader, root = sys.argv[1:]
 
 
 def run(model, *args, invalid=False):
-    cmd = [exe, shader, Path(root) / (model + '.glb'), '--frames', '5', *args]
+    path = model if isinstance(model, Path) else Path(root) / (model + '.glb')
+    cmd = [exe, shader, path, '--frames', '5', *args]
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode == 77:
         sys.exit(77)
@@ -51,5 +53,28 @@ with tempfile.TemporaryDirectory() as temp:
             assert int(world['world_space']) == enabled
             assert int(world['visible_ids']) == (parts * int(world['inside']) if enabled else 0)
             assert world['pixel_hash'] == direct['pixel_hash']
+    # The indirect command buffer may grow beyond its initial capacity. Keep the
+    # visible set, its order, the vertex pipeline and the index type identical.
+    for extra in [['--inside', '0'], ['--inside', '1'], ['--inside', '100000'],
+                  ['--batch', '100', '--moving', '1'], ['--shadows']]:
+        args = ['--count', '100000', '--pan', *extra]
+        direct = run('opaque_parts', '--world', *args)
+        indirect = run('opaque_parts', '--indirect', *args)
+        assert indirect['parts32'] == '0'
+        assert indirect['pixel_hash'] == direct['pixel_hash']
+        assert indirect['visible_ids'] == direct['visible_ids']
+        assert indirect['indirect_draws'] == ('0' if '--shadows' in extra else direct['draws'])
+    # Only one dense grid reaches the view. 257**2 vertices need uint32 indices.
+    generator = Path(__file__).resolve().parents[1] / 'samples/model_bench/run.py'
+    grid = runpy.run_path(str(generator))['grid']
+    path = grid(Path(temp) / 'wide.glb', 257)
+    for mode in ['--world', '--indirect']:
+        wide = run(path, '--count', '4096', '--inside', '1', mode)
+        assert wide['parts32'] == wide['visible_ids'] == '1'
+        if mode == '--world':
+            expected = wide['pixel_hash']
+        else:
+            assert wide['indirect_draws'] == '1' and wide['pixel_hash'] == expected
+    run('normals', '--inside', '2', '--count', '1', invalid=True)
     run('normals', '--visible', '101', invalid=True)
     run('normals', '--batch', '0', invalid=True)

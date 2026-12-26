@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <fstream>
 #include <iostream>
 
@@ -13,18 +14,23 @@ namespace
 using Clock = std::chrono::steady_clock;
 struct Options
 {
-  unsigned    count = 10000, visible = 50, moving = 0, frames = 30, batch = 100000;
-  bool        shadows = false, cull = true, pan = false, world = false, perspective = false;
-  std::string capture;
+  unsigned count = 10000, visible = 50, moving = 0, frames = 30, batch = 100000;
+  bool     shadows = false, cull = true, pan = false, world = false, perspective = false;
+  bool     indirect = false;
+  std::optional<unsigned> inside;
+  std::string             capture;
 };
 
 Options Parse(int argc, char **argv)
 {
   Check(argc >= 3,
-        "usage: alloy3d_instance_bench shaders model [--count N] [--batch N] [--visible %] "
-        "[--moving %] [--frames N] [--pan] [--perspective] [--world] [--shadows] [--no-cull] "
+        "usage: alloy3d_instance_bench shaders model [--count N] [--batch N] [--visible % | "
+        "--inside N] "
+        "[--moving %] [--frames N] [--pan] [--perspective] [--world | --indirect] [--shadows] "
+        "[--no-cull] "
         "[--capture file.bgra]");
   Options opt;
+  bool    percent = false;
   for (int i = 3; i < argc; ++i)
   {
     const std::string_view arg    = argv[i];
@@ -43,15 +49,24 @@ Options Parse(int argc, char **argv)
     else if (arg == "--batch")
       opt.batch = number(1, 100000);
     else if (arg == "--visible")
+    {
+      percent     = true;
       opt.visible = number(0, 100);
+    }
+    else if (arg == "--inside")
+      opt.inside = number(0, 100000);
     else if (arg == "--moving")
       opt.moving = number(0, 100);
     else if (arg == "--frames")
       opt.frames = number(1, 10000);
     else if (arg == "--perspective")
       opt.perspective = true;
-    else if (arg == "--world")
-      opt.world = true;
+    else if (arg == "--world" || arg == "--indirect")
+    {
+      Check(!opt.world, "choose one instance mode");
+      opt.world    = true;
+      opt.indirect = arg == "--indirect";
+    }
     else if (arg == "--shadows")
       opt.shadows = true;
     else if (arg == "--no-cull")
@@ -63,6 +78,8 @@ Options Parse(int argc, char **argv)
     else
       throw std::invalid_argument("invalid option");
   }
+  Check(!opt.inside || (!percent && *opt.inside <= opt.count),
+        "invalid number of inside placements");
   return opt;
 }
 
@@ -99,18 +116,21 @@ void Run(id<MTLDevice> device, const char *shader, const char *file, const Optio
 {
   Harness                     h(device, shader, 1024);
   std::shared_ptr<MetalModel> model(h.Load(file), [](MetalModel *m) { [m release]; });
-  size_t                      triangles = 0;
+  size_t                      triangles = 0, parts32 = 0;
   for (ModelPart *part in model.get().parts)
   {
     Check(part.alphaMode == 0 && part.renderBounds.isValid(), "expected bounded OPAQUE parts");
     triangles += part.indexCount / 3;
+    parts32 += part.indexType == MTLIndexTypeUInt32;
   }
   Check(triangles, "no triangles");
   Check(model.get().parts.count != 0, "missing parts");
-  const auto visible = opt.count * opt.visible / 100, moving = opt.count * opt.moving / 100;
-  auto       items = Grid(model.get(), opt.count, visible);
+  const auto visible = opt.inside.value_or(opt.count * opt.visible / 100);
+  const auto moving  = opt.count * opt.moving / 100;
+  auto       items   = Grid(model.get(), opt.count, visible);
   if (opt.world)
-    Check([h.draw setWorldInstanceLibrary:h.library], "world instance pipeline unavailable");
+    Check([h.draw setWorldInstanceLibrary:h.library indirect:opt.indirect],
+          "world instance pipeline unavailable");
   [h.draw setFrustumCulling:opt.cull];
   [h.draw setShadowCulling:opt.cull];
   if (opt.shadows)
@@ -196,7 +216,8 @@ void Run(id<MTLDevice> device, const char *shader, const char *file, const Optio
   std::cout << "count,batch,inside,moving,pan,cull,shadows,parts,triangles,draws,shadow_draws,"
                "instance_bytes,"
                "frames,update_ms,submit_ms,encode_ms,gpu_samples,gpu_ms,pixel_hash,encode_p95_ms,"
-               "gpu_p95_ms,reused_world,reused_base,world_space,visible_ids,perspective\n"
+               "gpu_p95_ms,reused_world,reused_base,world_space,visible_ids,perspective,"
+               "indirect_draws,parts32\n"
             << opt.count << ',' << std::min(opt.count, opt.batch) << ',' << visible << ',' << moving
             << ',' << opt.pan << ',' << opt.cull << ',' << opt.shadows << ','
             << model.get().parts.count << ',' << triangles << ',' << draws << ',' << shadows << ','
@@ -211,7 +232,8 @@ void Run(id<MTLDevice> device, const char *shader, const char *file, const Optio
     std::cout << gpu[(gpu.size() * 95 - 1) / 100];
   const auto reuse = [h.draw instanceReuse];
   std::cout << ',' << reuse.worldTransforms << ',' << reuse.baseUniforms << ',' << reuse.worldSpace
-            << ',' << reuse.visibleIDs << ',' << opt.perspective << '\n';
+            << ',' << reuse.visibleIDs << ',' << opt.perspective << ',' << reuse.indirectDraws
+            << ',' << parts32 << '\n';
 }
 } // namespace
 

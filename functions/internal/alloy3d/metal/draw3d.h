@@ -32,6 +32,7 @@ struct InstanceReuse
   size_t worldTransforms = 0;
   size_t baseUniforms    = 0;
   size_t visibleIDs      = 0;
+  size_t indirectDraws   = 0;
   bool   worldSpace      = false;
 };
 }
@@ -191,7 +192,7 @@ enum class ScenePhase
 - (NSUInteger)modelDrawCallCount;
 - (alloy3d::metal::InstanceReuse)instanceReuse;
 // Internal experiment only. Passing nil disables it for subsequent frames.
-- (bool)setWorldInstanceLibrary:(nullable id<MTLLibrary>)library;
+- (bool)setWorldInstanceLibrary:(nullable id<MTLLibrary>)library indirect:(bool)indirect;
 - (void)beginFrame;
 - (void)setTextBitmapLimit:(NSUInteger)bitmapBytes textureLimit:(NSUInteger)textureBytes;
 - (void)releaseUnusedMemory;

@@ -557,6 +557,8 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   alloy3d::metal::VertexBuffer<ModelInstanceUniforms> instanceBuffers_[3];
   alloy3d::metal::VertexBuffer<uint32_t>              visibleIDs_[3];
   id<MTLRenderPipelineState>                          worldInstancePipeline_;
+  bool                                               indirectWorldInstances_;
+  alloy3d::metal::VertexBuffer<MTLDrawIndexedPrimitivesIndirectArguments> indirectArgs_[3];
   NSUInteger                                          modelDrawCalls_;
   alloy3d::ModelLighting3D                            modelLighting_;
   std::vector<PunctualUniforms>                       lights_;
@@ -1935,12 +1937,13 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   hemisphereSettings_.up = simd_make_float3(up.x, up.y, up.z);
 }
 
-- (bool)setWorldInstanceLibrary:(id<MTLLibrary>)library
+- (bool)setWorldInstanceLibrary:(id<MTLLibrary>)library indirect:(bool)indirect
 {
   if (instancesPrepared_)
     return false;
   [worldInstancePipeline_ release];
-  worldInstancePipeline_ = nil;
+  worldInstancePipeline_  = nil;
+  indirectWorldInstances_ = indirect;
   if (!library)
     return true;
   NSError *error        = nil;
@@ -1959,13 +1962,14 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
 
 // One prefix layout per page. Reject the whole frame if a consumer needs
 // view-relative uniforms, or the original ID cannot be represented in 32 bits.
-- (bool)canUseWorldInstances
+- (bool)prepareWorldInstanceLayout
 {
   if (!worldInstancePipeline_ || !frustumCulling_ || shadowSettings_.enabled ||
       modelLighting_.pointShadowCount || planar_.strength > 0 ||
       modelInstances_.size() < InstanceHistory::threshold || modelInstances_.size() > UINT32_MAX)
     return false;
   size_t remaining = device_.maxBufferLength / sizeof(uint32_t);
+  size_t commands  = 0;
   for (const auto &draw : drawModelList_)
   {
     if (!draw.instanceCount)
@@ -1979,8 +1983,19 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
           (!part.doubleSided && ModelCullMode(part, draw.instanceParity) == MTLCullModeNone) ||
           draw.instanceCount > remaining)
         return false;
+      if (indirectWorldInstances_ && part.indexCount > UINT32_MAX)
+        return false;
+      ++commands;
       remaining -= draw.instanceCount;
     }
+  }
+  if (indirectWorldInstances_)
+  {
+    if (commands > device_.maxBufferLength / sizeof(MTLDrawIndexedPrimitivesIndirectArguments))
+      return false;
+    // Allocate once per page rather than growing during individual draws.
+    SimpleGuard guard(modelLock_);
+    indirectArgs_[pageIndex_].append(device_, 0, commands);
   }
   return true;
 }
@@ -1991,7 +2006,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
     return;
   // A shadow pass or multiple parts can reuse the same uniforms. For single-part
   // color batches, only write uniforms for placements that survive culling.
-  const bool world          = worldInstancePipeline_ && [self canUseWorldInstances];
+  const bool world          = worldInstancePipeline_ && [self prepareWorldInstanceLayout];
   instanceReuse_.worldSpace = world;
   deferInstanceUniforms_ =
       !world && frustumCulling_ && !shadowSettings_.enabled && !modelLighting_.pointShadowCount &&
@@ -2914,13 +2929,32 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
           bindTexture(8, part.emissiveTexture);
           boundPart = part;
         }
-        auto issue = [&] {
-          [renderEncoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                                    indexCount:part.indexCount
-                                     indexType:part.indexType
-                                   indexBuffer:part.indexBuffer
-                             indexBufferOffset:0
-                                 instanceCount:instanced ? dmodel.instanceCount : 1];
+        auto issue = [&]
+        {
+          if (world && indirectWorldInstances_)
+          {
+            // Same CPU-selected IDs and part order. Only the source of the
+            // indexed draw arguments changes; no GPU readback or extra pass.
+            auto      &page  = indirectArgs_[pageIndex_];
+            const auto index = instanceReuse_.indirectDraws;
+            using Args       = MTLDrawIndexedPrimitivesIndirectArguments;
+            auto args        = static_cast<Args *>(page.buffer().contents);
+            args[index]      = {uint32_t(part.indexCount), uint32_t(dmodel.instanceCount), 0, 0, 0};
+            [renderEncoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                       indexType:part.indexType
+                                     indexBuffer:part.indexBuffer
+                               indexBufferOffset:0
+                                  indirectBuffer:page.buffer()
+                            indirectBufferOffset:index * sizeof(Args)];
+            ++instanceReuse_.indirectDraws;
+          }
+          else
+            [renderEncoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                      indexCount:part.indexCount
+                                       indexType:part.indexType
+                                     indexBuffer:part.indexBuffer
+                               indexBufferOffset:0
+                                   instanceCount:instanced ? dmodel.instanceCount : 1];
           ++modelDrawCalls_;
         };
         issue();
@@ -3185,6 +3219,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
     textVertices_[pageIndex_].releaseUnused();
     instanceBuffers_[pageIndex_].releaseUnused();
     visibleIDs_[pageIndex_].releaseUnused();
+    indirectArgs_[pageIndex_].releaseUnused();
     instanceHistory_.previous.clear();
     lightBuffers_[pageIndex_].releaseUnused();
     reflectedLights_[pageIndex_].releaseUnused();
@@ -3235,7 +3270,8 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   {
     stats.vertexBufferBytes +=
         vertices_[page].bytes() + verticesPlane_[page].bytes() + textVertices_[page].bytes();
-    stats.instanceBufferBytes += instanceBuffers_[page].bytes() + visibleIDs_[page].bytes();
+    stats.instanceBufferBytes += instanceBuffers_[page].bytes() + visibleIDs_[page].bytes() +
+                                 indirectArgs_[page].bytes();
     stats.lightBufferBytes += lightBuffers_[page].bytes() + reflectedLights_[page].bytes();
     stats.planarReflectionBytes += reflection_[page].bytes();
     stats.releasePending |= releasePending_[page];
