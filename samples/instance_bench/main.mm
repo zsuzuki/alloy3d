@@ -16,7 +16,7 @@ struct Options
 {
   unsigned count = 10000, visible = 50, moving = 0, frames = 30, batch = 100000;
   bool     shadows = false, cull = true, pan = false, world = false, perspective = false;
-  bool     indirect = false;
+  bool     indirect = false, gpuCull = false, verify = false, serial = false;
   std::optional<unsigned> inside;
   std::string             capture;
 };
@@ -26,8 +26,9 @@ Options Parse(int argc, char **argv)
   Check(argc >= 3,
         "usage: alloy3d_instance_bench shaders model [--count N] [--batch N] [--visible % | "
         "--inside N] "
-        "[--moving %] [--frames N] [--pan] [--perspective] [--world | --indirect] [--shadows] "
-        "[--no-cull] "
+        "[--moving %] [--frames N] [--pan] [--perspective] [--world | --indirect | --gpu-cull "
+        "[--verify]] [--shadows] "
+        "[--no-cull] [--serial] "
         "[--capture file.bgra]");
   Options opt;
   bool    percent = false;
@@ -61,11 +62,16 @@ Options Parse(int argc, char **argv)
       opt.frames = number(1, 10000);
     else if (arg == "--perspective")
       opt.perspective = true;
-    else if (arg == "--world" || arg == "--indirect")
+    else if (arg == "--serial")
+      opt.serial = true;
+    else if (arg == "--verify")
+      opt.verify = true;
+    else if (arg == "--world" || arg == "--indirect" || arg == "--gpu-cull")
     {
       Check(!opt.world, "choose one instance mode");
       opt.world    = true;
-      opt.indirect = arg == "--indirect";
+      opt.gpuCull  = arg == "--gpu-cull";
+      opt.indirect = opt.gpuCull || arg == "--indirect";
     }
     else if (arg == "--shadows")
       opt.shadows = true;
@@ -80,6 +86,7 @@ Options Parse(int argc, char **argv)
   }
   Check(!opt.inside || (!percent && *opt.inside <= opt.count),
         "invalid number of inside placements");
+  Check(!opt.verify || opt.gpuCull, "--verify requires --gpu-cull");
   return opt;
 }
 
@@ -131,6 +138,8 @@ void Run(id<MTLDevice> device, const char *shader, const char *file, const Optio
   if (opt.world)
     Check([h.draw setWorldInstanceLibrary:h.library indirect:opt.indirect],
           "world instance pipeline unavailable");
+  if (opt.gpuCull)
+    Check([h.draw enableGPUInstanceCulling:h.library], "GPU instance culling unavailable");
   [h.draw setFrustumCulling:opt.cull];
   [h.draw setShadowCulling:opt.cull];
   if (opt.shadows)
@@ -157,19 +166,34 @@ void Run(id<MTLDevice> device, const char *shader, const char *file, const Optio
   std::vector<double> update, submit, encode, gpu;
   auto                ms = [](auto duration)
   { return std::chrono::duration<double, std::milli>(duration).count(); };
-  auto collect = [&](unsigned frame)
+  size_t pages[3]{}, verified = 0, verifiedIDs = 0;
+  // GPUStartTime..GPUEndTime can overlap other buffers. Compare the rate
+  // of completion as well, from the last warmup to the last measured frame.
+  double         firstEnd = 0, lastEnd = 0;
+  const unsigned depth   = opt.serial ? 1 : 3;
+  auto           collect = [&](unsigned frame)
   {
     auto cmd = h.commands[frame % 3];
     [cmd waitUntilCompleted];
     Check(cmd.status == MTLCommandBufferStatusCompleted, "GPU command failed");
+    if (frame + 1 == warmup)
+      firstEnd = cmd.GPUEndTime;
+    if (frame + 1 == total)
+      lastEnd = cmd.GPUEndTime;
+    if (opt.verify)
+    {
+      verifiedIDs = [h.draw verifyInstanceCulling:pages[frame % 3]];
+      Check(verifiedIDs == visible * model.get().parts.count, "unexpected visible ID count");
+      ++verified;
+    }
     if (frame >= warmup && cmd.GPUStartTime > 0 && cmd.GPUEndTime > cmd.GPUStartTime)
       gpu.push_back((cmd.GPUEndTime - cmd.GPUStartTime) * 1000);
   };
   for (unsigned f = 0; f < total; ++f)
     @autoreleasepool
     {
-      if (f >= 3)
-        collect(f - 3);
+      if (f >= depth)
+        collect(f - depth);
       const auto slot = f % 3;
       h.Begin(slot);
       const float x = opt.pan ? .06f * std::sin(f * .11f) : 0;
@@ -190,6 +214,12 @@ void Run(id<MTLDevice> device, const char *shader, const char *file, const Optio
       h.Encode(slot, camera);
       const auto encoded = Clock::now();
       [h.commands[slot] commit];
+      if (opt.verify)
+      {
+        const auto stats = [h.draw instanceReuse];
+        Check(stats.gpuCulling, "GPU culling verification requires an eligible batch");
+        pages[slot] = stats.cullingPage;
+      }
       if (f >= warmup)
       {
         update.push_back(ms(updated - start));
@@ -197,7 +227,7 @@ void Run(id<MTLDevice> device, const char *shader, const char *file, const Optio
         encode.push_back(ms(encoded - queued));
       }
     }
-  for (unsigned f = total - 3; f < total; ++f)
+  for (unsigned f = total - depth; f < total; ++f)
     collect(f);
   const auto pixels = h.Read((total - 1) % 3);
   uint64_t   hash   = 14695981039346656037ULL;
@@ -211,13 +241,16 @@ void Run(id<MTLDevice> device, const char *shader, const char *file, const Optio
     image.close();
     Check(bool(image), "cannot write snapshot");
   }
-  auto draws = [h.draw modelDrawCallCount], shadows = [h.draw shadowDrawCallCount];
+  auto       draws = [h.draw modelDrawCallCount], shadows = [h.draw shadowDrawCallCount];
+  const auto reuse = [h.draw instanceReuse];
+  if (reuse.gpuCulling)
+    expected = ((opt.count + opt.batch - 1) / opt.batch) * model.get().parts.count;
   Check(draws == expected && shadows == (opt.shadows ? expected : 0), "unexpected draw counts");
   std::cout << "count,batch,inside,moving,pan,cull,shadows,parts,triangles,draws,shadow_draws,"
                "instance_bytes,"
                "frames,update_ms,submit_ms,encode_ms,gpu_samples,gpu_ms,pixel_hash,encode_p95_ms,"
                "gpu_p95_ms,reused_world,reused_base,world_space,visible_ids,perspective,"
-               "indirect_draws,parts32\n"
+               "indirect_draws,parts32,gpu_culling,verified_frames,in_flight,completion_ms\n"
             << opt.count << ',' << std::min(opt.count, opt.batch) << ',' << visible << ',' << moving
             << ',' << opt.pan << ',' << opt.cull << ',' << opt.shadows << ','
             << model.get().parts.count << ',' << triangles << ',' << draws << ',' << shadows << ','
@@ -230,10 +263,17 @@ void Run(id<MTLDevice> device, const char *shader, const char *file, const Optio
   std::cout << ',' << hash << ',' << encode[(encode.size() * 95 - 1) / 100] << ',';
   if (!gpu.empty())
     std::cout << gpu[(gpu.size() * 95 - 1) / 100];
-  const auto reuse = [h.draw instanceReuse];
   std::cout << ',' << reuse.worldTransforms << ',' << reuse.baseUniforms << ',' << reuse.worldSpace
-            << ',' << reuse.visibleIDs << ',' << opt.perspective << ',' << reuse.indirectDraws
-            << ',' << parts32 << '\n';
+            << ',';
+  if (!reuse.gpuCulling)
+    std::cout << reuse.visibleIDs;
+  else if (opt.verify)
+    std::cout << verifiedIDs;
+  std::cout << ',' << opt.perspective << ',' << reuse.indirectDraws << ',' << parts32 << ','
+            << reuse.gpuCulling << ',' << verified << ',' << depth << ',';
+  if (firstEnd > 0 && lastEnd > firstEnd)
+    std::cout << 1000 * (lastEnd - firstEnd) / opt.frames;
+  std::cout << '\n';
 }
 } // namespace
 

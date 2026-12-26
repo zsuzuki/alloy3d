@@ -34,6 +34,8 @@ struct InstanceReuse
   size_t visibleIDs      = 0;
   size_t indirectDraws   = 0;
   bool   worldSpace      = false;
+  bool   gpuCulling      = false;
+  size_t cullingPage     = 0;
 };
 }
 enum class ScenePhase
@@ -193,6 +195,11 @@ enum class ScenePhase
 - (alloy3d::metal::InstanceReuse)instanceReuse;
 // Internal experiment only. Passing nil disables it for subsequent frames.
 - (bool)setWorldInstanceLibrary:(nullable id<MTLLibrary>)library indirect:(bool)indirect;
+- (bool)enableGPUInstanceCulling:(nonnull id<MTLLibrary>)library;
+- (void)encodeInstanceCulling:(nonnull id<MTLCommandBuffer>)commands
+                       camera:(const alloy3d::CameraData &)camera;
+// Verification only, after GPU completion and before reusing this page.
+- (size_t)verifyInstanceCulling:(size_t)page;
 - (void)beginFrame;
 - (void)setTextBitmapLimit:(NSUInteger)bitmapBytes textureLimit:(NSUInteger)textureBytes;
 - (void)releaseUnusedMemory;

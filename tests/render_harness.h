@@ -141,6 +141,7 @@ struct Harness
     [draw encodeShadowMap:commands[slot] camera:&camera timings:timings];
     [draw encodePlanarReflection:commands[slot] camera:&camera
                           target:pass.colorAttachments[0].texture timings:timings];
+    [draw encodeInstanceCulling:commands[slot] camera:camera];
     auto scenePass = post ? post->begin(pass, slot, &camera) : pass;
     if (timings)
       timings->attach(scenePass, alloy3d::metal::PassTimings::Scene);

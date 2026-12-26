@@ -3,6 +3,7 @@
 //
 #include "dsemaphore.h"
 #include "ibl.h"
+#include "instance_culling.h"
 #include "planar_reflection.h"
 #include "model_shader_source.h"
 #include "point_shadow_cache.h"
@@ -558,6 +559,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   alloy3d::metal::VertexBuffer<uint32_t>              visibleIDs_[3];
   id<MTLRenderPipelineState>                          worldInstancePipeline_;
   bool                                               indirectWorldInstances_;
+  std::unique_ptr<alloy3d::metal::InstanceCulling>     instanceCuller_;
   alloy3d::metal::VertexBuffer<MTLDrawIndexedPrimitivesIndirectArguments> indirectArgs_[3];
   NSUInteger                                          modelDrawCalls_;
   alloy3d::ModelLighting3D                            modelLighting_;
@@ -1941,6 +1943,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
 {
   if (instancesPrepared_)
     return false;
+  instanceCuller_.reset();
   [worldInstancePipeline_ release];
   worldInstancePipeline_  = nil;
   indirectWorldInstances_ = indirect;
@@ -1960,6 +1963,17 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   return worldInstancePipeline_ != nil;
 }
 
+- (bool)enableGPUInstanceCulling:(id<MTLLibrary>)library
+{
+  if (instancesPrepared_ || !worldInstancePipeline_ || !indirectWorldInstances_)
+    return false;
+  auto culler = std::make_unique<alloy3d::metal::InstanceCulling>();
+  if (!culler->initialize(device_, library))
+    return false;
+  instanceCuller_ = std::move(culler);
+  return true;
+}
+
 // One prefix layout per page. Reject the whole frame if a consumer needs
 // view-relative uniforms, or the original ID cannot be represented in 32 bits.
 - (bool)prepareWorldInstanceLayout
@@ -1968,7 +1982,10 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
       modelLighting_.pointShadowCount || planar_.strength > 0 ||
       modelInstances_.size() < InstanceHistory::threshold || modelInstances_.size() > UINT32_MAX)
     return false;
-  size_t remaining = device_.maxBufferLength / sizeof(uint32_t);
+  const size_t limit = device_.maxBufferLength;
+  if (instanceCuller_)
+    instanceCuller_->begin();
+  size_t remaining = limit / sizeof(uint32_t);
   size_t commands  = 0;
   for (const auto &draw : drawModelList_)
   {
@@ -1984,6 +2001,10 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
           draw.instanceCount > remaining)
         return false;
       if (indirectWorldInstances_ && part.indexCount > UINT32_MAX)
+        return false;
+      if (instanceCuller_ && draw.visibility.visible &&
+          !instanceCuller_->add(
+              part.renderBounds, draw.instanceOffset, draw.instanceCount, part.indexCount, limit))
         return false;
       ++commands;
       remaining -= draw.instanceCount;
@@ -2568,6 +2589,34 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   }
 }
 
+- (void)encodeInstanceCulling:(id<MTLCommandBuffer>)commands
+                       camera:(const alloy3d::CameraData &)camera
+{
+  if (!instanceCuller_ || instancesPrepared_ || shadowSettings_.enabled ||
+      modelLighting_.pointShadowCount || planar_.strength > 0)
+    return;
+  [self prepareInstances:camera.getModelViewMatrix()];
+  if (!instanceReuse_.worldSpace)
+    return;
+  instanceReuse_.cullingPage = pageIndex_;
+  instanceReuse_.gpuCulling  = instanceCuller_->encode(commands,
+                                                       camera,
+                                                       pageIndex_,
+                                                       instanceBuffers_[pageIndex_].buffer(),
+                                                       visibleIDs_[pageIndex_],
+                                                       indirectArgs_[pageIndex_].buffer());
+}
+
+- (size_t)verifyInstanceCulling:(size_t)page
+{
+  if (!instanceCuller_ || page >= 3)
+    throw std::invalid_argument("invalid GPU culling page");
+  return instanceCuller_->verify(page,
+                                 instanceBuffers_[page].buffer(),
+                                 visibleIDs_[page].buffer(),
+                                 indirectArgs_[page].buffer());
+}
+
 - (alloy3d::metal::InstanceReuse)instanceReuse
 {
   return instanceReuse_;
@@ -2933,13 +2982,16 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
         {
           if (world && indirectWorldInstances_)
           {
-            // Same CPU-selected IDs and part order. Only the source of the
-            // indexed draw arguments changes; no GPU readback or extra pass.
+            // CPU and compute paths share the same argument layout. Never
+            // read or overwrite a GPU-selected count on the host.
             auto      &page  = indirectArgs_[pageIndex_];
             const auto index = instanceReuse_.indirectDraws;
             using Args       = MTLDrawIndexedPrimitivesIndirectArguments;
-            auto args        = static_cast<Args *>(page.buffer().contents);
-            args[index]      = {uint32_t(part.indexCount), uint32_t(dmodel.instanceCount), 0, 0, 0};
+            if (!instanceReuse_.gpuCulling)
+            {
+              auto args   = static_cast<Args *>(page.buffer().contents);
+              args[index] = {uint32_t(part.indexCount), uint32_t(dmodel.instanceCount), 0, 0, 0};
+            }
             [renderEncoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
                                        indexType:part.indexType
                                      indexBuffer:part.indexBuffer
@@ -2971,6 +3023,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
               modelLighting_.gridEnabled ? grid_.selectedCount() : uniform->punctualCount;
       };
       size_t                   usedInstances = instanceUsed_;
+      // Scalar draws still need the camera frustum when batches use compute.
       const alloy3d::Frustum3D frustum(*camera);
       auto                    &visible = visibleInstances_;
       transparentParts_.clear();
@@ -2990,6 +3043,17 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
             const auto bounds = WindBounds(part.renderBounds, dmodel.wind);
             if (dmodel.instanceCount)
             {
+              if (instanceReuse_.gpuCulling)
+              {
+                // Issue even empty parts. Only the GPU knows their actual count.
+                const auto offset = instanceCuller_->output(instanceReuse_.indirectDraws);
+                [renderEncoder setVertexBuffer:visibleIDs_[pageIndex_].buffer()
+                                        offset:offset * sizeof(uint32_t)
+                                       atIndex:BufferIndexVisibleIDs];
+                DrawModel3D selected(dmodel, 0, dmodel.instanceCount);
+                drawPart(selected, part, false, true);
+                continue;
+              }
               if (instanceReuse_.worldSpace)
               {
                 const auto offset = instanceReuse_.visibleIDs;
@@ -3180,10 +3244,11 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
 // No GPU submission: keep the current page available for the next update.
 - (void)discardFrame
 {
-  // A depth prepass is GPU work even if the color encoder could not be created.
+  // Depth and compute prepasses may be in flight even if color encoding failed.
   pointCache_.clear();
   directionalCache_.invalidate();
-  if (shadowReady_ || reflected_ || backgroundRendered_ || lightStats_.updatedShadowFaces)
+  if (shadowReady_ || reflected_ || backgroundRendered_ || lightStats_.updatedShadowFaces ||
+      instanceReuse_.gpuCulling)
     pageIndex_ = (pageIndex_ + 1) % 3;
   shadowReady_       = false;
   instancesPrepared_ = false;
@@ -3220,6 +3285,8 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
     instanceBuffers_[pageIndex_].releaseUnused();
     visibleIDs_[pageIndex_].releaseUnused();
     indirectArgs_[pageIndex_].releaseUnused();
+    if (instanceCuller_)
+      instanceCuller_->release(pageIndex_);
     instanceHistory_.previous.clear();
     lightBuffers_[pageIndex_].releaseUnused();
     reflectedLights_[pageIndex_].releaseUnused();
@@ -3270,6 +3337,8 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   {
     stats.vertexBufferBytes +=
         vertices_[page].bytes() + verticesPlane_[page].bytes() + textVertices_[page].bytes();
+    if (instanceCuller_)
+      stats.instanceBufferBytes += instanceCuller_->bytes(page);
     stats.instanceBufferBytes += instanceBuffers_[page].bytes() + visibleIDs_[page].bytes() +
                                  indirectArgs_[page].bytes();
     stats.lightBufferBytes += lightBuffers_[page].bytes() + reflectedLights_[page].bytes();

@@ -357,6 +357,62 @@ static void TestWorldInstances(Harness &h, const std::filesystem::path &root)
   for (int frame = 9; frame < 12; ++frame)
     Check(h.Read(frame % 3) == reference[frame % 2], "world frame tail");
 
+  Check([h.draw enableGPUInstanceCulling:h.library], "compute pipeline unavailable");
+  // Revisit each page with different visible IDs and empty commands. Verify
+  // both the full image and every GPU-produced ID/count before reusing a slot.
+  size_t pages[3]{};
+  auto   check = [&](unsigned frame)
+  {
+    const auto slot   = frame % 3;
+    const auto pixels = h.Read(slot);
+    const bool empty  = frame % 4 == 2;
+    Check([h.draw verifyInstanceCulling:pages[slot]] == (empty ? 0 : 4),
+          "GPU count did not track camera");
+    if (empty)
+      Check(std::all_of(pixels.begin(), pixels.end(), [](auto p) { return !(p & 0xffffff); }),
+            "stale indirect count after empty selection");
+    else
+      Check(pixels == reference[frame % 2], "GPU placement image changed");
+  };
+  for (unsigned frame = 0; frame < 12; ++frame)
+  {
+    const auto slot = frame % 3;
+    if (frame >= 3)
+      check(frame - 3);
+    h.Begin(slot);
+    auto c = camera(frame % 2);
+    if (frame % 4 == 2)
+      c.buildModelView({10, 0, 0}, {10, 0, -1}, {0, 1, 0});
+    submit();
+    h.Encode(slot, c);
+    [h.commands[slot] commit];
+    const auto reuse = [h.draw instanceReuse];
+    Check(reuse.gpuCulling && reuse.indirectDraws == 4, "missing GPU culling draws");
+    pages[slot] = reuse.cullingPage;
+  }
+  for (unsigned frame = 9; frame < 12; ++frame)
+    check(frame);
+
+  // Dropping the color encoder must not let the next frame overwrite
+  // buffers referenced by a submitted compute prepass.
+  h.Begin(0);
+  auto discarded = camera(0);
+  submit();
+  h.commands[0] = [[h.queue commandBuffer] retain];
+  [h.draw encodeInstanceCulling:h.commands[0] camera:discarded];
+  const auto before = [h.draw instanceReuse];
+  [h.draw discardFrame];
+  [h.commands[0] commit];
+  h.Begin(1);
+  auto next = camera(1);
+  submit();
+  h.Encode(1, next);
+  [h.commands[1] commit];
+  Check(before.gpuCulling && [h.draw instanceReuse].cullingPage != before.cullingPage,
+        "discarded compute pass reused its page");
+  Check(h.Read(1) == reference[1] && [h.draw verifyInstanceCulling:before.cullingPage] == 4,
+        "discarded compute pass corrupted the next frame");
+
   // Keep the view constant across a layout change on the same page.
   auto view = camera(1);
   for (int pass = 0; pass < 2; ++pass)
@@ -376,6 +432,30 @@ static void TestWorldInstances(Harness &h, const std::filesystem::path &root)
   items[65].coverage = {0, .5f};
   h.Run(view, submit);
   Check(![h.draw instanceReuse].worldSpace, "partial coverage used solid shader");
+  items[65].coverage = {0, 1};
+  for (auto &item : items)
+    item.scale.x = -item.scale.x;
+  // A hidden request still occupies the input prefix, but generates no jobs.
+  // Exercise mirrored placements, contact at the right plane and reverse Z.
+  items[0].rotation   = {};
+  items[0].position.x = 1 + model.parts[0].renderBounds.max.x * -items[0].scale.x;
+  items[4098]         = items[0];
+  items[4098].position.x += .01f;
+  auto reversed = camera(0);
+  reversed.buildModelView({0, 0, 4}, {0, 0, 0}, {0, 1, 0});
+  reversed.buildOrthographic(2, 1, .1f, 10, alloy3d::DepthMode::Reversed);
+  h.Run(reversed,
+        [&]
+        {
+          [h.draw setModelVisibility:(alloy3d::ModelVisibility3D{false, false})];
+          [h.draw drawModelInstances:model instances:std::span(items).first(32)];
+          [h.draw setModelVisibility:alloy3d::ModelVisibility3D{}];
+          submit();
+        });
+  const auto stats = [h.draw instanceReuse];
+  Check(stats.gpuCulling && stats.indirectDraws == 4 &&
+            [h.draw verifyInstanceCulling:stats.cullingPage] > 0,
+        "missing boundary contact");
   [h.draw releaseUnusedMemory];
   for (int frame = 0; frame < 3; ++frame)
     h.Run(view, [] {});

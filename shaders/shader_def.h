@@ -103,6 +103,15 @@ struct MaterialUniforms
   simd_float4 outline;          // linear RGB, width at 720p (0 is the regular pass)
 };
 
+// One GPU culling job per indexed part. Output slices have worst-case capacity
+// so the renderer can bind each slice before its visible count is known.
+struct InstanceCullJob
+{
+  simd_float3 lower, upper;
+  unsigned int first, count, output, indexCount;
+  unsigned int block, blocks;
+};
+
 struct ModelInstanceUniforms
 {
   matrix_float4x4 modelView;

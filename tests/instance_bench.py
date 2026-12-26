@@ -64,12 +64,29 @@ with tempfile.TemporaryDirectory() as temp:
         assert indirect['pixel_hash'] == direct['pixel_hash']
         assert indirect['visible_ids'] == direct['visible_ids']
         assert indirect['indirect_draws'] == ('0' if '--shadows' in extra else direct['draws'])
+        gpu = run('opaque_parts', '--gpu-cull', *args,
+                  *([] if '--shadows' in extra else ['--verify']))
+        assert gpu['pixel_hash'] == direct['pixel_hash']
+        assert gpu['visible_ids'] == direct['visible_ids']
+        assert gpu['verified_frames'] == ('0' if '--shadows' in extra else '11')
+        assert gpu['gpu_culling'] == ('0' if '--shadows' in extra else '1')
+    for batch in (31, 127, 129, 1025):
+        args = ['--count', '4103', '--pan', '--perspective', '--batch', str(batch),
+                '--moving', '100', '--visible', '10']
+        cpu = run('normals', '--indirect', *args)
+        gpu = run('normals', '--gpu-cull', '--verify', *args)
+        assert gpu['pixel_hash'] == cpu['pixel_hash'] and gpu['visible_ids'] == '410'
+    raw = run('normals', '--gpu-cull', '--serial')
+    assert raw['in_flight'] == '1' and raw['visible_ids'] == '' and raw['verified_frames'] == '0'
+    for args in [['--count', '4095'], ['--no-cull']]:
+        assert run('normals', '--gpu-cull', *args)['gpu_culling'] == '0'
     # Only one dense grid reaches the view. 257**2 vertices need uint32 indices.
     generator = Path(__file__).resolve().parents[1] / 'samples/model_bench/run.py'
     grid = runpy.run_path(str(generator))['grid']
     path = grid(Path(temp) / 'wide.glb', 257)
-    for mode in ['--world', '--indirect']:
-        wide = run(path, '--count', '4096', '--inside', '1', mode)
+    for mode in ['--world', '--indirect', '--gpu-cull']:
+        wide = run(path, '--count', '4096', '--inside', '1', mode,
+                   *(['--verify'] if mode == '--gpu-cull' else []))
         assert wide['parts32'] == wide['visible_ids'] == '1'
         if mode == '--world':
             expected = wide['pixel_hash']
