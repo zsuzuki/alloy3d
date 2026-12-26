@@ -31,14 +31,18 @@ namespace
 {
 constexpr float Pi = 3.14159265358979323846f;
 
-MTLCullMode ModelCullMode(ModelPart *part, bool instanced, simd_float3 scale)
+int ScaleParity(simd_float3 scale)
 {
-  if (part.doubleSided || instanced || part.hardwareCullParity == 0)
-    return MTLCullModeNone;
   const float det = scale.x * scale.y * scale.z;
-  if (!std::isfinite(det) || det == 0)
+  return !std::isfinite(det) || det == 0 ? 0 : (det < 0 ? -1 : 1);
+}
+
+MTLCullMode ModelCullMode(ModelPart *part, int parity)
+{
+  if (!parity || part.doubleSided)
     return MTLCullModeNone;
-  return (det < 0 ? -1 : 1) * part.hardwareCullParity < 0 ? MTLCullModeFront : MTLCullModeBack;
+  const auto winding = parity * part.hardwareCullParity;
+  return !winding ? MTLCullModeNone : winding < 0 ? MTLCullModeFront : MTLCullModeBack;
 }
 
 struct DrawText3D
@@ -95,6 +99,9 @@ struct DrawModel3D
   uint32_t                          maxAnisotropy   = 1;
   bool                              alphaToCoverage = false;
   bool                              fullInstanceCoverage = false;
+  // Unknown for mixed, singular or dynamically assembled transparent runs.
+  int                               instanceParity = 0;
+  int placementParity() const { return instanceCount ? instanceParity : ScaleParity(scale); }
   float                             normalStrength  = 1;
   bool                              materialDetail  = false;
   alloy3d::ModelTransmission3D      transmission;
@@ -125,7 +132,7 @@ struct DrawModel3D
         parameters(other.parameters), highlight(other.highlight),
         textureTransform(other.textureTransform), maxAnisotropy(other.maxAnisotropy),
         alphaToCoverage(other.alphaToCoverage), fullInstanceCoverage(other.fullInstanceCoverage),
-        normalStrength(other.normalStrength),
+        instanceParity(other.instanceParity), normalStrength(other.normalStrength),
         materialDetail(other.materialDetail), transmission(other.transmission),
         coverage(other.coverage), wind(other.wind), visibility(other.visibility),
         softDistance(other.softDistance), sunlightReceiver(other.sunlightReceiver), screenSpace(other.screenSpace),
@@ -143,6 +150,7 @@ struct DrawModel3D
     maxAnisotropy    = source.maxAnisotropy;
     alphaToCoverage  = source.alphaToCoverage;
     fullInstanceCoverage = source.fullInstanceCoverage;
+    instanceParity   = source.instanceParity;
     normalStrength   = source.normalStrength;
     materialDetail   = source.materialDetail;
     transmission     = source.transmission;
@@ -2037,8 +2045,10 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
         [encoder setVertexBuffer:instanceBuffers_[pageIndex_].buffer()
                           offset:offset * sizeof(ModelInstanceUniforms)
                          atIndex:BufferIndexInstances];
-      [encoder setCullMode:ModelCullMode(part, instanced, draw.scale)];
-      const bool depthOnly = draw.fullInstanceCoverage && part.alphaMode == 0 && part.doubleSided;
+      const auto cullMode = ModelCullMode(part, draw.placementParity());
+      [encoder setCullMode:cullMode];
+      const bool depthOnly = draw.fullInstanceCoverage && part.alphaMode == 0 &&
+                             (part.doubleSided || cullMode != MTLCullModeNone);
       [encoder setRenderPipelineState:depthOnly ? opaqueInstanceShadow_
                                                 : shadowPipelines_[instanced ? 2 : 1]];
       MaterialUniforms material{
@@ -2109,8 +2119,11 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   if (model == nil || !model.loaded || instances.empty())
     return;
   bool opaque = true, fullCoverage = true;
+  int parity = ScaleParity(instances.front().scale);
   for (const auto &i : instances)
   {
+    if (parity && ScaleParity(i.scale) != parity)
+      parity = 0;
     opaque &= i.color.w >= 1.f;
     fullCoverage &= i.coverage.x == 0 && i.coverage.y == 1;
     if (!simd_all(i.coverage >= 0) || !simd_all(i.coverage <= 1) || i.coverage.x > i.coverage.y)
@@ -2156,6 +2169,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   {
     drawModelList_.emplace_back(model, offset, instances.size());
     drawModelList_.back().fullInstanceCoverage = fullCoverage;
+    drawModelList_.back().instanceParity = parity;
     drawModelList_.back().shader           = modelShader_;
     drawModelList_.back().parameters       = shaderParameters_;
     drawModelList_.back().highlight        = modelHighlight_;
@@ -2368,7 +2382,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
         [renderEncoder setFragmentSamplerState:[self modelSampler:dmodel.maxAnisotropy] atIndex:0];
         const bool instanced = dmodel.instanceCount != 0;
         [renderEncoder setFrontFacingWinding:MTLWindingCounterClockwise];
-        const auto cullMode = ModelCullMode(part, instanced, dmodel.scale);
+        const auto cullMode = ModelCullMode(part, dmodel.placementParity());
         [renderEncoder setCullMode:cullMode];
         const bool coverage =
             part.alphaMode == 1 && dmodel.alphaToCoverage && sampleCount_ > 1 && !blend;

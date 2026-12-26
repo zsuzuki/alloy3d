@@ -144,6 +144,39 @@ static void Test(Harness &h, const std::filesystem::path &root)
             51,
             102,
             153);
+    // Uniform parity (including all mirrored), mixed and singular placements.
+    // Keep one back face in the batch to detect missing or reversed culling.
+    for (int mode = 0; mode < 4; ++mode)
+    {
+      std::array<Instance, 3> placements;
+      for (int i = 0; i < 3; ++i)
+      {
+        auto &p    = placements[i];
+        p.position = {(i - 1) * .6f, 0, .4f};
+        p.scale    = {.25f, .25f, .25f};
+        if (mode == 1 || (mode == 2 && i == 1))
+          p.scale.x *= -1;
+        if (mode == 3 && i == 0)
+          p.scale.z = 0;
+        if (i == 2)
+          p.rotation = back;
+      }
+      auto scalar = h.Run(camera,
+                          [&]
+                          {
+                            for (const auto &p : placements)
+                              [h.draw drawModel:model
+                                       position:p.position
+                                       rotation:p.rotation
+                                          scale:p.scale
+                                          color:p.color];
+                          });
+      Check(VisibleCount(scalar) > 0, "empty winding reference");
+      Check(scalar ==
+                h.Run(camera, [&] { [h.draw drawModelInstances:model instances:placements]; }),
+            "instance winding mismatch");
+      Check([h.draw modelDrawCallCount] == 1, "instance winding split the batch");
+    }
     [model release];
   }
   [h.draw setLightDirection:{0, 0, 1} ambient:0 diffuse:0];
