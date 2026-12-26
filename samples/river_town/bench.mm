@@ -486,10 +486,19 @@ struct BuildingAsset
   std::map<std::string, Model>            models;
   alloy3d::Bounds3D                       bounds;
 
-  BuildingAsset(Harness &h, NSArray *items, const BuildingRun &run, const Path &root,
+  // The projected-size path only needs height. The distance cap also needs
+  // the horizontal footprint of all LOD 0 parts.
+  void checkDistanceBounds(const alloy3d::Bounds3D &combined, bool distanceLimit) const
+  {
+    if (distanceLimit)
+      Check(simd_all(simd_abs(combined.min - bounds.min) < 1e-4f) &&
+                simd_all(simd_abs(combined.max - bounds.max) < 1e-4f),
+            "inconsistent distance bounds");
+  }
+
+  BuildingAsset(NSArray *items, const BuildingRun &run, const Path &root,
                 NSDictionary *distantSizes, const std::string &expected,
-                river_town::BuildingStream::Source &source, std::set<void *> &resident,
-                size_t &residentBytes)
+                river_town::BuildingStream::Source &source)
   {
     source.root          = root;
     NSDictionary *spec   = ReadObject(root / "building-lod.json");
@@ -538,15 +547,6 @@ struct BuildingAsset
     }
     else
       names[Lod::distant] = names[2];
-    // The projected-size path only used height. The distance cap needs
-    // the full LOD 0 extent, including the horizontal footprint.
-    auto checkDistanceBounds = [&](const alloy3d::Bounds3D &combined)
-    {
-      if (run.distanceLimit)
-        Check(simd_all(simd_abs(combined.min - bounds.min) < 1e-4f) &&
-                  simd_all(simd_abs(combined.max - bounds.max) < 1e-4f),
-              "inconsistent distance bounds");
-    };
     if (run.partDelay || run.stream || distantSizes)
     {
       Check(equipmentFile == Lod::files[Lod::Equipment], "unexpected building equipment");
@@ -601,25 +601,31 @@ struct BuildingAsset
                     simd_all(simd_abs(far.max - d.max) < 1e-4f),
                 "inconsistent distant exterior bounds");
         }
-        checkDistanceBounds(combined);
+        checkDistanceBounds(combined, run.distanceLimit);
         Check(std::abs(combined.min.y - bounds.min.y) < 1e-4f &&
                   std::abs(combined.max.y - bounds.max.y) < 1e-4f,
               "inconsistent LOD 0 bounds");
       }
     }
+  }
+
+  void prepare(Harness &h, const BuildingRun &run, const river_town::BuildingStream::Source &source,
+               std::set<void *> &resident, size_t &residentBytes)
+  {
     if (!run.stream)
     {
       alloy3d::Bounds3D actual;
-      for (unsigned level = 0; level < (distantSizes ? 4u : 3u); ++level)
+      const unsigned    levels = run.distant == DistantEquipment::Static ? 4 : 3;
+      for (unsigned level = 0; level < levels; ++level)
         for (const auto &name : names[level])
         {
           auto &part = models[name];
           if (part)
             continue;
-          part = Load(h, root / name);
+          part = Load(h, source.root / name);
           if (level == Lod::distant)
             if (auto error = river_town::BuildingStream::validate(
-                    part.get(), Lod::Distant, specs[Lod::Distant]))
+                    part.get(), Lod::Distant, source.specs[Lod::Distant]))
               throw std::runtime_error(error);
           Check(!part.get().textureLoadFailed, "missing or invalid building texture");
           if (name != equipmentFile)
@@ -638,7 +644,7 @@ struct BuildingAsset
         }
       if (bounds.isValid())
       {
-        checkDistanceBounds(actual);
+        checkDistanceBounds(actual, run.distanceLimit);
         Check(std::abs(actual.min.y - bounds.min.y) < 1e-4f &&
                   std::abs(actual.max.y - bounds.max.y) < 1e-4f,
               "building height disagrees with LOD 0");
@@ -867,50 +873,48 @@ struct BuildingBlock
     std::vector<Stream::Source>   sources(types * sets);
     std::map<std::string, size_t> slots;
     assets.reserve(sources.size());
-    // Independent sets deliberately load the same files through distinct
-    // cache keys. Texture sharing and the single worker are unchanged.
-    for (size_t set = 0; set < sets; ++set)
+    // All replicated cells use the same manifest paths. Validate them once
+    // and replicate only the descriptions, before opening any GLBs.
+    auto add = [&](const std::string &expected, const Path &root)
     {
-      auto add = [&](const std::string &expected, const Path &root)
+      const auto  slot = assets.size();
+      const auto &asset =
+          assets.emplace_back(items, run, root, distantSizes, expected, sources[slot]);
+      Check(slots.emplace(asset.id, slot).second, "duplicate building asset");
+      if (run.stream && run.distant != DistantEquipment::Live)
       {
-        const auto  slot  = assets.size();
-        const auto &asset = assets.emplace_back(
-            h, items, run, root, distantSizes, expected, sources[slot], resident, residentBytes);
-        if (run.stream && run.distant != DistantEquipment::Live)
+        // Validate on first load, even mid-walk. Never read live state on the worker.
+        auto it = std::ranges::find_if(
+            state, [&](const auto &entry) { return entry.second.asset == asset.id; });
+        Check(it != state.end(), "missing equipment state");
+        NSDictionary *itemsForAsset =
+            town[@"equipment"][[NSString stringWithUTF8String:asset.id.c_str()]];
+        sources[slot].validateEquipment =
+            [itemsForAsset, initial = it->second, district = run.district](const Model &m)
         {
-          // Reject incompatible equipment before handoff, even when the
-          // first load happens mid-walk. Never read live state on the worker.
-          if (set)
-            sources[slot].validateEquipment = sources[slot % types].validateEquipment;
-          else
-          {
-            auto it = std::ranges::find_if(
-                state, [&](const auto &entry) { return entry.second.asset == asset.id; });
-            Check(it != state.end(), "missing equipment state");
-            NSDictionary *itemsForAsset =
-                town[@"equipment"][[NSString stringWithUTF8String:asset.id.c_str()]];
-            sources[slot].validateEquipment =
-                [itemsForAsset, initial = it->second, district = run.district](const Model &m)
-            {
-              for (ModelPart *part in m.get().parts)
-                Check(part.alphaMode != 2, "transparent equipment incompatible with HLOD");
-              if (district)
-                Check([m.get() setAnimationName:itemsForAsset[@"Door_01"][@"clip"]] &&
-                          std::abs([m.get() currentAnimationDuration] - river_town::DoorDuration) <
-                              1e-5f,
-                      "unexpected district door duration");
-              river_town::EquipmentBinding probe(m, itemsForAsset, initial);
-              probe.sync(initial);
-            };
-          }
-        }
-        if (!set)
-          Check(slots.emplace(asset.id, slot).second, "duplicate building asset");
-      };
-      add({}, run.folder);
-      for (const auto &[id, root] : run.additions)
-        add(id, root);
+          for (ModelPart *part in m.get().parts)
+            Check(part.alphaMode != 2, "transparent equipment incompatible with HLOD");
+          if (district)
+            Check([m.get() setAnimationName:itemsForAsset[@"Door_01"][@"clip"]] &&
+                      std::abs([m.get() currentAnimationDuration] - river_town::DoorDuration) <
+                          1e-5f,
+                  "unexpected district door duration");
+          river_town::EquipmentBinding probe(m, itemsForAsset, initial);
+          probe.sync(initial);
+        };
+      }
+    };
+    add({}, run.folder);
+    for (const auto &[id, root] : run.additions)
+      add(id, root);
+    for (size_t slot = types; slot < sources.size(); ++slot)
+    {
+      sources[slot] = sources[slot % types];
+      assets.push_back(assets[slot % types]);
     }
+    // Each slot still has its own model map or independent streaming keys.
+    for (size_t slot = 0; slot < assets.size(); ++slot)
+      assets[slot].prepare(h, run, sources[slot], resident, residentBytes);
     auto buffers = run.verify && run.stream ? [NSHashTable weakObjectsHashTable] : nil;
     @autoreleasepool
     {

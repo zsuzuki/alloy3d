@@ -138,6 +138,12 @@ with tempfile.TemporaryDirectory() as temp:
     flight = replay(2, *flags)
     assert [r['time_s'] for r in flight] == ['0', '1']
     assert flight[0]['pixel_hash'] != flight[1]['pixel_hash']
+    # Sharing validated JSON must not share preloaded GLBs across cells.
+    # Subtract the block mesh, which grows even with shared source geometry.
+    def individual_bytes(row):
+        return int(row['resident_bytes']) - int(row['hlod_bytes'])
+
+    assert individual_bytes(baseline[0]) > individual_bytes(flight[0]) > 0
     assert sorted((p.name, p.stat().st_size) for p in pictures.iterdir()) == [
         (f"{i}.bgra", 2560 * 1600 * 4) for i in (0, 1)]
     trace.write_text(f"0 {'3'*24}\n" * 330)
