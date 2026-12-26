@@ -67,7 +67,7 @@ struct Scene
   void      viewpoint(NSUInteger index);
   NSString *load(NSString *file, NSUInteger clip = 0, float time = 0, bool reload = false);
   bool      fit();
-  id<MTLCommandBuffer> encode(MTLRenderPassDescriptor *pass);
+  id<MTLCommandBuffer> encode(MTLRenderPassDescriptor *pass, float shift = 0);
 };
 int check(NSArray<NSString *> *args);
 } // namespace checker

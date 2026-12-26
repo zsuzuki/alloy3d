@@ -16,7 +16,7 @@ def run(file, *args, expected=0):
     if result.returncode == 77:
         sys.exit(77)
     assert result.returncode == expected, (file, args, result.returncode)
-    if not expected:
+    if expected in (0, 4):
         report = json.loads(result.stdout)
         assert report["frames"] == 3 and report["triangles"] > 0 and report["color_draws"] > 0
         assert report["cpu_encode_ms"]["p95"] >= report["cpu_encode_ms"]["p50"] > 0
@@ -271,6 +271,8 @@ with tempfile.TemporaryDirectory() as directory:
     limited = run(mesh)["overlaps"]
     assert limited["truncated"] and limited["triangle_pairs"] == 32768
     assert limited["stop_reason"] == "pair_budget"
+    incomplete = run(mesh, "--strict", "--size", "128x128", expected=4)
+    assert {"incomplete", "overlap"} <= set(incomplete["strict_failures"])
 
     # The final triangle duplicates the first one, past the former 500k cut-off.
     row = struct.Struct("<9f")
@@ -319,8 +321,28 @@ with tempfile.TemporaryDirectory() as directory:
     masked = run(mesh)
     assert masked["overlaps"]["skipped_primitives"] == 1
     assert any("面の検査対象外" in w for w in masked["warnings"])
+    assert "uninspected" in run(mesh, "--strict", expected=4)["strict_failures"]
     overlap_fixture(mesh)
     mixed = run(mesh, "--near-mm", "2")
     assert mixed["overlaps"]["triangle_pairs"] == 2
     assert mixed["near_faces"]["groups"][0]["index"] == 2
     assert all(abs(g["gap_mm"] - 1) < .001 for g in mixed["near_faces"]["groups"])
+
+    camera = ("--eye", "3,1,8", "--target", "0,0,0", "--mode", "base", "--size", "512x512")
+    layers(mesh, .0001)
+    still = mesh.with_name("still.png")
+    checked = mesh.with_name("checked.png")
+    run(mesh, *camera, "--png", still)
+    result = run(mesh, *camera, "--strict", "--png", checked, expected=4)
+    assert "near_faces" in result["strict_failures"] and result["near_faces"]["max_gap_mm"] == 2
+    assert checked.read_bytes() == still.read_bytes()
+    flicker = result["flicker"]
+    assert len(flicker["samples"]) == 2
+    assert flicker["suspect"] == ("flicker" in result["strict_failures"])
+    # Depth tie patterns depend on the GPU. A wide separation should remain stable.
+    layers(mesh, .02)
+    control = run(mesh, *camera, "--strict")
+    assert control["strict_failures"] == [] and not control["flicker"]["suspect"]
+    assert not run(mesh, *camera, "--flicker")["flicker"]["suspect"]
+    run(mesh, "--strict", "--near-mm", "0", expected=2)
+    run(mesh, "--flicker", "--highlight-overlap", "0", expected=2)

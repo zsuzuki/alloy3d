@@ -337,7 +337,7 @@ void Scene::drawLightGuide(simd_float3 pivot)
   }
 }
 
-id<MTLCommandBuffer> Scene::encode(MTLRenderPassDescriptor *pass)
+id<MTLCommandBuffer> Scene::encode(MTLRenderPassDescriptor *pass, float shift)
 {
   auto color                 = pass.colorAttachments[0];
   color.clearColor           = background;
@@ -356,11 +356,22 @@ id<MTLCommandBuffer> Scene::encode(MTLRenderPassDescriptor *pass)
   alloy3d::CameraData camera;
   constexpr float     fov      = .7f;
   float               distance = ortho ? 3 * radius : span / sinf(fov * .5f);
+  auto                look     = [&](simd_float3 from, simd_float3 to, simd_float3 vertical)
+  {
+    if (shift)
+    {
+      auto axis = from - to;
+      auto side = simd_normalize(simd_cross(vertical, axis));
+      auto top  = simd_normalize(simd_cross(axis, side));
+      // Keep the eye fixed so foreground parallax cannot dominate the test.
+      to += shift * simd_length(axis) * (side + .5f * top);
+    }
+    camera.buildModelView(from, to, vertical);
+  };
   if (fixedCamera || firstPerson)
   {
     camera.buildPerspective(fov, aspect, .01f, simd_length(eye - center) + 8 * radius + 1.f);
-    camera.buildModelView(
-        eye - pivot, (firstPerson ? eye - back : targetPoint) - pivot, simd_make_float3(0, 1, 0));
+    look(eye - pivot, (firstPerson ? eye - back : targetPoint) - pivot, simd_make_float3(0, 1, 0));
   }
   else
   {
@@ -368,7 +379,7 @@ id<MTLCommandBuffer> Scene::encode(MTLRenderPassDescriptor *pass)
       camera.buildOrthographic(2 * span, aspect, .001f * radius, 10 * radius);
     else
       camera.buildPerspective(fov, aspect, .001f * radius, distance + 8 * radius);
-    camera.buildModelView(target + back * distance, target, up);
+    look(target + back * distance, target, up);
   }
 
   auto commands = [queue commandBuffer];

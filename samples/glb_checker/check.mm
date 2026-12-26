@@ -1,4 +1,5 @@
 #include "scene.h"
+#include "flicker.h"
 #include <algorithm>
 #include <charconv>
 #include <exception>
@@ -72,7 +73,7 @@ try
        "          [--clip index] [--time seconds] [--view angle|front|side|back|top]\n"
        "          [--mode lit|base|normal|uv|wire] [--zoom 0.1..100] [--ortho] [--shadows] "
        "[--detail] [--no-normal-map]\n"
-       "          [--near-mm distance]\n"
+       "          [--near-mm distance] [--flicker] [--strict]\n"
        "          [--highlight-overlap group [--overlap-hit index] [--overlap-xray]]\n"
        "          [--lighting standard|glb|both] [--lights all|none|N] [--link-emitters] "
        "[--ambient 0..1]\n"
@@ -91,7 +92,7 @@ try
   Scene     scene{};
   NSString *png = nil, *viewName = @"angle", *mode = @"lit";
   int       frames = 30, clip = 0, overlap = -1, hit = -1;
-  bool      explicitView = false;
+  bool      explicitView = false, flicker = false, strict = false, nearSpecified = false;
   float     time = 0, zoom = 1;
   NSString *lighting     = nil;
   bool      linkEmitters = false, game = false, overrideGrid = false;
@@ -101,7 +102,11 @@ try
   for (NSUInteger i = 3; i < args.count; ++i)
   {
     auto flag = args[i];
-    if ([flag isEqual:@"--open-world"])
+    if ([flag isEqual:@"--strict"])
+      strict = true;
+    else if ([flag isEqual:@"--flicker"])
+      flicker = true;
+    else if ([flag isEqual:@"--open-world"])
     {
       const auto preset             = alloy3d::ModelLighting3D::OpenWorld();
       game                          = true;
@@ -143,7 +148,8 @@ try
         double v = strtod(value.UTF8String, &end);
         if (!value.length || *end || !std::isfinite(v) || (v != 0 && (v <= .01 || v > 10)))
           return fail(usage, 2);
-        scene.nearMM = v;
+        nearSpecified = true;
+        scene.nearMM  = v;
       }
       else if ([flag isEqual:@"--mode"])
         mode = value;
@@ -250,7 +256,15 @@ try
         return fail(usage, 2);
     }
   }
-  if (overlap < 0 && (hit >= 0 || scene.highlight.xray))
+  if (strict)
+  {
+    flicker = true;
+    if (!nearSpecified)
+      scene.nearMM = 2;
+    if (!scene.nearMM)
+      return fail(usage, 2);
+  }
+  if ((overlap < 0 && (hit >= 0 || scene.highlight.xray)) || (overlap >= 0 && flicker))
     return fail(usage, 2);
   auto index = [@[ @"lit", @"base", @"normal", @"uv", @"wire" ] indexOfObject:mode];
   if (index == NSNotFound)
@@ -472,6 +486,31 @@ try
     @"cpu_encode_ms" : summary(cpu),
     @"gpu_ms" : summary(gpu)
   }];
+  if (flicker)
+  {
+    auto result = checkFlicker(scene, pass);
+    if (!result)
+      return fail(@"ちらつき検査の追加描画に失敗しました。");
+    report[@"flicker"] = result;
+    if ([result[@"suspect"] boolValue])
+      report[@"warnings"] = [report[@"warnings"] arrayByAddingObject:@"微小な視点移動でちらつき候補あり"];
+  }
+  auto failures = [NSMutableArray array];
+  if (strict)
+  {
+    const auto &scan = scene.overlaps;
+    if (scan.truncated() || scan.nearStop)
+      [failures addObject:@"incomplete"];
+    if (!scan.triangles || scan.skipped)
+      [failures addObject:@"uninspected"];
+    if (scan.pairs)
+      [failures addObject:@"overlap"];
+    if (scan.nearPairs)
+      [failures addObject:@"near_faces"];
+    if ([report[@"flicker"][@"suspect"] boolValue])
+      [failures addObject:@"flicker"];
+    report[@"strict_failures"] = failures;
+  }
   NSData *json =
       [NSJSONSerialization dataWithJSONObject:report
                                       options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys
@@ -480,7 +519,7 @@ try
     return fail(@"JSON encoding failed");
   fwrite(json.bytes, 1, json.length, stdout);
   puts("");
-  return 0;
+  return failures.count ? 4 : 0;
 }
 catch (const std::exception &error)
 {
