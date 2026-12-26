@@ -36,6 +36,7 @@ def summarize(rows, stream, paced):
         fields += ('stream_ms',)
     first = prev = None
     point = peak = lag = 0
+    submitted, color, shadow = [], [], []
     overviews = []
     for i, r in enumerate(rows):
         if (int(r['frame']) != i or int(r['sample']) != point or r['pixel_hash'] or
@@ -61,7 +62,15 @@ def summarize(rows, stream, paced):
             raise ValueError(f'unsafe crossing at frame {i}')
         peak = max(peak, int(r['resident_bytes']))
         lag += stream and r['requested_levels'] != r['building_levels']
+        combined = int(r['scenery_submitted_cells'])
+        visible = int(r['scenery_color_cells'])
+        casters = int(r['scenery_shadow_cells'])
+        if not (0 <= visible <= combined <= 64 and 0 <= casters <= combined <= visible + casters):
+            raise ValueError(f'invalid scenery counts at frame {i}')
         if i >= WARMUP:
+            submitted.append(combined)
+            color.append(visible)
+            shadow.append(casters)
             groups = ['all']
             if area in ('flight', 'inside'):
                 groups.append(area)
@@ -86,11 +95,16 @@ def summarize(rows, stream, paced):
     stats = {g: {k: timings(v) for k, v in data.items()} for g, data in samples.items()}
     result = dict(frames=i+1, samples=point, visits=len(passed['exit']), waits=waits,
                   lag_frames=lag, init_ms=float(first['init_ms']),
+                  scenery_cells=dict(color=median(color), shadow=median(shadow),
+                                     submitted=median(submitted)),
                   first_frame_ms=float(first['first_frame_ms']),
                   initial_bytes=int(first['resident_bytes']), peak_bytes=peak,
                   peak_rss_bytes=int(prev['peak_rss_bytes']), times=stats)
     if stream:
         result['loads'] = int(prev['loaded']) - int(first['loaded'])
+    if not (0 < result['init_ms'] <= result['first_frame_ms'] < math.inf and
+            result['peak_rss_bytes'] > 0 and result['initial_bytes'] > 0):
+        raise ValueError('missing startup or memory statistics')
     if not paced:
         result['worst_p99_ms'] = max(stats['all'][f]['p99'] for f in BUDGET)
     return result
@@ -101,12 +115,16 @@ def main():
     parser.add_argument('build', type=Path)
     parser.add_argument('town', type=Path)
     parser.add_argument('out', type=Path, help='new directory for raw CSVs and summary.json')
+    parser.add_argument('--compare-culling', action='store_true',
+                        help='also submit all static scenery as the reference')
     rate = parser.add_mutually_exclusive_group()
     rate.add_argument('--hz', type=int, help='samples per route second, 3..120 (default 3)')
     rate.add_argument('--pace', action='store_true', help='one real-time 120 Hz stream run (~13 min)')
     args = parser.parse_args()
     if args.hz is not None and not 3 <= args.hz <= 120:
         parser.error('--hz must be in 3..120')
+    if args.pace and args.compare_culling:
+        parser.error('compare culling without pacing')
     hz = 120 if args.pace else args.hz or 3
     command = [args.build / 'alloy3d_town_bench', args.build / 'shaders/shaders.metallib',
                args.town / 'assets/town.json', '--district', '8', '--hz', str(hz)]
@@ -114,19 +132,29 @@ def main():
         command.append('--pace')
     args.out.mkdir(parents=True)
     runs = {}
-    order = ('stream',) if args.pace else ('preload', 'stream', 'stream', 'preload')
+    modes = ('preload', 'stream')
+    if args.compare_culling:
+        modes = ('all-preload', 'preload', 'all-stream', 'stream')
+    order = ('stream',) if args.pace else modes + modes[::-1]
     for i, mode in enumerate(order):
         path = args.out / f'{i+1}-{mode}.csv'
-        stream = mode == 'stream'
+        stream = mode.endswith('stream')
+        flags = ['--stream'] if stream else []
+        if mode.startswith('all-'):
+            flags.append('--all-placements')
         with path.open('x') as output:
-            status = subprocess.run(command + (['--stream'] if stream else []), stdout=output,
+            status = subprocess.run(command + flags, stdout=output,
                                     env=dict(os.environ, MTL_DEBUG_LAYER='0')).returncode
         if status:
             raise SystemExit(status)
         with path.open(newline='') as source:
             run = summarize(csv.DictReader(source), stream, args.pace)
         runs.setdefault(mode, []).append(run)
-        print(path.name, run['visits'], 'visits, waits', run['waits'], flush=True)
+        times = run['times']['all']
+        p99 = ' '.join(f"{k}={times[k]['p99']:.3f}" for k in BUDGET if k in times)
+        print(path.name, run['visits'], 'visits, waits', run['waits'],
+              f"init={run['init_ms']:.1f}ms peak={run['peak_bytes']/1e6:.2f}MB",
+              'p99', p99, flush=True)
     if len({r['samples'] for group in runs.values() for r in group}) != 1:
         raise ValueError('route sample counts differ')
     if args.pace:
@@ -140,6 +168,10 @@ def main():
         checks = dict(target_120=worst <= 1000/120, minimum_60=worst <= 1000/60,
                       faster_init=mid('stream', 'init_ms') < mid('preload', 'init_ms'),
                       less_memory=mid('stream', 'peak_bytes') < mid('preload', 'peak_bytes'))
+        if args.compare_culling:
+            checks['culling_active'] = all(
+                (r['scenery_cells']['submitted'] == 64) == mode.startswith('all-')
+                for mode, group in runs.items() for r in group)
     with (args.out / 'summary.json').open('x') as output:
         json.dump(dict(hz=hz, paced=args.pace, checks=checks, runs=runs), output,
                   indent=2, allow_nan=False)

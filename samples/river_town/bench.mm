@@ -6,6 +6,7 @@
 #include "block_hlod.h"
 #include "building_grid.h"
 #include "district.h"
+#include <alloy3d/shadow_camera.h>
 #include <bit>
 #include <atomic>
 #include <charconv>
@@ -22,6 +23,7 @@ namespace
 using Clock = std::chrono::steady_clock;
 using Path  = std::filesystem::path;
 using Model = std::shared_ptr<MetalModel>;
+constexpr alloy3d::DirectionalLight3D TownSun{{-.5f, -1, .3f}, {1, .96f, .86f}, .44f, .8f};
 
 struct Placement
 {
@@ -42,7 +44,7 @@ struct BuildingRun
 {
   DistantEquipment            distant  = DistantEquipment::Live;
   unsigned                    grid     = 0;
-  bool                        district = false;
+  bool                        district = false, allPlacements = false;
   bool                        separate = false, pace = false;
   bool                        prioritize = false, adaptive = false;
   bool                        distanceLimit = false;
@@ -105,10 +107,12 @@ BuildingRun ParseBuilding(int argc, char **argv)
     if (run.district)
       Check(flag == "--hz" || flag == "--verify" || flag == "--world-shadows" ||
                 flag == "--lod-reference" || flag == "--capture" || flag == "--stream" ||
-                flag == "--pace" || flag == "--settle",
+                flag == "--pace" || flag == "--settle" || flag == "--all-placements",
             "unexpected district option");
     if (flag == "--verify" && !run.verify)
       run.verify = true;
+    else if (run.district && flag == "--all-placements" && !run.allPlacements)
+      run.allPlacements = true;
     else if (flag == "--add-lod" && i + 2 < argc)
     {
       std::string asset = argv[++i];
@@ -372,11 +376,13 @@ NSDictionary *GridTown(NSDictionary *town, const BuildingRun &run)
   return result;
 }
 
-void Submit(Harness &h, std::span<const Placement> scene)
+void Submit(Harness &h, std::span<const Placement> scene, bool visible = true, bool casts = true)
 {
   for (const auto &p : scene)
   {
-    [h.draw setModelVisibility:(alloy3d::ModelVisibility3D{true, p.shadow})];
+    if (!visible && !p.shadow)
+      continue;
+    [h.draw setModelVisibility:(alloy3d::ModelVisibility3D{visible, casts && p.shadow})];
     const auto &i = p.transform;
     [h.draw drawModel:p.model.get()
              position:i.position
@@ -385,6 +391,74 @@ void Submit(Harness &h, std::span<const Placement> scene)
                 color:i.color];
   }
 }
+
+// Only immutable scenery belongs to these ranges. Buildings, their lights
+// and the current LOD remain independent of the camera's visibility mask.
+struct Scenery
+{
+  std::vector<alloy3d::Bounds3D> bounds;
+  uint64_t                       casters = 0;
+
+  static alloy3d::Bounds3D extent(std::span<const Placement> scene)
+  {
+    alloy3d::Bounds3D result;
+    for (const auto &p : scene)
+    {
+      const auto &t = p.transform;
+      // The v1 loader applies just yaw and translation. Fail open if this
+      // changes, or if even one part lacks reliable render bounds.
+      if (!p.model || !p.model.get().parts.count || [p.model.get() animationCount] ||
+          t.rotation.x || t.rotation.z || simd_any(t.scale != 1))
+        return {};
+      auto matrix       = simd_matrix4x4(simd_quaternion(t.rotation.y, simd_float3{0, 1, 0}));
+      matrix.columns[3] = simd_make_float4(t.position, 1);
+      for (ModelPart *part in p.model.get().parts)
+      {
+        auto box = part.renderBounds;
+        if (!box.isValid())
+          return {};
+        result.include(box.transformed(matrix));
+      }
+    }
+    // Conservative padding for placement rotation and clip plane rounding.
+    result.min -= .01f;
+    result.max += .01f;
+    return result;
+  }
+
+  void prepare(std::span<const Placement> base, const alloy3d::DirectionalShadow3D &shadow)
+  {
+    using namespace river_town;
+    auto light = alloy3d::BuildDirectionalShadowCamera3D(shadow, TownSun.direction);
+    const alloy3d::Frustum3D frustum(light);
+    constexpr auto           count = DistrictPlacements - Shops.size();
+    for (size_t i = 0; i < base.size(); i += DistrictPlacements)
+    {
+      auto scene = base.subspan(i, count);
+      // Other manifests may interleave static and interactive placements.
+      if (std::ranges::any_of(scene, [](const Placement &p) { return !p.model; }))
+      {
+        bounds.clear();
+        casters = 0;
+        return;
+      }
+      const auto box = extent(scene);
+      if (frustum.intersects(box))
+        casters |= uint64_t{1} << bounds.size();
+      bounds.push_back(box);
+    }
+  }
+
+  uint64_t visible(const alloy3d::CameraData &camera) const
+  {
+    const alloy3d::Frustum3D frustum(camera);
+    uint64_t                 mask = 0;
+    for (size_t i = 0; i < bounds.size(); ++i)
+      if (frustum.intersects(bounds[i]))
+        mask |= uint64_t{1} << i;
+    return mask;
+  }
+};
 
 alloy3d::CameraData MakeCamera(simd_float3 eye, simd_float3 target, float farPlane = 350)
 {
@@ -775,6 +849,7 @@ struct BuildingBlock
   size_t      hlodBytes = 0;
   bool                    staticExterior = false;
   bool                    compact        = false;
+  Scenery                 scenery;
 
   BuildingBlock(Harness &h, NSDictionary *town, const Building::Scene &base, const BuildingRun &run,
                 river_town::EquipmentState &state)
@@ -1144,7 +1219,7 @@ struct BuildingBlock
     return river_town::CheckPassage(area, shop.lod.active, open, failed, retired);
   }
 
-  void submit(Harness &h, std::span<const Placement> base, uint64_t grouped) const
+  void submit(Harness &h, std::span<const Placement> base, uint64_t grouped, uint64_t visible) const
   {
     for (const auto &b : buildings)
     {
@@ -1159,10 +1234,21 @@ struct BuildingBlock
     size_t start = 0;
     for (const auto &b : buildings)
     {
-      Submit(h, base.subspan(start, b.index - start));
       const auto &scene = b.scenes[b.lod.active];
       const auto  index = size_t(&b - buildings.data());
       const auto  cell  = index / cellSize;
+      if (start != b.index)
+      {
+        const auto range = base.subspan(start, b.index - start);
+        if (scenery.bounds.empty())
+          Submit(h, range);
+        else
+        {
+          const auto bit = uint64_t{1} << cell;
+          if ((visible | scenery.casters) & bit)
+            Submit(h, range, visible & bit, scenery.casters & bit);
+        }
+      }
       if (grouped && (grouped & (uint64_t{1} << cell)))
       {
         if (index % cellSize == 0)
@@ -1259,6 +1345,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
   auto                                &spindle = state.at("spindle");
   const auto                           begin   = Clock::now();
   BuildingBlock                        block(h, town, base, run, state);
+  if (run.district && !run.allPlacements)
+    block.scenery.prepare(base, shadow);
   if (!run.capture.empty())
     Check(std::filesystem::create_directory(run.capture), "snapshot directory already exists");
   if (run.hlod && block.hlods.empty())
@@ -1373,7 +1461,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     size_t                          readyParts, point;
     std::string                     levels, requests;
     size_t                          buildingTriangles;
-    uint64_t                        grouped;
+    uint64_t                        grouped, visible;
     size_t                          rebuilt, limit;
     BuildingStream::Snapshot        resources;
     size_t                          triangles, levelBytes;
@@ -1412,7 +1500,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
   if (run.grid)
     std::cout << ",blocks,asset_sets,hlod_mask";
   if (run.district)
-    std::cout << ",visit_cell,placements,cpu_ms,gpu_interval_ms,peak_rss_bytes";
+    std::cout << ",visit_cell,placements,cpu_ms,gpu_interval_ms,peak_rss_bytes,"
+                 "scenery_color_cells,scenery_shadow_cells,scenery_submitted_cells";
   if (run.pace)
     std::cout << ",pace_hz";
   if (run.adaptive)
@@ -1516,6 +1605,10 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
         if (getrusage(RUSAGE_SELF, &usage) == 0)
           std::cout << usage.ru_maxrss;
       }
+      auto count = [&](uint64_t mask)
+      { return block.scenery.bounds.empty() ? run.cells() : std::popcount(mask); };
+      std::cout << ',' << count(s.visible) << ',' << count(block.scenery.casters) << ','
+                << count(s.visible | block.scenery.casters);
     }
     if (run.pace)
       std::cout << ',' << run.hz;
@@ -1642,8 +1735,9 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
             VerifyEquipment(stops[k]->equipment.get(), stops[k]->state, closed[k]);
           }
         }
+      s.visible = block.scenery.bounds.empty() ? 0 : block.scenery.visible(camera);
       const auto updated = Clock::now();
-      block.submit(h, base, s.grouped);
+      block.submit(h, base, s.grouped, s.visible);
       if (run.split)
         [h.draw setDynamicShadowModel:m];
       const auto queued = Clock::now();
@@ -2105,8 +2199,7 @@ void Run(id<MTLDevice> device, const char *shader, const Path &manifest, const O
   const bool    district = opt.building.district;
   Harness       h(device, shader, district ? 2560 : 1440, 2, false, false, district ? 1600 : 900);
   h.clearColor = MTLClearColorMake(.48, .66, .79, 1);
-  [h.draw setDirectionalLight:(alloy3d::DirectionalLight3D{
-                                  {-.5f, -1, .3f}, {1, .96f, .86f}, .44f, .8f})];
+  [h.draw setDirectionalLight:TownSun];
   [h.draw setFrustumCulling:opt.cull];
   [h.draw setShadowCulling:true];
   if (opt.building.grid)
@@ -2161,7 +2254,7 @@ int main(int argc, char **argv)
             "--world-shadows | --cache-shadows] "
             "[--no-cull] [--frames N] [--capture new-directory] OR shaders town_a.json "
             "--cargo-replay OR shaders town.json --equipment-replay OR shaders town.json "
-            "--district 2|4|8 [--stream [--pace | --settle]] [--hz N] [--verify] "
+            "--district 2|4|8 [--all-placements] [--stream [--pace | --settle]] [--hz N] [--verify] "
             "[--world-shadows] [--lod-reference file] "
             "OR shaders town.json --building-lod directory [--add-lod asset directory] [--level 0|1|2 | "
             "--distance-limit] [--hz N] "

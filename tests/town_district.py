@@ -92,10 +92,15 @@ def compare(rows, reference):
             assert row['shadow_draws'] == ref['shadow_draws']
 
 
-baseline = replay(8, '--world-shadows')
+baseline = replay(8, '--world-shadows', '--all-placements')
 assert len(baseline) == 329 and all(r['passage'] == 'advance' for r in baseline)
 check_visits(baseline)
-compare(replay(8), baseline)
+filtered = replay(8)
+assert all(r['scenery_submitted_cells'] == '64' for r in baseline)
+assert any(int(r['scenery_submitted_cells']) < 64 for r in filtered)
+assert any(int(r['scenery_submitted_cells']) > int(r['scenery_color_cells']) for r in filtered)
+assert len({int(r['scenery_shadow_cells']) for r in filtered}) == 1
+compare(filtered, baseline)
 
 
 def check_streamed(side, work, missing=None, data=root):
@@ -119,7 +124,7 @@ def check_streamed(side, work, missing=None, data=root):
     trace = work / 'levels.txt'
     trace.write_text(''.join(f"{r['sample']} {r['building_levels']}\n" for r in rows))
     # Even the missing-file case must match the same displayed LOD with intact files.
-    compare(rows, replay(side, '--world-shadows', '--lod-reference', trace))
+    compare(rows, replay(side, '--world-shadows', '--all-placements', '--lod-reference', trace))
 
 
 with tempfile.TemporaryDirectory() as temp:

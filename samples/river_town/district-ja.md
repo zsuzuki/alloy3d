@@ -18,12 +18,12 @@ district() {
   MTL_DEBUG_LAYER=0 "$b/alloy3d_town_bench" "$b/shaders/shaders.metallib" \
     "$t/assets/town.json" --district 8 "$@"
 }
-district --verify --world-shadows > "$out/reference.csv"
+district --all-placements --verify --world-shadows > "$out/reference.csv"
 district --verify > "$out/cached.csv"
 district --stream --verify > "$out/observed.csv"
 awk -F, 'NR==1 {for(i=1;i<=NF;i++) col[$i]=i; next}
           {print $col["sample"], $col["building_levels"]}' "$out/observed.csv" > "$out/levels.txt"
-district --verify --world-shadows --lod-reference "$out/levels.txt" > "$out/replay.csv"
+district --all-placements --verify --world-shadows --lod-reference "$out/levels.txt" > "$out/replay.csv"
 district --hz 3 > "$out/preload.csv"
 district --stream --hz 3 > "$out/stream.csv"
 ```
@@ -60,6 +60,7 @@ Apple M3 Ultra、Release。全段階を先読みし、投影サイズと実距�
 
 ```sh
 python3 -B samples/river_town/district.py "$b" "$t" "$out/budget"
+python3 -B samples/river_town/district.py "$b" "$t" "$out/compare" --compare-culling
 python3 -B samples/river_town/district.py "$b" "$t" "$out/paced" --pace
 ```
 
@@ -79,4 +80,23 @@ M3 Ultra、2560×1600、2x MSAA、各2走行。初期化は先読み979.72 → �
 | GPU実行 | 0.647 | 0.964 | 1.307 | 2.054 | 0 / 0 |
 | GPU完了間隔 | 1.069 | 1.941 | 2.159 | 31.580 | 3 / 3 |
 
-分位点は各走行の値の中央値、最大と超過数は2走行計4,778枚から集計。完了間隔が最長のフレームはCPU処理1.024ms、GPU実行0.699ms。3枚後の送信間隔が30.716msまで延びた。p99は目標内だが、全区間での60fps維持は確認できていない。室内でもCPU命令登録の中央値は0.959ms。次に街区の選別を同じ配置・カメラ・画質で比較する。
+分位点は各走行の値の中央値、最大と超過数は2走行計4,778枚から集計。完了間隔が最長のフレームはCPU処理1.024ms、GPU実行0.699ms。3枚後の送信間隔が30.716msまで延びた。p99は目標内だが、全区間での60fps維持は確認できていない。室内でもCPU命令登録の中央値は0.959msだった。
+
+### 地形・川・小物の提出を街区単位で絞る
+
+固定の62配置は、読み込み時にモデルの境界をワールド座標に移して街区ごとにまとめる。色は毎フレームのカメラ、影は固定した方向光の視錐台で別々に判定する。両方の外にある街区を飛ばし、片方だけに重なる配置には `ModelVisibility3D` を指定する。残った配置の順序とパーツごとの判定は維持する。境界が不明なら残し、建物が途中に混在する配置順なら全件を提出する。建物の要求、設備の状態、灯火にはこの判定を使わない。
+
+`--district` でのみ有効。比較用の `--all-placements` は街区で絞らずに全件を提出する。先読みで329地点および3Hz補間の2,449地点、非同期で表示したLODを固定した370枚で、全件版と画素検査値、通常命令数、影更新時の命令数が一致した。
+
+`--compare-culling` は先読み全件 → 先読み選別 → 非同期全件 → 非同期選別とその逆順で比較する。先頭60枚を除く街区数の中央値は色18、影16、和集合28。CSVの `scenery_color_cells`、`scenery_shadow_cells`、`scenery_submitted_cells` で追える。
+
+| 方式 | CPU 中央値 / p95 / p99 | GPU 中央値 / p95 / p99 | GPU完了間隔 中央値 / p95 / p99 | 切替時の完了間隔 p99 |
+| --- | ---: | ---: | ---: | ---: |
+| 先読み全件 | 1.067 / 1.717 / 1.877 | 0.630 / 0.957 / 1.273 | 1.069 / 1.895 / 2.103 | 2.341 |
+| 先読み選別 | 0.778 / 1.256 / 1.453 | 0.621 / 0.943 / 1.226 | 0.792 / 1.419 / 1.658 | 1.860 |
+| 非同期全件 | 1.088 / 1.763 / 1.974 | 0.639 / 0.962 / 1.259 | 1.092 / 1.945 / 2.164 | 2.400 |
+| 非同期選別 | 0.786 / 1.304 / 1.494 | 0.620 / 0.938 / 1.230 | 0.797 / 1.472 / 1.695 | 1.884 |
+
+単位ms、条件ごとに2走行の分位点の中央値。この比較では全8走行で3指標の8.33ms超過は0枚。非同期選別の最大はCPU 1.894、GPU 1.818、完了間隔3.131ms。初期化は先読み選別1,012.79 → 非同期選別160.18ms、初回完了は1,039.29 → 185.61ms。建物の最大参照量は509.63 → 63.24MB、最大RSSは746.36 → 170.70MB。操作前・入口・俯瞰での待機は全走行で0枚。
+
+非同期の全速再生では、要求と表示が異なる枚数が平均157.5 → 193.5枚に増えた。CPUが先に進むと読み込みに使える実時間が短くなる。選別そのものの効果は、同じLODで推移する先読み版でも両順とも改善したことから判断した。非同期版のGPU時間の小さな差を選別の効果とはみなさない。
