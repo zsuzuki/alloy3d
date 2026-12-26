@@ -521,7 +521,7 @@ static constexpr CGFloat Panel = 324;
   auto &r             = scene.overlaps;
   overlapMenu.enabled = !r.groups.empty();
   [overlapMenu addItemWithTitle:r.groups.empty()
-                                    ? (r.truncated   ? @"面の重なり検査が未完了"
+                                    ? (r.truncated()   ? @"面の重なり検査が未完了"
                                        : r.triangles ? @"面の重なり候補なし"
                                                      : @"検査対象の面なし")
                                     : [NSString stringWithFormat:@"重なる面を選んで拡大  ·  %zu 組",

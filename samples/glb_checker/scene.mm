@@ -210,11 +210,11 @@ NSString *Scene::load(NSString *file, NSUInteger clip, float time, bool reload)
       @"duration_s" : @([next animationDurationAtIndex:i])
     }];
   auto scanStart = Clock::now();
-  overlaps       = scanOverlaps(*data, file, next);
+  overlaps       = scanOverlaps(*data, file, next, triangles);
   double scanMs  = elapsed(scanStart);
   overlaps.clip = clip;
   overlaps.time = time;
-  if (overlaps.pairs || overlaps.truncated)
+  if (overlaps.pairs || overlaps.truncated())
     [source[@"warnings"] addObject:overlaps.summary()];
   highlight.vertices = nil;
   highlight.visible  = false;

@@ -33,11 +33,12 @@ struct Overlaps
 {
   std::vector<OverlapGroup> groups;
   size_t                    triangles = 0, skipped = 0, degenerate = 0, pairs = 0;
-  bool                      truncated = false;
-  NSUInteger                clip      = 0;
-  float                     time      = 0;
+  NSString                 *stopReason = nil;
+  bool                      truncated() const { return stopReason != nil; }
+  NSUInteger                clip = 0;
+  float                     time = 0;
   NSDictionary             *report(MetalModel *model, NSInteger selected) const;
   NSString                 *summary() const;
 };
-Overlaps scanOverlaps(cgltf_data &data, NSString *file, MetalModel *model);
+Overlaps scanOverlaps(cgltf_data &data, NSString *file, MetalModel *model, size_t triangleCount);
 } // namespace checker

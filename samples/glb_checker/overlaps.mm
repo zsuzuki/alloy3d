@@ -13,8 +13,7 @@ namespace
 // glTF units are metres. Limit work even on pathological stacks of duplicate
 // triangles. A partial scan must never be reported as a clean result.
 constexpr double Epsilon = 1e-5, MinArea = 1e-6;
-constexpr size_t MaxTriangles = 500000, MaxBranches = 50000000, MaxTests = 5000000,
-                 MaxPairs = 32768, MaxGroups = 2048;
+constexpr size_t MaxPairs = 32768, MaxGroups = 2048;
 
 using Point = simd_double3;
 simd_float3 narrow(Point p) { return {float(p.x), float(p.y), float(p.z)}; }
@@ -103,6 +102,16 @@ struct Scan
   std::vector<Face>                       faces;
   std::map<std::array<size_t, 2>, size_t> keys;
   size_t                                  tests = 0, branches = 0;
+  size_t                                  maxTests = 0, maxBranches = 0;
+  // Leave room for the BVH, sort indices, and the loaded model.
+  const size_t maxFaces =
+      std::min<uint64_t>(NSProcessInfo.processInfo.physicalMemory / 8, 2ULL << 30) /
+      (sizeof(Face) + 64);
+  bool stop(NSString *why)
+  {
+    result.stopReason = why;
+    return false;
+  }
 
   void read(const cgltf_node &node, size_t id, size_t part, simd_float4x4 world)
   {
@@ -127,9 +136,9 @@ struct Scan
     size_t count    = p.indices ? p.indices->count : pos->count;
     for (size_t i = 0; i + 2 < count; i += 3)
     {
-      if (faces.size() + result.degenerate >= MaxTriangles)
+      if (faces.size() + result.degenerate >= maxFaces)
       {
-        result.truncated = true;
+        stop(@"memory_budget");
         return;
       }
       Face face{};
@@ -206,48 +215,60 @@ struct Scan
     return tree.size() - 1;
   }
 
-  bool query(size_t i, size_t branch)
+  bool touches(const alloy3d::Bounds3D &a, const alloy3d::Bounds3D &b) const
   {
-    if (++branches > MaxBranches)
-      return false;
-    const auto &a       = faces[order[i]];
-    auto        touches = [&](const alloy3d::Bounds3D &box)
-    {
-      return simd_all(a.bounds.min <= box.max + float(Epsilon)) &&
-             simd_all(box.min <= a.bounds.max + float(Epsilon));
-    };
-    auto &b = tree[branch];
-    if (b.end <= i + 1 || !touches(b.bounds))
+    return simd_all(a.min <= b.max + float(Epsilon)) && simd_all(b.min <= a.max + float(Epsilon));
+  }
+
+  // Traverse pairs of subtrees once. A diagonal branch splits into LL, LR, RR.
+  // Distinct branches have disjoint index ranges, even at a partition boundary.
+  bool query(size_t left, size_t right)
+  {
+    if (++branches > maxBranches)
+      return stop(@"branch_budget");
+    const auto &a = tree[left], &b = tree[right];
+    if (left != right && !touches(a.bounds, b.bounds))
       return true;
+    if (left == right && a.right)
+      return query(a.left, a.left) && query(a.left, a.right) && query(a.right, a.right);
+    if (a.right && (!b.right || a.end - a.begin >= b.end - b.begin))
+      return query(a.left, right) && query(a.right, right);
     if (b.right)
-      return query(i, b.left) && query(i, b.right);
-    for (size_t j = std::max(i + 1, b.begin); j < b.end; ++j)
+      return query(left, b.left) && query(left, b.right);
+
+    for (size_t i = a.begin; i < a.end; ++i)
     {
-      if (!touches(faces[order[j]].bounds))
+      if (!touches(faces[order[i]].bounds, b.bounds))
         continue;
-      // Cheap rejections within a leaf must not consume the clipping budget.
-      if (++tests > MaxTests)
-        return false;
-      auto &first  = faces[std::min(order[i], order[j])];
-      auto &second = faces[std::max(order[i], order[j])];
-      auto  hit    = intersect(first, second);
-      if (!hit)
-        continue;
-      std::array<size_t, 2> key{first.node, second.node};
-      auto [it, added] = keys.emplace(key, result.groups.size());
-      if (result.pairs >= MaxPairs || (added && keys.size() > MaxGroups))
-        return false;
-      if (added)
-        result.groups.push_back({key, {}});
-      auto &g = result.groups[it->second];
-      ++result.pairs;
-      g.area += hit->area;
-      if (hit->contrast)
+      for (size_t j = left == right ? i + 1 : b.begin; j < b.end; ++j)
       {
-        ++g.contrastPairs;
-        g.contrastArea += hit->area;
+        if (!touches(faces[order[i]].bounds, faces[order[j]].bounds))
+          continue;
+        if (++tests > maxTests)
+          return stop(@"comparison_budget");
+        auto &first  = faces[std::min(order[i], order[j])];
+        auto &second = faces[std::max(order[i], order[j])];
+        auto  hit    = intersect(first, second);
+        if (!hit)
+          continue;
+        std::array<size_t, 2> key{first.node, second.node};
+        auto [it, added] = keys.emplace(key, result.groups.size());
+        if (result.pairs >= MaxPairs)
+          return stop(@"pair_budget");
+        if (added && keys.size() > MaxGroups)
+          return stop(@"group_budget");
+        if (added)
+          result.groups.push_back({key, {}});
+        ++result.pairs;
+        auto &g = result.groups[it->second];
+        g.area += hit->area;
+        if (hit->contrast)
+        {
+          ++g.contrastPairs;
+          g.contrastArea += hit->area;
+        }
+        g.hits.push_back(std::move(*hit));
       }
-      g.hits.push_back(std::move(*hit));
     }
     return true;
   }
@@ -346,13 +367,10 @@ struct Scan
     result.triangles = faces.size();
     order.resize(faces.size());
     std::iota(order.begin(), order.end(), 0);
-    auto root = build(0, order.size());
-    for (size_t i = 0; i < order.size(); i++)
-      if (!query(i, root))
-      {
-        result.truncated = true;
-        break;
-      }
+    auto root   = build(0, order.size());
+    maxBranches = std::max<size_t>(50000000, 128 * faces.size());
+    maxTests    = std::max<size_t>(5000000, 96 * faces.size());
+    query(root, root);
     for (auto &g : result.groups)
       std::sort(g.hits.begin(),
                 g.hits.end(),
@@ -386,7 +404,7 @@ simd_float2 Overlap::view() const
           std::clamp(asinf(std::clamp(normal.y, -1.f, 1.f)) + .2f, -1.35f, 1.35f)};
 }
 
-Overlaps scanOverlaps(cgltf_data &data, NSString *file, MetalModel *model)
+Overlaps scanOverlaps(cgltf_data &data, NSString *file, MetalModel *model, size_t triangleCount)
 {
   Scan          scan;
   auto         &result = scan.result;
@@ -394,9 +412,10 @@ Overlaps scanOverlaps(cgltf_data &data, NSString *file, MetalModel *model)
   if (cgltf_load_buffers(&options, &data, file.fileSystemRepresentation) != cgltf_result_success ||
       cgltf_validate(&data) != cgltf_result_success)
   {
-    result.truncated = true;
+    scan.stop(@"source");
     return std::move(result);
   }
+  scan.faces.reserve(std::min(triangleCount, scan.maxFaces));
   std::vector<bool> active(data.nodes_count, !data.scene);
   if (data.scene)
   {
@@ -412,7 +431,7 @@ Overlaps scanOverlaps(cgltf_data &data, NSString *file, MetalModel *model)
     for (size_t i = 0; i < data.scene->nodes_count; i++)
       visit(visit, data.scene->nodes[i]);
   }
-  for (size_t i = 0; i < data.nodes_count && !result.truncated; ++i)
+  for (size_t i = 0; i < data.nodes_count && !result.truncated(); ++i)
   {
     auto &n = data.nodes[i];
     if (!active[i] || !n.mesh)
@@ -423,7 +442,7 @@ Overlaps scanOverlaps(cgltf_data &data, NSString *file, MetalModel *model)
       result.skipped += n.mesh->primitives_count;
       continue;
     }
-    for (size_t j = 0; j < n.mesh->primitives_count && !result.truncated; ++j)
+    for (size_t j = 0; j < n.mesh->primitives_count && !result.truncated(); ++j)
       scan.read(n, i, j, pose);
   }
   scan.run();
@@ -444,9 +463,11 @@ NSString *OverlapGroup::label(MetalModel *model) const
 
 NSString *Overlaps::summary() const
 {
-  return [NSString stringWithFormat:@"面の重なり候補 %zu 組%@",
-                                    groups.size(),
-                                    truncated ? @"（検査未完了）" : @""];
+  return [NSString
+      stringWithFormat:@"面の重なり候補 %zu 組%@",
+                       groups.size(),
+                       truncated() ? [NSString stringWithFormat:@"（検査未完了・%@）", stopReason]
+                                   : @""];
 }
 
 NSDictionary *Overlaps::report(MetalModel *model, NSInteger selected) const
@@ -485,7 +506,8 @@ NSDictionary *Overlaps::report(MetalModel *model, NSInteger selected) const
     @"triangles" : @(triangles),
     @"skipped_primitives" : @(skipped),
     @"degenerate_triangles" : @(degenerate),
-    @"truncated" : @(truncated),
+    @"truncated" : @(truncated()),
+    @"stop_reason" : stopReason ?: NSNull.null,
     @"triangle_pairs" : @(pairs),
     @"groups" : list,
     @"plane_epsilon_m" : @(Epsilon),

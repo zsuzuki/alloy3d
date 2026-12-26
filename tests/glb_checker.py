@@ -270,3 +270,18 @@ with tempfile.TemporaryDirectory() as directory:
     write_glb(mesh, doc, vertices)
     limited = run(mesh)["overlaps"]
     assert limited["truncated"] and limited["triangle_pairs"] == 32768
+    assert limited["stop_reason"] == "pair_budget"
+
+    # The final triangle duplicates the first one, past the former 500k cut-off.
+    row = struct.Struct("<9f")
+    vertices = bytearray()
+    for y in range(500):
+        for x in range(1000):
+            vertices.extend(row.pack(x, y, 0, x + .5, y, 0, x, y + .5, 0))
+    vertices.extend(vertices[:36])
+    doc["buffers"][0]["byteLength"] = doc["bufferViews"][0]["byteLength"] = len(vertices)
+    doc["accessors"][0].update(count=3*500001, max=[999.5, 499.5, 0])
+    write_glb(mesh, doc, vertices)
+    large = run(mesh, "--size", "128x128")["overlaps"]
+    assert large["triangles"] == 500001 and large["triangle_pairs"] == 1
+    assert not large["truncated"] and large["stop_reason"] is None
