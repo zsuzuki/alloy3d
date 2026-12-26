@@ -29,6 +29,7 @@ The forest includes AI-generated color textures with [recorded provenance](asset
 - [移行メモ](docs/migration-notes.md)
 - [5km四方のストリーミング検証サンプル](docs/open-world-ja.md)
 - [河岸の街の固定視点ベンチマーク（外部データ）](samples/river_town/README.md)
+- [1km四方の街で12棟を再訪する統合試験（外部データ）](samples/river_town/district-ja.md)
 - [基礎性能・バッファ管理レビュー](docs/performance-review-ja.md)
 - [アニメーション性能改善とテストモデル](docs/animation-performance-ja.md)
 - [文字キャッシュ予算と描画メモリの解放](docs/render-memory-ja.md)

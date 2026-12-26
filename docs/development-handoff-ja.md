@@ -1,15 +1,15 @@
 # Alloy3D 開発の引き継ぎ
 
-**Phase 5.2b の雑貨店1棟は Step 3（入口の準備待ち・退出・再訪）まで検証済み。全6棟で部材の共有・非同期読み込み・解放を検証し、街区HLOD導入前の比較基準を計測済み。全6棟の正面からの入退場・再訪と内装欠落時の動作を確認。街区HLODは明示指定で、合成64街区・384棟まで計測済み。街区別に部材を読み込む場合の急接近を、優先順位と複数件取り込みの4条件で検証済み。実距離によるLOD制限、超遠景の設備省略・共有、専用の静的外観、通常遠景の予測読み込み、集約後の個別モデルの解放も明示指定で比較済み。** 初回の記録は本体 `main` の `378111e` が基準。開発方針は [AGENTS.md](../AGENTS.md)、以後の進捗は [大規模描画の開発計画](large-scene-plan-ja.md) とGit履歴を確認する。
+**まず[第5段階のゴールと達成状況](large-scene-plan-ja.md#第5段階のゴール)を確認する。** 目標は、広い景色から街に近づき、店に入り、別の街区を経て戻ったときに、表示も操作した状態も途切れないこと。今は[1km四方の統合試験](../samples/river_town/district-ja.md)で、画質・入退場・資源の解放・フレーム時間をまとめて判定できる。開発方針は [AGENTS.md](../AGENTS.md) を参照。
 
 ## 最初の10分
 
-1. 本体で `git status -sb`、`git log -5 --oneline` を確認する。記録時点は作業ツリーに変更なし、`origin/main` より51コミット先行、未push。これはこの文書を追加する前の数。別の環境ではリモートだけで同じ内容が得られるとは限らない。`git merge-base --is-ancestor 378111e HEAD` で基準を含むか確認する。見つからなくても勝手にリセットしない。
+1. 本体で `git status -sb`、`git log -5 --oneline` を確認する。統合試験は `1203c4d` から開発し、街区の選別は `6bd8d5c`、起動時間の短縮は `899c449`、切替の分析は `f014ace`。ローカルの未pushコミットがあるので、別環境では `git merge-base --is-ancestor f014ace HEAD` で確認する。見つからなくてもリセットしない。
 2. `git --no-optional-locks -C ../alloy3d-river-town status -sb` で制作側も確認する。超遠景の静的外観の計測時は `7e17c39`。4種類・6棟の通常部材と追加の `building-distant` を使用する。計測にはローカルの `build/` から照合済みの出力をコピーして使った。**本体の担当は制作側を変更しない。** 別環境で不足している場合は制作担当から提供を受けるか、外部データ不要の試験から進める。
-3. [街のベンチと最新の実測](../samples/river_town/README.md) を読む。`samples/river_town/bench.mm` の `Building` と `ReplayBuilding()`、`building_lod.h` の `BuildingLod`、`tests/town_building.cpp`、`tests/town_building_replay.py`、`tests/town_six_buildings.py` を確認する。
-4. 下記の手順で変更前の基準を再現する。履歴をたどるなら `7076bfd`（設備状態）→ `6f09bd9`（部材別LOD）→ `378111e`（影の分離試験）。既定の経路を残したまま新しい方式を比較できるようにする。
+3. 経路は [district.h](../samples/river_town/district.h)、読み込みと描画は [bench.mm](../samples/river_town/bench.mm) の `BuildingBlock` と `ReplayBuilding()`。実際のLODでの画像比較は [town_district.py](../tests/town_district.py)、時間・メモリの判定は [district.py](../samples/river_town/district.py) にある。
+4. 下記の手順で変更前の基準を確保する。新しい方式は先読みの同じLODで画像が一致すること、全速での処理時間と実時間での準備待ちを分けて比較できることを確認する。原因を切り分けるときは [街の個別ベンチ](../samples/river_town/README.md) と [谷の固定経路](open-world-ja.md#フレーム番号で同じ経路を再生する) に戻る。
 
-## 雑貨店の部材ストリーミングと次の実装
+## 雑貨店の部材ストリーミングから街区への拡張
 
 ### 現在できること、できないこと
 
@@ -61,7 +61,7 @@
 ```sh
 cmake -S . -B build -DALLOY3D_BUILD_TESTS=ON -DALLOY3D_BUILD_MODEL_BENCH=ON
 cmake --build build -j 8
-ctest --test-dir build -R '^(streaming_regression|town_building|town_equipment|town_bench|shadow_regression)$' --output-on-failure
+ctest --test-dir build -R '^(streaming_regression|town_building|town_equipment|town_bench|town_district_report|shadow_regression)$' --output-on-failure
 ctest --test-dir build -j 3 --output-on-failure
 ```
 
@@ -80,9 +80,12 @@ for asset in shop_house_02 shop_house_03 warehouse_01; do
     (cd "$t/building-lod-$asset" && shasum -a 256 -c assets.sha256)
   fi
 done
+if test -f "$t/building-distant/assets.sha256"; then
+  (cd "$t" && shasum -a 256 -c building-distant/assets.sha256)
+fi
 ```
 
-初回街区20件と各部材セット12件を照合する。6棟計測時の `assets.sha256` 自体のSHA-256は次のとおり。
+初回街区20件、各部材セット12件、統合試験では超遠景5件も照合する。6棟計測時の `assets.sha256` 自体のSHA-256は次のとおり。
 
 | アセット | SHA-256 |
 |---|---|
@@ -95,14 +98,16 @@ done
 
 ```sh
 b=build/town-tests
-cmake -S . -B "$b" -DALLOY3D_BUILD_TESTS=ON -DALLOY3D_BUILD_MODEL_BENCH=ON \
+cmake -S . -B "$b" -DCMAKE_BUILD_TYPE=Release -DALLOY3D_BUILD_TESTS=ON -DALLOY3D_BUILD_MODEL_BENCH=ON \
   -DALLOY3D_TOWN_BUILD_DIR="$t" -DALLOY3D_TOWN_CARGO_DIR="$t/cargo-shadow"
 cmake --build "$b" -j 8
 ctest --test-dir "$b" -R '^town_|^shadow_regression$' --output-on-failure
 ctest --test-dir "$b" -j 3 --output-on-failure
 ```
 
-前者の指定で `town_building_replay` と `town_six_buildings`、後者で `town_cargo_replay` と `town_equipment_replay` が増える。`town_hlod` は外部データ不要。`town_six_buildings` は4種類の部材ディレクトリが揃わない場合にスキップする。記録時は両方を有効にして**全64件成功、スキップなし、38.65秒**。テスト数や所要時間を固定の合格条件にはしない。
+前者の指定で `town_building_replay`、`town_six_buildings`、`town_district`、後者で `town_cargo_replay` と `town_equipment_replay` が増える。`town_hlod` と `town_district_report` は外部データ不要。4種類の部材が揃わない場合や、統合試験で超遠景がない場合のスキップは成功に数えない。性能の判定は[別の走行](../samples/river_town/district-ja.md#予算の確認)で行う。
+
+両データを指定したM3 UltraのReleaseでMetalを使い、全66件成功、スキップなし。`--district 8` の画像と性能の測定は[実行手順](../samples/river_town/district-ja.md#実行する)から始める。以下は元の街での個別検査用。
 
 ### 街の再生と速度比較
 
@@ -192,9 +197,8 @@ walk --hz 60 --level 0 > "$out/fixed2.csv"
 | 街の設備 | `samples/river_town/equipment_state.h`、`equipment_binding.h`。各扉の姿勢をまとめて適用。0.9秒のクリップ終端はループするため全開検査は0.899秒。灯火は光源と発光材を両方扱う。 |
 | 回帰試験 | `tests/CMakeLists.txt`、`tests/render_harness.h`、`tests/town_building.cpp`、`tests/town_equipment.cpp`、`tests/streaming_regression.cpp`、`tests/shadow_regression.mm` |
 
-次の順序は、性能の支配要因と制作側の進捗に応じて見直す。
+### 次に何を測るか
 
-1. 非同期を既定にするかは6棟実景と合成負荷の両方から判断する。急接近先の待ちと画面外の部材要求は改善した。距離制限は建物の寸法と画角に依存し、遠景でも設備は全棟で常駐する。
-2. 街区HLODは多くの街区が遠景に残る場合に効果があった。集約モデルの常駐量と遠景の深度精度に依存する画素差が課題。合成試験と実景を区別する。[場面の設計](large-scene-samples-ja.md)・[資産の分担](river-town-assets-ja.md)
-3. 実景でのGPU選別、区画単位の永続配置更新、テクスチャ常駐管理を測定する。影の分離は負荷条件が変わったときに再評価する。
-4. Phase 6の室内外の可視判定・Hi-Zは未実施。Apple GPUでの深度保存・追加パスの費用を含め、通常・逆深度、MSAA、開口、急旋回、遮蔽物の消失を検証する。不確かな場合は描画する。
+1. 既存の経路で未達があれば、[遅れた場面](../samples/river_town/district-ja.md#遅れた場面の探し方)を切り出す。入口の待ちは対象部材の要求と到着、完了間隔の突出はCPU処理・送信間隔・GPU実行を同じフレーム番号で追う。最初の起動時間の比較では変更前後ともGPU完了間隔のp99が8.33msを超えた。再測定で再現しなかったため、原因は未特定。
+2. 予算内なら、次の規模で増える要素を一つ変える。優先は異なる建物・テクスチャを使う街区での初回表示と最大常駐量。制作側に新しい出力がある場合だけ、既存街区と分けて照合する。[場面の設計](large-scene-samples-ja.md)・[資産の分担](river-town-assets-ja.md)
+3. GPU選別、永続配置、影の分離、室内外の可視判定やHi-Zは、対応する区間が予算を超える場合に比較する。街区ID、扉、距離のしきい値はサンプル側に残す。一般のGLB読み込みに街固有の設定や外部資産を要求しない。
