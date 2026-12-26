@@ -43,6 +43,7 @@ struct BuildingRun
   bool                        separate = false, pace = false;
   bool                        prioritize = false, adaptive = false;
   bool                        distanceLimit = false;
+  bool                        prefetch      = false;
   river_town::BuildingLod     initialLod() const
   {
     using Lod = river_town::BuildingLod;
@@ -86,6 +87,8 @@ BuildingRun ParseBuilding(int argc, char **argv)
       run.prioritize = true;
     else if (flag == "--adaptive" && !run.adaptive)
       run.adaptive = true;
+    else if (flag == "--prefetch-far" && !run.prefetch)
+      run.prefetch = true;
     else if (flag == "--distance-limit" && !run.distanceLimit)
       run.distanceLimit = true;
     else if (flag == "--distant" && i + 1 < argc && run.distant == DistantEquipment::Live)
@@ -169,6 +172,8 @@ BuildingRun ParseBuilding(int argc, char **argv)
   Check(!run.separate || run.grid, "separate assets require a grid");
   Check(!run.prioritize || run.stream, "priority requires --stream");
   Check(!run.adaptive || run.stream, "adaptive integration requires --stream");
+  Check(!run.prefetch || (run.prioritize && run.distant == DistantEquipment::Static),
+        "far prefetch requires --prioritize and --distant static");
   Check(run.distant == DistantEquipment::Live ||
             (run.grid && (run.hlod || run.distant == DistantEquipment::Static) &&
              (run.distanceLimit || !run.reference.empty())),
@@ -768,8 +773,12 @@ struct BuildingBlock
       const bool distant = run.distant != DistantEquipment::Live;
       const bool shared  = run.distant == DistantEquipment::Shared && run.stream;
       if (run.stream)
-        stream = std::make_unique<Stream>(
-            h.device, sources, buffers, run.initialLod(), shared ? types : 0);
+        stream = std::make_unique<Stream>(h.device,
+                                          sources,
+                                          buffers,
+                                          run.initialLod(),
+                                          shared ? types : 0,
+                                          run.loadStats && staticExterior);
       std::vector<MetalModel *> first(assets.size());
       std::vector<Model>        frozen(types);
       for (size_t i = 0; i < base.size(); ++i)
@@ -918,7 +927,7 @@ struct BuildingBlock
   }
 
   size_t update(size_t frame, const std::optional<river_town::BuildingView> &view,
-                const Building *entrance, size_t limit)
+                const Building *entrance, size_t limit, bool prefetch)
   {
     // All submissions use one ordered Metal queue. Keep only superseded
     // patches until the last frame that submitted them has completed.
@@ -929,6 +938,11 @@ struct BuildingBlock
         stream->include(b.slot, b.lod, view->priority(b.worldBounds, &b == entrance));
       else
         stream->include(b.slot, b.lod);
+      // Unranked hints share the same queue and budget. Never change the
+      // displayed level or supersede a visible request for the same asset.
+      if (prefetch && view && b.lod.requested == river_town::BuildingLod::distant &&
+          view->prefetchFar(b.worldBounds))
+        stream->include(b.slot, river_town::BuildingLod{});
     }
     stream->update(limit);
     size_t rebuilt = 0;
@@ -1245,6 +1259,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     std::cout << ",pace_hz";
   if (run.adaptive)
     std::cout << ",integration_limit";
+  if (run.loadStats && run.stream && block.staticExterior)
+    std::cout << ",first_equipment_ms,first_far_ms";
   if (run.loadStats || run.stream)
     std::cout << ",init_ms,first_frame_ms,commit_interval_ms";
   std::cout << '\n';
@@ -1329,6 +1345,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       std::cout << ',' << run.hz;
     if (run.adaptive)
       std::cout << ',' << s.limit;
+    if (run.loadStats && run.stream && block.staticExterior)
+      std::cout << ',' << s.resources.equipmentMs << ',' << s.resources.farMs;
     if (run.loadStats || run.stream)
     {
       if (i == 0)
@@ -1383,7 +1401,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
         if (run.prioritize)
           view.emplace(camera, p, path[s.point ? s.point - 1 : 0]);
         s.limit   = run.adaptive ? budget.limit(ms(streamStart - frameStart)) : 1;
-        s.rebuilt = block.update(i, view, NeedsInterior(p.area) ? &building : nullptr, s.limit);
+        s.rebuilt = block.update(
+            i, view, NeedsInterior(p.area) ? &building : nullptr, s.limit, run.prefetch);
         s.resources            = block.stream->snapshot();
         s.requested            = lod.requested;
         s.streamMs             = ms(Clock::now() - streamStart);
@@ -1949,7 +1968,7 @@ int main(int argc, char **argv)
             "--distance-limit] [--hz N] "
             "[--verify] [--world-shadows | --split-shadows] "
             "[--hold-half | --bank | --visit | --grid 2|4|8 [--separate-assets] [--pace] "
-            "[--distant omit|shared|static]] [--hlod] "
+            "[--distant omit|shared|static] [--prefetch-far]] [--hlod] "
             "[--capture directory] "
             "[--lod-reference file] [--part-delay N | --stream "
             "[--settle] [--prioritize] [--adaptive]] [--load-stats]");

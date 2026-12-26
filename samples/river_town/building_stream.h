@@ -1,6 +1,7 @@
 #pragma once
 #include "building_lod.h"
 #import <alloy3d/metal/model.h>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -31,6 +32,11 @@ public:
 private:
   using Lod   = BuildingLod;
   using Cache = alloy3d::StreamingCache<MetalModel>;
+  // Only the worker writes these. It is joined by cache_ before destruction.
+  struct FirstLoads
+  {
+    std::atomic<double> equipment{}, far{};
+  } first_;
   Cache                   cache_;
   NSHashTable            *buffers_; // Borrowed from the verification run. Weak entries only.
   BuildingRequests        requests_;
@@ -73,13 +79,20 @@ public:
   }
 
 private:
-  static Cache::Loader loader(id<MTLDevice> device, std::vector<Source> sources)
+  static Cache::Loader loader(id<MTLDevice> device, std::vector<Source> sources, FirstLoads *first)
   {
     auto owner = std::shared_ptr<void>((void *)[device retain], [](void *p) { [(id)p release]; });
-    return [owner, sources = std::move(sources)](uint32_t key) -> Cache::Ptr
+    return [owner, sources = std::move(sources), first](uint32_t key) -> Cache::Ptr
     {
       const auto &source = sources.at(key / Lod::Count);
       const auto  part   = key % Lod::Count;
+      auto       *timer   = !first                   ? nullptr
+                            : part == Lod::Far       ? &first->far
+                            : part == Lod::Equipment ? &first->equipment
+                                                     : nullptr;
+      using Clock         = std::chrono::steady_clock;
+      const bool  measure = timer && !timer->load(std::memory_order_relaxed);
+      const auto  start   = measure ? Clock::now() : Clock::time_point{};
       const auto  path   = source.root / Lod::files[part];
       if (!std::filesystem::is_regular_file(path))
         throw std::runtime_error("missing building GLB: " + path.string());
@@ -96,6 +109,9 @@ private:
       }
       if (error)
         throw std::runtime_error(std::string(error) + ": " + path.string());
+      if (measure)
+        timer->store(std::chrono::duration<double, std::milli>(Clock::now() - start).count(),
+                     std::memory_order_relaxed);
       return model;
     };
   }
@@ -124,12 +140,14 @@ public:
   {
     Cache::Statistics cache{};
     size_t            released = 0, bytes = 0, buffers = 0;
+    double            equipmentMs = 0, farMs = 0;
   };
 
   BuildingStream(id<MTLDevice> device, const std::vector<Source> &sources, NSHashTable *buffers,
-                 Lod initial = {}, size_t sharedEquipment = 0)
-      : cache_(loader(device, sources)), buffers_(buffers), requests_(sources.size()),
-        sharedEquipment_(sharedEquipment), previous_(sources.size()), failures_(sources.size())
+                 Lod initial = {}, size_t sharedEquipment = 0, bool profile = false)
+      : cache_(loader(device, sources, profile ? &first_ : nullptr)), buffers_(buffers),
+        requests_(sources.size()), sharedEquipment_(sharedEquipment), previous_(sources.size()),
+        failures_(sources.size())
   {
     // Prime each asset once, even if it has many placements.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
@@ -212,7 +230,12 @@ public:
   Snapshot snapshot() const
   {
     const auto stats = cache_.Stats();
-    return {stats, stats.loaded - live_.size(), bytes_, buffers_.allObjects.count};
+    return {stats,
+            stats.loaded - live_.size(),
+            bytes_,
+            buffers_.allObjects.count,
+            first_.equipment.load(std::memory_order_relaxed),
+            first_.far.load(std::memory_order_relaxed)};
   }
 };
 } // namespace river_town

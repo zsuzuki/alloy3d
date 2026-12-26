@@ -23,6 +23,7 @@ for equipment in ('omit', 'shared', 'static'):
     MODES[equipment + '-hlod'] = MODES['limited-hlod'] + ['--distant', equipment]
 for mode in ('limited-hlod', 'static', 'static-hlod'):
     MODES[mode + '-preload'] = [flag for flag in MODES[mode] if flag not in MODES['both']]
+MODES['static-prefetch'] = MODES['static-hlod'] + ['--prefetch-far']
 ROUTES = {'walk': [], 'bank': ['--bank']}
 WARMUP = 60
 
@@ -77,11 +78,54 @@ def approach(run, index):
     return None
 
 
+def far_transitions(run):
+    # Observe every inward 3->2 request, including hits on the first frame.
+    # A later 1/0 request can supersede 2 before the worker catches up.
+    pending, waits = {}, []
+    elapsed = 0.
+    missed = 0
+    previous = run[0]['requested_levels']
+    for frame, row in enumerate(run):
+        elapsed += float(row['commit_interval_ms'] or 0)
+        wanted, active = row['requested_levels'], row['building_levels']
+        if previous != wanted:
+            for i, (a, b) in enumerate(zip(previous, wanted)):
+                if a == '3' and b == '2':
+                    pending[i] = (frame, elapsed)
+        for i in list(pending):
+            if wanted[i] != '2':
+                missed += 1
+                del pending[i]
+            elif active[i] == '2':
+                start, since = pending.pop(i)
+                waits.append((frame - start, elapsed - since))
+        previous = wanted
+    return waits, missed + len(pending)
+
+
 def report(writer, route, mode, runs, target=None):
     rows = [row for run in runs for row in run[WARMUP:]]
     changes = [row for run in runs for prev, row in zip(run, run[1:])
                if row['building_levels'] != prev['building_levels']]
     first = [run[0] for run in runs]
+    if 'first_far_ms' in first[0]:
+        def metric(name, values):
+            values = list(values)
+            if values:
+                writer.writerow([route, mode, name, *distribution(values)])
+
+        for field in ('first_equipment_ms', 'first_far_ms'):
+            metric(field, (float(run[-1][field]) for run in runs))
+        results = [far_transitions(run) for run in runs]
+        metric('missed_far_requests', (missed for _, missed in results))
+        metric('far_wait_frames', (n for waits, _ in results for n, _ in waits))
+        metric('far_wait_ms', (ms for waits, _ in results for _, ms in waits))
+        metric('far_ready_immediately', (sum(n == 0 for n, _ in waits) for waits, _ in results))
+        metric('peak_bytes', (max(int(r['resident_bytes']) for r in run) for run in runs))
+        switches = [r for run in runs for prev, r in zip(run, run[1:])
+                    if prev['building_levels'] != r['building_levels'] and
+                    any(a == '3' and b == '2' for a, b in zip(prev['building_levels'], r['building_levels']))]
+        metric('far_switch_stream_ms', (float(r['stream_ms']) for r in switches))
     if '--stream' in MODES[mode]:
         writer.writerow([route, mode, 'loads_after_start', *distribution(
             int(run[-1]['loaded']) - int(run[0]['loaded']) for run in runs)])
@@ -198,9 +242,15 @@ def main():
                         help='include individual and grouped distant.glb in the --distant comparison')
     parser.add_argument('--preload', action='store_true',
                         help='isolate rendering in --distant --static with all levels preloaded')
+    parser.add_argument('--transition', action='store_true',
+                        help='compare static HLOD with predictive far prefetch on a per-block grid')
     parser.add_argument('--pace', action='store_true',
                         help='measure only real-time grid approach delay at 120 Hz')
     args = parser.parse_args()
+    if args.transition:
+        if not args.grid or args.preload or args.distant or args.static:
+            parser.error('use --transition with --grid alone or with --pace')
+        args.static = args.distant = True
     if args.static and not args.distant:
         parser.error('use --static with --distant')
     if args.preload and (not args.static or args.pace):
@@ -228,14 +278,16 @@ def main():
     target = None
     if args.grid and (args.schedule or args.distance_limit or args.distant):
         name = f'grid{args.grid}-separate'
-        if not args.distant or args.pace:
+        if not args.distant or args.pace or args.transition:
             routes = {name: routes[name]}
         town = json.loads((args.town / 'assets/town.json').read_text())
         ids = [p['id'] for p in town['placements'] if p['enterable']]
         target = blocks // 2 * 6 + ids.index('baker')
     if args.distant:
         order = ('limited-hlod', 'omit-hlod', 'shared-hlod')
-        if args.preload:
+        if args.transition:
+            order = ('static-hlod', 'static-prefetch')
+        elif args.preload:
             order = ('limited-hlod-preload', 'static-preload', 'static-hlod-preload')
             target = None
         elif args.static:

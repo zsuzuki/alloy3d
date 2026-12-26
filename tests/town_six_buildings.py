@@ -379,6 +379,7 @@ replay('--grid', '3', error='expected grid side')
 replay('--distant', 'omit', error='distant equipment requires')
 replay('--grid', '2', '--hlod', '--distant', 'shared', error='distant equipment requires')
 replay('--prioritize', error='priority requires')
+replay('--prefetch-far', error='far prefetch requires')
 replay('--adaptive', error='adaptive integration requires')
 replay('--level', '0', '--distance-limit', error='distance limit requires automatic LOD')
 with tempfile.TemporaryDirectory() as tmp:
@@ -487,6 +488,17 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert int(rows[-1]['released']) == int(rows[-1]['evicted']) > 0
                 for field in ('live_buffers', 'resident_bytes', 'resident'):
                     assert rows[-1][field] == rows[0][field]
+                if mode == 'static':
+                    early = replay(*flags, '--prefetch-far', '--separate-assets', '--settle')
+                    check_grid(early, side, True, True)
+                    check_stream(early, expected, mode)
+                    compare(settled(early), expected)
+                    # The 3.5 s camera predicts a crossing but must not draw it yet.
+                    before = settled(early)[7]
+                    assert before['building_levels'] == '3'*384 and int(before['loaded']) > 256
+                    assert early[-1]['evicted'] == early[-1]['released']
+                    for field in ('live_buffers', 'resident_bytes', 'resident'):
+                        assert early[-1][field] == early[0][field]
         for separate in (False, True):
             inputs = (*route, '--separate-assets') if separate else route
             # Replaying the observed levels with one shared prototype also
@@ -529,6 +541,9 @@ with tempfile.TemporaryDirectory() as tmp:
         assert failed[0]['failed'] == failed[-1]['failed'] == '0'
         assert all(level == '3' for r in failed
                    for asset, level in zip(assets * 4, r['building_levels']) if asset == baker)
+        early = replay(*flags, '--prioritize', '--prefetch-far', overrides={baker: broken})
+        compare(settled(early), settled(failed))
+        assert any(r['failed'] == '1' and r['requested_levels'] == '3'*24 for r in early)
         # A bad initial exterior must not be published as a valid HLOD input.
         shutil.copyfile(source / 'far.glb', broken / 'distant.glb')
         replay(*flags, overrides={baker: broken}, error='expected a single opaque distant exterior')

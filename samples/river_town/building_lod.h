@@ -166,15 +166,25 @@ using LoadPriority = std::pair<unsigned, float>;
 struct BuildingView
 {
   alloy3d::Frustum3D frustum;
-  simd_float3        eye, predicted;
+  simd_float3        eye, predicted, lookahead;
 
   BuildingView(const alloy3d::CameraData &camera, const WalkPoint &now, const WalkPoint &previous)
-      : frustum(camera), eye(now.eye), predicted(eye)
+      : frustum(camera), eye(now.eye), predicted(eye), lookahead(eye)
   {
     const auto  delta = eye - previous.eye;
     const float dt    = now.time - previous.time;
     if (dt > 0 && simd_length_squared(delta) > 0)
-      predicted += delta * std::min(.2f / dt, 12.f / simd_length(delta));
+    {
+      const float distance = simd_length(delta);
+      predicted += delta * std::min(.2f / dt, 12.f / distance);
+      lookahead += delta * std::min(.5f / dt, 40.f / distance);
+    }
+  }
+
+  bool prefetchFar(const alloy3d::Bounds3D &bounds) const
+  {
+    return DistanceSquared(lookahead, bounds) <= 90.f * 90.f &&
+           DistanceSquared(eye, bounds) > 90.f * 90.f;
   }
 
   LoadPriority priority(const alloy3d::Bounds3D &bounds, bool entrance) const

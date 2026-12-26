@@ -378,6 +378,15 @@ void CheckPriority()
             moving.priority(side, false) < moving.priority(front, false) &&
             moving.predicted.x == 12,
         "visibility, entrance or approach priority");
+  const alloy3d::Bounds3D crossing{{125, -1, -1}, {130, 1, 1}};
+  Check(!still.prefetchFar(crossing) && moving.prefetchFar(crossing) &&
+            !moving.prefetchFar({{131, -1, -1}, {140, 1, 1}}) &&
+            !moving.prefetchFar({{-110, -1, -1}, {-100, 1, 1}}) && !moving.prefetchFar(side),
+        "prefetch must predict an inward crossing within 40m");
+  BuildingView slow(camera, now, {0, {-2, 0, 0}, now.target, 0});
+  Check(slow.prefetchFar({{91, -1, -1}, {95, 1, 1}}) &&
+            !slow.prefetchFar({{92, -1, -1}, {95, 1, 1}}),
+        "prefetch must respect the half-second horizon");
 
   // Serialize loads so that scheduling never depends on the worker's speed.
   using namespace std::chrono_literals;
