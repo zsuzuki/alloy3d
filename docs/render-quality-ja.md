@@ -21,6 +21,28 @@ alloy3d::RenderOptions GetRenderOptions() const override
 実際の更新頻度は画面とOSが決める。60Hzの画面で120fpsの表示を保証する設定ではない。
 移動やアニメーションにはフレーム数ではなく経過秒数を使う。
 
+### 実際の表示間隔を確認する
+
+`ALLOY3D_FRAME_PROFILE` に保存先を指定して起動すると、終了時にCSVを書き出す。
+未指定時は表示通知の登録や画面の更新頻度の取得を行わない。
+
+```sh
+ALLOY3D_PREFERRED_FPS=120 ALLOY3D_FRAME_PROFILE="$PWD/build/tour-120.csv" \
+ALLOY3D_WORLD_TOUR=1 ALLOY3D_WORLD_FRAMES=600 \
+build/alloy3d_open_world.app/Contents/MacOS/alloy3d_open_world
+```
+
+| 列 | 意味 |
+| --- | --- |
+| `preferred_fps` | ビューに設定した希望値。実測値ではない |
+| `screen_max_fps` | ウィンドウがある画面の公称上限。未取得は0。移動時は画面ごとに確認する |
+| `interval_ms` | 描画コールバックの開始間隔。最初は0 |
+| `gpu_ms` | コマンドバッファのGPU実行時間。表示待ちとは別 |
+| `presented_ms` | Metalの `presentedTime` に基づく表示時刻（ホストの時計、ミリ秒）。0は表示されなかった通知、空欄は通知未取得または画面外描画 |
+| `present_interval_ms` | 表示時刻の差。表示されなかったフレームをまたぐ場合はその分も含む。最初や通知欠落の直後は空欄 |
+
+表示通知とGPU完了通知は順序を問わずフレーム番号で結合する。終了時に最後の数件が欠ける場合がある。表示通知を待つために描画を止めることはない。
+
 ## MSAA
 
 起動時の `ApplicationLoop::GetRenderOptions()` でサンプル数を指定します。

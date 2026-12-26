@@ -328,6 +328,11 @@ foreach(SUITE material shadow)
   set_tests_properties(shader_${SUITE} PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77)
 endforeach()
 
+add_executable(alloy3d_frame_profile_regression frame_profile_regression.cpp)
+target_include_directories(alloy3d_frame_profile_regression PRIVATE ../application/src)
+add_test(NAME frame_profile_regression COMMAND alloy3d_frame_profile_regression
+  "${CMAKE_CURRENT_BINARY_DIR}/profile-test.csv")
+
 set(sprite_fixture ../assets/samples/forest/billboards/crown_1_0.png)
 set_source_files_properties(${sprite_fixture} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
 add_executable(alloy3d_renderer_lifecycle MACOSX_BUNDLE renderer_lifecycle.mm ${sprite_fixture})

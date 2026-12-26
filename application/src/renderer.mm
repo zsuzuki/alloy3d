@@ -858,9 +858,20 @@ public:
   auto profile=profiler_;
   auto row=profile?std::make_shared<alloy3d::internal::FrameProfile>():nullptr;
   double mark=profile?profileNow():0;
-  if(row) {
-    row->frame=++profile->frame;row->interval=profile->last?mark-profile->last:0;
-    profile->last=mark;row->width=view.drawableSize.width;row->height=view.drawableSize.height;row->samples=view.sampleCount;
+  if (row)
+  {
+    row->frame = ++profile->frame;
+    row->interval = profile->last ? mark - profile->last : 0;
+    profile->last = mark;
+    row->width = view.drawableSize.width;
+    row->height = view.drawableSize.height;
+    row->samples = view.sampleCount;
+    if (!pass)
+    {
+      row->preferredFPS = view.preferredFramesPerSecond;
+      if (@available(macOS 12.0, *))
+        row->screenMaxFPS = view.window.screen.maximumFramesPerSecond;
+    }
   }
   auto measure=[&](double &value){double now=profileNow();value=now-mark;mark=now;};
   dispatch_semaphore_wait(renderSemaphore_, DISPATCH_TIME_FOREVER);
@@ -1001,7 +1012,16 @@ public:
 
     [renderEncoder endEncoding];
     if (drawable)
+    {
+      if (row)
+      {
+        const unsigned number = row->frame;
+        [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+          profile->presented(number, shown.presentedTime);
+        }];
+      }
       [commandBuffer presentDrawable:drawable];
+    }
     if(row) {
       row->rendered=true;row->colorDraws=[draw3d_ modelDrawCallCount];row->shadowDraws=[draw3d_ shadowDrawCallCount];
     }
