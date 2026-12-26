@@ -374,6 +374,13 @@ add_test(NAME open_world_streaming COMMAND alloy3d_open_world_probe
   ${CMAKE_BINARY_DIR}/shaders/shaders.metallib ${OPEN_WORLD_ASSETS} ${CMAKE_BINARY_DIR}/open-world-preview)
 set_tests_properties(open_world_streaming PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77 TIMEOUT 120)
 
+if(ALLOY3D_BUILD_MODEL_BENCH)
+  add_test(NAME town_bench COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/town_bench.py"
+    $<TARGET_FILE:alloy3d_town_bench> ${CMAKE_BINARY_DIR}/shaders/shaders.metallib
+    ${CMAKE_SOURCE_DIR}/assets/tests/materials/unlit.glb)
+  set_tests_properties(town_bench PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77 TIMEOUT 90)
+endif()
+
 add_test(NAME open_world_replay COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/open_world_replay.py"
   $<TARGET_FILE:alloy3d_open_world_probe> ${CMAKE_BINARY_DIR}/shaders/shaders.metallib ${OPEN_WORLD_ASSETS})
 set_tests_properties(open_world_replay PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77 TIMEOUT 120)
