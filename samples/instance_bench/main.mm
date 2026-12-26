@@ -1,5 +1,6 @@
 // Synthetic, deterministic placement load. Does not require a window or the town dataset.
 #include "render_harness.h"
+#include "../open_world/tree_lod.h"
 #include <algorithm>
 #include <charconv>
 #include <chrono>
@@ -17,8 +18,9 @@ struct Options
   unsigned count = 10000, visible = 50, moving = 0, frames = 30, batch = 100000;
   bool     shadows = false, cull = true, pan = false, world = false, perspective = false;
   bool     indirect = false, gpuCull = false, verify = false, serial = false;
-  std::optional<unsigned> inside;
-  std::string             capture;
+  std::optional<unsigned>     inside;
+  std::string                 capture, treeLow;
+  open_world::TreeLodSettings lod;
 };
 
 Options Parse(int argc, char **argv)
@@ -29,7 +31,7 @@ Options Parse(int argc, char **argv)
         "[--moving %] [--frames N] [--pan] [--perspective] [--world | --indirect | --gpu-cull "
         "[--verify]] [--shadows] "
         "[--no-cull] [--serial] "
-        "[--capture file.bgra]");
+        "[--tree-low file.glb [--tree-lod height] [--tree-band fraction]] [--capture file.bgra]");
   Options opt;
   bool    percent = false;
   for (int i = 3; i < argc; ++i)
@@ -60,6 +62,12 @@ Options Parse(int argc, char **argv)
       opt.moving = number(0, 100);
     else if (arg == "--frames")
       opt.frames = number(1, 10000);
+    else if (arg == "--tree-low" && i + 1 < argc)
+      opt.treeLow = argv[++i];
+    else if (arg == "--tree-lod" && i + 1 < argc)
+      opt.lod.height = open_world::LodNumber(argv[++i]);
+    else if (arg == "--tree-band" && i + 1 < argc)
+      opt.lod.band = open_world::LodNumber(argv[++i]);
     else if (arg == "--perspective")
       opt.perspective = true;
     else if (arg == "--serial")
@@ -87,15 +95,28 @@ Options Parse(int argc, char **argv)
   Check(!opt.inside || (!percent && *opt.inside <= opt.count),
         "invalid number of inside placements");
   Check(!opt.verify || opt.gpuCull, "--verify requires --gpu-cull");
+  opt.lod.validate();
+  Check(!opt.treeLow.empty() || !opt.lod.height, "--tree-lod requires --tree-low");
+  Check(opt.treeLow.empty() || (!opt.world && !opt.shadows && opt.batch >= opt.count),
+        "tree comparison uses one CPU batch per level without shadows");
   return opt;
 }
 
 // Every vertex stays inside a sphere around the model origin, including during rotation.
 // The second grid is translated far outside both the camera and shadow frusta.
-std::vector<Instance> Grid(MetalModel *model, unsigned count, unsigned visible)
+std::vector<Instance> Grid(MetalModel *model, unsigned count, unsigned visible, MetalModel *low,
+                           open_world::TreeHeight &height)
 {
   alloy3d::Bounds3D bounds;
   Check([model getBounds:&bounds] && bounds.isValid(), "invalid bounds");
+  if (low)
+  {
+    Check(bounds.max.y > bounds.min.y, "tree must have height");
+    height = {(bounds.max.y + bounds.min.y) * .5f, (bounds.max.y - bounds.min.y) * .5f};
+    alloy3d::Bounds3D other;
+    Check([low getBounds:&other] && other.isValid(), "invalid low tree bounds");
+    bounds.include(other);
+  }
   const float radius = simd_length(simd_max(simd_abs(bounds.min), simd_abs(bounds.max)));
   Check(std::isfinite(radius) && radius > 0, "empty model");
   const unsigned        width = unsigned(std::ceil(std::sqrt(count)));
@@ -109,9 +130,42 @@ std::vector<Instance> Grid(MetalModel *model, unsigned count, unsigned visible)
         (i % width + .5f) * pitch - .9f + (inside ? 0.f : 8.f), (i / width + .5f) * pitch - .9f, 0};
     p.scale    = {scale, scale, scale};
     p.rotation = {.27f, float(i % 71) * .075f, .08f};
+    if (low)
+    {
+      // Stable variation independent of the chosen threshold, without tilting the trunk.
+      p.scale *= .5f + .5f * float((i * 37) % 101) / 100.f;
+      p.rotation.x = p.rotation.z = 0;
+    }
   }
   return items;
 }
+
+struct TreeBatches
+{
+  open_world::TreeHeight height;
+  std::vector<Instance>  nearTrees, farTrees;
+
+  void select(const alloy3d::CameraData &camera, std::span<const Instance> items,
+              const open_world::TreeLodSettings &lod)
+  {
+    nearTrees.clear();
+    farTrees.clear();
+    for (auto tree : items)
+    {
+      const auto weight = height.farWeight(camera, tree, lod);
+      if (weight < 1)
+      {
+        tree.coverage = {0, 1 - weight};
+        nearTrees.push_back(tree);
+      }
+      if (weight > 0)
+      {
+        tree.coverage = {1 - weight, 1};
+        farTrees.push_back(tree);
+      }
+    }
+  }
+};
 
 double Median(std::vector<double> &v)
 {
@@ -123,18 +177,33 @@ void Run(id<MTLDevice> device, const char *shader, const char *file, const Optio
 {
   Harness                     h(device, shader, 1024);
   std::shared_ptr<MetalModel> model(h.Load(file), [](MetalModel *m) { [m release]; });
-  size_t                      triangles = 0, parts32 = 0;
+  std::shared_ptr<MetalModel> low;
+  size_t                      lowTriangles = 0;
+  if (!opt.treeLow.empty())
+  {
+    low.reset(h.Load(opt.treeLow), [](MetalModel *m) { [m release]; });
+    for (ModelPart *part in low.get().parts)
+    {
+      Check(part.alphaMode != 2 && part.renderBounds.isValid(),
+            "expected bounded opaque or mask tree");
+      lowTriangles += part.indexCount / 3;
+    }
+    Check(lowTriangles, "empty low tree");
+  }
+  size_t triangles = 0, parts32 = 0;
   for (ModelPart *part in model.get().parts)
   {
-    Check(part.alphaMode == 0 && part.renderBounds.isValid(), "expected bounded OPAQUE parts");
+    Check((!part.alphaMode || (low && part.alphaMode == 1)) && part.renderBounds.isValid(),
+          "expected bounded OPAQUE parts (MASK allowed in tree test)");
     triangles += part.indexCount / 3;
     parts32 += part.indexType == MTLIndexTypeUInt32;
   }
   Check(triangles, "no triangles");
   Check(model.get().parts.count != 0, "missing parts");
-  const auto visible = opt.inside.value_or(opt.count * opt.visible / 100);
-  const auto moving  = opt.count * opt.moving / 100;
-  auto       items   = Grid(model.get(), opt.count, visible);
+  const auto  visible = opt.inside.value_or(opt.count * opt.visible / 100);
+  const auto  moving  = opt.count * opt.moving / 100;
+  TreeBatches trees;
+  auto        items = Grid(model.get(), opt.count, visible, low.get(), trees.height);
   if (opt.world)
     Check([h.draw setWorldInstanceLibrary:h.library indirect:opt.indirect],
           "world instance pipeline unavailable");
@@ -204,12 +273,23 @@ void Run(id<MTLDevice> device, const char *shader, const char *file, const Optio
       const auto start = Clock::now();
       for (unsigned i = 0; i < moving; ++i)
         items[i].rotation.y = float(i % 71) * .075f + f * .03f;
+      if (opt.lod.height)
+        trees.select(camera, items, opt.lod);
       const auto updated = Clock::now();
-      for (unsigned i = 0; i < opt.count; i += opt.batch)
+      if (opt.lod.height)
       {
-        const std::span<const Instance> batch(items.data() + i, std::min(opt.batch, opt.count - i));
-        [h.draw drawModelInstances:model.get() instances:batch];
+        if (!trees.nearTrees.empty())
+          [h.draw drawModelInstances:model.get() instances:trees.nearTrees];
+        if (!trees.farTrees.empty())
+          [h.draw drawModelInstances:low.get() instances:trees.farTrees];
       }
+      else
+        for (unsigned i = 0; i < opt.count; i += opt.batch)
+        {
+          const std::span<const Instance> batch(items.data() + i,
+                                                std::min(opt.batch, opt.count - i));
+          [h.draw drawModelInstances:model.get() instances:batch];
+        }
       const auto queued = Clock::now();
       h.Encode(slot, camera);
       const auto encoded = Clock::now();
@@ -242,21 +322,34 @@ void Run(id<MTLDevice> device, const char *shader, const char *file, const Optio
     Check(bool(image), "cannot write snapshot");
   }
   auto       draws = [h.draw modelDrawCallCount], shadows = [h.draw shadowDrawCallCount];
-  const auto reuse = [h.draw instanceReuse];
+  const auto reuse     = [h.draw instanceReuse];
+  size_t     nearCount = opt.cull ? visible : opt.count, farCount = 0, blendCount = 0;
+  if (opt.lod.height)
+  {
+    // The two synthetic grids are disjoint. Count the final selection outside
+    // the timing loop, including both copies of a transition.
+    const auto submitted = [&](const Instance &item) { return !opt.cull || item.position.x < 4; };
+    nearCount            = std::count_if(trees.nearTrees.begin(), trees.nearTrees.end(), submitted);
+    farCount             = std::count_if(trees.farTrees.begin(), trees.farTrees.end(), submitted);
+    blendCount           = nearCount + farCount - (opt.cull ? visible : opt.count);
+    Check(blendCount <= std::min(nearCount, farCount), "invalid tree selection");
+    expected = (nearCount ? model.get().parts.count : 0) + (farCount ? low.get().parts.count : 0);
+  }
   if (reuse.gpuCulling)
     expected = ((opt.count + opt.batch - 1) / opt.batch) * model.get().parts.count;
   Check(draws == expected && shadows == (opt.shadows ? expected : 0), "unexpected draw counts");
-  std::cout << "count,batch,inside,moving,pan,cull,shadows,parts,triangles,draws,shadow_draws,"
-               "instance_bytes,"
-               "frames,update_ms,submit_ms,encode_ms,gpu_samples,gpu_ms,pixel_hash,encode_p95_ms,"
-               "gpu_p95_ms,reused_world,reused_base,world_space,visible_ids,perspective,"
-               "indirect_draws,parts32,gpu_culling,verified_frames,in_flight,completion_ms\n"
-            << opt.count << ',' << std::min(opt.count, opt.batch) << ',' << visible << ',' << moving
-            << ',' << opt.pan << ',' << opt.cull << ',' << opt.shadows << ','
-            << model.get().parts.count << ',' << triangles << ',' << draws << ',' << shadows << ','
-            << [h.draw memoryStats].instanceBufferBytes << ',' << opt.frames << ','
-            << Median(update) << ',' << Median(submit) << ',' << Median(encode) << ',' << gpu.size()
-            << ',';
+  std::cout
+      << "count,batch,inside,moving,pan,cull,shadows,parts,triangles,draws,shadow_draws,"
+         "instance_bytes,"
+         "frames,update_ms,submit_ms,encode_ms,gpu_samples,gpu_ms,pixel_hash,encode_p95_ms,"
+         "gpu_p95_ms,reused_world,reused_base,world_space,visible_ids,perspective,"
+         "indirect_draws,parts32,gpu_culling,verified_frames,in_flight,completion_ms,"
+         "tree_height,tree_band,low_triangles,near_count,far_count,blend_count,draw_triangles\n"
+      << opt.count << ',' << std::min(opt.count, opt.batch) << ',' << visible << ',' << moving
+      << ',' << opt.pan << ',' << opt.cull << ',' << opt.shadows << ',' << model.get().parts.count
+      << ',' << triangles << ',' << draws << ',' << shadows << ','
+      << [h.draw memoryStats].instanceBufferBytes << ',' << opt.frames << ',' << Median(update)
+      << ',' << Median(submit) << ',' << Median(encode) << ',' << gpu.size() << ',';
   if (!gpu.empty())
     std::cout << Median(gpu);
   // Median sorted each sample vector.
@@ -273,7 +366,9 @@ void Run(id<MTLDevice> device, const char *shader, const char *file, const Optio
             << reuse.gpuCulling << ',' << verified << ',' << depth << ',';
   if (firstEnd > 0 && lastEnd > firstEnd)
     std::cout << 1000 * (lastEnd - firstEnd) / opt.frames;
-  std::cout << '\n';
+  std::cout << ',' << opt.lod.height << ',' << opt.lod.band << ',' << lowTriangles << ','
+            << nearCount << ',' << farCount << ',' << blendCount << ','
+            << nearCount * triangles + farCount * lowTriangles << '\n';
 }
 } // namespace
 

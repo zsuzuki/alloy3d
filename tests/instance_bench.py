@@ -92,6 +92,20 @@ with tempfile.TemporaryDirectory() as temp:
             expected = wide['pixel_hash']
         else:
             assert wide['indirect_draws'] == '1' and wide['pixel_hash'] == expected
+    # Identical levels must reproduce the same image even during a dither fade.
+    trees = ['--count', '1024', '--tree-low', str(Path(root) / 'normals.glb')]
+    full = run('normals', *trees)
+    hard = run('normals', *trees, '--tree-lod', '.008')
+    fade = run('normals', *trees, '--tree-lod', '.008', '--tree-band', '.1')
+    low = run('normals', *trees, '--tree-lod', '1')
+    assert full['near_count'] == low['far_count'] == '512'
+    assert full['far_count'] == low['near_count'] == hard['blend_count'] == '0'
+    assert 0 < int(hard['near_count']) < 512 and int(fade['blend_count']) > 0
+    for row in [full, hard, fade, low]:
+        copies = int(row['near_count']) + int(row['far_count'])
+        assert copies - int(row['blend_count']) == 512
+        assert copies == int(row['draw_triangles'])
+        assert row['pixel_hash'] == full['pixel_hash']
     run('normals', '--inside', '2', '--count', '1', invalid=True)
     run('normals', '--visible', '101', invalid=True)
     run('normals', '--batch', '0', invalid=True)
