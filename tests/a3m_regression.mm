@@ -73,6 +73,52 @@ static void TestOrder(const fs::path &src, const fs::path &dir)
     }
 }
 
+static void TestFetch(const fs::path &src, const fs::path &dir)
+{
+  for (bool reorder : {false, true})
+  {
+    auto baseline = dir / "order-only.a3m", optimized = dir / "fetch.a3m";
+    Check(
+        Convert(src, baseline, {.optimizeVertexCache = reorder}) &&
+            Convert(src, optimized, {.optimizeVertexCache = reorder, .optimizeVertexFetch = true}),
+        "fetch conversion failed");
+    Document before(baseline), after(optimized);
+    Check(before.get() && after.get(), "missing fetch records");
+    for (size_t m = 0; m < 2; ++m)
+      for (size_t i = 0; i < (m ? 1 : 3); ++i)
+      {
+        Geometry a, b;
+        Check(before.geometry(before.get()->meshes[m].primitives[i], nullptr, a) &&
+                  after.geometry(after.get()->meshes[m].primitives[i], nullptr, b),
+              "missing fetch primitive");
+        Check(a.first == b.first && a.indices.size() == b.indices.size() &&
+                  a.vertices.size() == b.vertices.size(),
+              "unexpected fetch range");
+        if (m || i)
+          Check(a.indices == b.indices, "fetch remapped mask, blend or morph");
+        else
+        {
+          Check(a.indices != b.indices, "fixture did not exercise remapping");
+          std::vector<uint32_t> remap(a.vertices.size(), UINT32_MAX);
+          uint32_t              next = 0;
+          for (size_t j = 0; j < a.indices.size(); ++j)
+          {
+            auto &mapped = remap[a.indices[j]];
+            if (mapped == UINT32_MAX)
+              mapped = next++;
+            Check(mapped == b.indices[j], "vertices not stored in first-use order");
+          }
+        }
+        for (size_t j = 0; j < a.indices.size(); ++j)
+        {
+          const auto &x = a.vertices[a.indices[j]], &y = b.vertices[b.indices[j]];
+          Check(simd_equal(x.position, y.position) && simd_equal(x.normal, y.normal),
+                "changed triangle sequence, corner or generated normal");
+        }
+      }
+  }
+}
+
 static void TestFiles(const fs::path &root, const fs::path &dir)
 {
   const auto src = dir / "source.glb", dst = dir / "test.a3m", cache = dir / "cache";
@@ -240,16 +286,16 @@ static void TestModel(Harness &h, const fs::path &src, const fs::path &dir, size
       Check(model.parts[0].vertexBuffer.length == 15 * 56, "GLB/cache unexpectedly shared vertices");
   }
   alloy3d::CameraData camera;
-  auto                render = [&](MetalModel *model)
+  auto                render = [&](MetalModel *model, size_t width)
   {
     if ([model animationCount])
       [model setAnimationTime:.7f];
-    if (indexWidth)
+    if (width)
     {
       auto copy = [model newInstance];
       auto part = copy.parts.firstObject;
-      Check(part.indexType == (indexWidth == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32) &&
-                part.indexBuffer.length == 3 * indexWidth, "wrong GPU index width");
+      Check(part.indexType == (width == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32) &&
+                part.indexBuffer.length == 3 * width, "wrong GPU index width");
       alloy3d::Bounds3D bounds;
       Check([copy getBounds:&bounds] && bounds.max.y == 1 && bounds.min.y == -1,
             "wrong relative index in CPU bounds");
@@ -265,15 +311,26 @@ static void TestModel(Harness &h, const fs::path &src, const fs::path &dir, size
                                color:{1, 1, 1, 1}];
                  });
   };
-  auto pixels = render(reference);
+  auto pixels = render(reference, indexWidth);
   Check(std::any_of(pixels.begin(), pixels.end(), [](auto v) { return v != 0; }),
         "empty reference");
+  if (indexWidth)
+  {
+    // Only three vertices are referenced across the 16/32-bit boundary.
+    const auto packed = dir / "sparse-fetch.a3m";
+    Check(Convert(src, packed, {.optimizeVertexFetch = true}), "sparse fetch conversion");
+    auto compact = h.Load(packed);
+    Check(compact.parts.firstObject.vertexBuffer.length == 3 * 40,
+          "sparse fetch did not remove unreferenced vertices");
+    Check(pixels == render(compact, 2), "sparse fetch changed pixels");
+    [compact release];
+  }
   for (auto model : {scene, cold, warm})
   {
     Check([model animationCount] == [reference animationCount] &&
               [model rigCount] == [reference rigCount],
           "animation metadata");
-    Check(pixels == render(model), "render mismatch");
+    Check(pixels == render(model, indexWidth), "render mismatch");
     for (NSUInteger i = 0; i < [reference rigCount]; ++i)
     {
       simd_float4x4 a, b;
@@ -299,6 +356,7 @@ int main(int argc, char **argv)
       TestPolicy(root, scratch.path);
       TestFiles(root, scratch.path);
       TestOrder(fs::path(argv[4]) / "order.glb", scratch.path);
+      TestFetch(fs::path(argv[4]) / "order.glb", scratch.path);
       const auto external = fs::path(argv[4]) / "external-buffer.glb";
       auto       skip     = scratch.path / "external-geometry";
       setenv("ALLOY3D_MODEL_CACHE_DIR", skip.c_str(), 1);

@@ -456,6 +456,36 @@ size_t ShareVertices(uint8_t *vertices, std::span<uint32_t> indices)
   return kept;
 }
 
+// Remap the final index stream without reordering any triangle or corner.
+// A destination belongs to the record currently at that slot. Swapping the
+// record and its destination together fixes one slot per swap, even if a
+// cycle ends at an unreferenced vertex. Only the referenced prefix is saved.
+size_t OptimizeVertexFetch(uint8_t *vertices, size_t count, std::span<uint32_t> indices)
+{
+  constexpr size_t      stride = Stride(false);
+  std::vector<uint32_t> destination(count, UINT32_MAX);
+  uint32_t              used = 0;
+  for (auto &index : indices)
+  {
+    auto &slot = destination[index];
+    if (slot == UINT32_MAX)
+      slot = used++;
+    index = slot;
+  }
+
+  for (size_t i = 0; i < count; ++i)
+  {
+    while (destination[i] != UINT32_MAX && destination[i] != i)
+    {
+      const auto target = destination[i];
+      auto      *src    = vertices + i * stride;
+      std::swap_ranges(src, src + stride, vertices + target * stride);
+      std::swap(destination[i], destination[target]);
+    }
+  }
+  return used;
+}
+
 bool Pack(const cgltf_data &data, bool standalone, const Digest &digest, Buffer &out,
           ConvertOptions options = {})
 {
@@ -513,20 +543,26 @@ bool Pack(const cgltf_data &data, bool standalone, const Digest &digest, Buffer 
         put(&v.weights, 16);
       }
     }
+    auto *vertices = out.data() + start + sizeof(info);
     if (options.shareVertices && !p.indices && !skin && !p.targets_count)
+      count = ShareVertices(vertices, g.indices);
+
+    // Only the explicit converter changes static OPAQUE records. Fetch order
+    // depends on the final triangle order; sharing alone already uses it.
+    if ((options.optimizeVertexCache || options.optimizeVertexFetch) && !skin && !p.targets_count &&
+        (!p.material || p.material->alpha_mode == cgltf_alpha_mode_opaque))
     {
-      auto *vertices = out.data() + start + sizeof(info);
-      count          = ShareVertices(vertices, g.indices);
-      info[1]        = static_cast<uint32_t>(count);
-      memcpy(out.data() + start, info, sizeof(info));
-      dst = vertices + count * Stride(false);
+      const bool reordered = options.optimizeVertexCache && (p.indices || count < n) &&
+                             OptimizeVertexCache(g.indices, count);
+      if (options.optimizeVertexFetch && (p.indices || reordered))
+        count = OptimizeVertexFetch(vertices, count, g.indices);
     }
-    // Reorder only explicitly selected static OPAQUE lists, never the source
-    // stream used for normal generation, the GLB loader or the runtime cache.
-    if (options.optimizeVertexCache && !skin && !p.targets_count &&
-        (!p.material || p.material->alpha_mode == cgltf_alpha_mode_opaque) &&
-        (p.indices || count < n))
-      OptimizeVertexCache(g.indices, count);
+    if (count != g.vertices.size())
+    {
+      info[1] = static_cast<uint32_t>(count);
+      memcpy(out.data() + start, info, sizeof(info));
+      dst = vertices + count * Stride(skin);
+    }
     for (auto index : g.indices)
       put(&index, Width(count));
     out.resize(dst - out.data());

@@ -16,6 +16,8 @@ int main(int argc, char **argv)
         options.shareVertices = true;
       else if (flag == "--optimize-vertex-cache")
         options.optimizeVertexCache = true;
+      else if (flag == "--optimize-vertex-fetch")
+        options.optimizeVertexFetch = true;
       else
         break;
       ++first;
@@ -23,8 +25,8 @@ int main(int argc, char **argv)
     if (argc != first + 2 || std::string_view(argv[first]).starts_with("--") ||
         ![[@(argv[first + 1]) pathExtension].lowercaseString isEqualToString:@"a3m"])
     {
-      std::cerr << "Usage: alloy3d-convert [--share-vertices] [--optimize-vertex-cache] input.glb "
-                   "output.a3m\n";
+      std::cerr << "Usage: alloy3d-convert [--share-vertices] [--optimize-vertex-cache] "
+                   "[--optimize-vertex-fetch] input.glb output.a3m\n";
       return 2;
     }
     const auto *input = argv[first], *output = argv[first + 1];

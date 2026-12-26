@@ -39,6 +39,7 @@ struct ConvertOptions
 {
   bool shareVertices = false;
   bool optimizeVertexCache = false;
+  bool optimizeVertexFetch = false;
 };
 bool Convert(const std::filesystem::path &input, const std::filesystem::path &output,
              ConvertOptions options = {});
