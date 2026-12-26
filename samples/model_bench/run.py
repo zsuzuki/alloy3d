@@ -5,15 +5,17 @@ import csv
 import json
 import os
 from pathlib import Path
+import random
 import struct
 import subprocess
 import sys
+import time
 from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def grid(path, side):
+def grid(path, side, shuffle=False):
     # 256**2 is the last grid that can use 16-bit relative indices.
     # Leave normals out to exercise normal generation on the GLB path.
     binary = bytearray()
@@ -25,6 +27,10 @@ def grid(path, side):
         for x in range(side - 1):
             i = y * side + x
             binary += struct.pack('<6I', i, i+1, i+side, i+side, i+1, i+side+1)
+    if shuffle:
+        faces = [binary[i:i+12] for i in range(offset, len(binary), 12)]
+        random.Random(17).shuffle(faces)
+        binary[offset:] = b''.join(faces)
     doc = dict(asset=dict(version='2.0'), scene=0, scenes=[dict(nodes=[0])], nodes=[dict(mesh=0)],
                meshes=[dict(primitives=[dict(attributes=dict(POSITION=0), indices=1)])],
                accessors=[dict(bufferView=0, count=side**2, type='VEC3', componentType=5126,
@@ -38,6 +44,57 @@ def grid(path, side):
     path.write_bytes(struct.pack('<4sIII4s', b'glTF', 2, 28+len(meta)+len(binary), len(meta), b'JSON')
                      + meta + struct.pack('<I4s', len(binary), b'BIN\0') + binary)
     return path
+
+
+def render(build, asset, image, layers, env):
+    output = subprocess.check_output([build / 'alloy3d_model_bench', build / 'shaders/shaders.metallib',
+                                      asset, image, *([str(layers)] if layers else [])], env=env)
+    return json.loads(output), image.read_bytes()
+
+
+def pixel_diff(a, b):
+    if len(a) != len(b) or not a or len(a) % 4:
+        raise RuntimeError('invalid comparison image')
+    if a == b:
+        return 0, 0
+    changed = peak = 0
+    for i in range(0, len(a), 4):
+        if a[i:i+4] != b[i:i+4]:
+            changed += 1
+            peak = max(peak, *(abs(a[j] - b[j]) for j in range(i, i+4)))
+    return changed, peak
+
+
+def compare_vertices(build, src, folder, repeat, layers):
+    variants = [('standard', []), ('shared', ['--share-vertices']),
+                ('ordered', ['--share-vertices', '--optimize-vertex-cache'])]
+    env = os.environ.copy()
+    env.pop('ALLOY3D_MODEL_CACHE_DIR', None)
+    images = {}
+    differences = {}
+    for run in range(repeat):
+        # Alternate execution order but always report differences in conversion order.
+        rows = {}
+        for mode, flags in variants[::1 if run % 2 == 0 else -1]:
+            packed = folder / (mode + '.a3m')
+            start = time.perf_counter()
+            subprocess.run([build / 'alloy3d-convert', *flags, src, packed], env=env,
+                           check=True, stdout=subprocess.DEVNULL)
+            elapsed = (time.perf_counter() - start) * 1000
+            result, pixels = render(build, packed, folder / 'frame.bgra', layers, env)
+            if images.setdefault(mode, pixels) != pixels:
+                raise RuntimeError(f'{src}: unstable pixels for {mode} at run {run}')
+            rows[mode] = dict(model=src.name, run=run, mode=mode, file_bytes=packed.stat().st_size,
+                              convert_ms=elapsed, **result)
+        previous = 'standard'
+        for mode, _ in variants:
+            if run == 0:
+                differences[mode] = (pixel_diff(images['standard'], images[mode]),
+                                     pixel_diff(images[previous], images[mode]))
+            total, step = differences[mode]
+            yield dict(**rows[mode], changed_pixels=total[0], max_delta=total[1],
+                       step_changed_pixels=step[0], step_max_delta=step[1])
+            previous = mode
 
 
 def compare(build, src, folder, repeat, save, check, layers):
@@ -58,12 +115,9 @@ def compare(build, src, folder, repeat, save, check, layers):
                 env['ALLOY3D_MODEL_CACHE_DIR'] = str(cache)
             asset = packed if mode == 'a3m' else src
             image = folder / 'frame.bgra'
-            output = subprocess.check_output([build / 'alloy3d_model_bench', build / 'shaders/shaders.metallib',
-                                              asset, image, *([str(layers)] if layers else [])], env=env)
-            result = json.loads(output)
+            result, pixels = render(build, asset, image, layers, env)
             if bool(result['cache_hit']) != (mode == 'cached'):
                 raise RuntimeError(f'{src}: unexpected cache status for {mode}')
-            pixels = image.read_bytes()
             if reference is None:
                 reference = pixels
                 if save:
@@ -83,6 +137,8 @@ def main():
     parser.add_argument('--repeat', type=int, default=1)
     parser.add_argument('--layers', type=int, help='overlapping instances, three frames in flight (1-256)')
     group = parser.add_mutually_exclusive_group()
+    group.add_argument('--compare-vertices', action='store_true',
+                       help='measure optional A3M vertex processing and report pixel differences')
     group.add_argument('--save-reference', type=Path, help='write one new BGRA image per input')
     group.add_argument('--check-reference', type=Path, help='compare all paths against a previous build')
     args = parser.parse_args()
@@ -98,12 +154,18 @@ def main():
                                  ROOT / 'assets/samples/forest/leaves.glb',
                                  ROOT / 'assets/samples/forest/ground.glb',
                                  grid(root / 'grid256.glb', 256), grid(root / 'grid257.glb', 257)]
+        if args.compare_vertices and not args.models:
+            models.append(grid(root / 'shuffled.glb', 256, shuffle=True))
         writer = None
         for i, src in enumerate(models):
             folder = root / str(i)
             folder.mkdir()
-            for row in compare(args.build.resolve(), src.resolve(), folder, args.repeat,
-                               args.save_reference, args.check_reference, args.layers):
+            inputs = args.build.resolve(), src.resolve(), folder, args.repeat
+            if args.compare_vertices:
+                rows = compare_vertices(*inputs, args.layers)
+            else:
+                rows = compare(*inputs, args.save_reference, args.check_reference, args.layers)
+            for row in rows:
                 if writer is None:
                     writer = csv.DictWriter(sys.stdout, fieldnames=list(row))
                     writer.writeheader()

@@ -38,6 +38,22 @@ python3 samples/model_bench/run.py build/a3m-release assets/samples/forest/rock.
 
 `triangles` は1モデルの三角形数、`submitted_triangles` は配置数を掛けた値で、画面に残る数ではない。大規模モデルではまず少ない層数から試す。半透明パーツは通常の描画と同じく個別に並べ替える。
 
+## 配布用A3Mの頂点処理を比較する
+
+```sh
+python3 samples/model_bench/run.py build/a3m-release --compare-vertices --layers 6 --repeat 6 > build/vertex-order.csv
+python3 samples/model_bench/run.py build/a3m-release assets/samples/forest/ground.glb \
+  assets/samples/forest/leaves.glb assets/samples/forest/crown.glb \
+  --compare-vertices --layers 6 --repeat 6 > build/forest-order.csv
+```
+
+このモードでは通常の4経路比較に代えて、[変換時の任意設定](../../docs/a3m-ja.md)を比較する。入力を省略すると通常の5モデルに加え、格子256の三角形を固定の乱数種17で並べ替えた負荷試験も行う。試行ごとに実行順を反転する。
+
+- `standard` は通常変換、`shared` は `--share-vertices`、`ordered` はさらに `--optimize-vertex-cache` を指定する。指定しても条件を満たさないパーツの順序は変わらない。
+- `convert_ms` は変換ツールの起動からファイル出力と終了まで。読み込みの `load_ms` と描画の `gpu_median_ms` には含めない。
+- `changed_pixels` と `max_delta` は通常変換に対する差のある画素数とBGRA各成分の最大絶対差（0〜255）。`step_changed_pixels` と `step_max_delta` は直前の方式との比較で、`ordered` の行では並べ替えだけの影響を示す。
+- 方式間の画素差を測るモードなので、差自体では失敗しない。同一方式の試行間で画像が変わった場合は失敗する。`--save-reference`、`--check-reference` との併用は不可。通常の4経路比較では引き続き完全一致が必要。
+
 ## GPUデータ変更前後の比較
 
 ```sh
