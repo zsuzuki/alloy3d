@@ -75,8 +75,13 @@ with tempfile.TemporaryDirectory() as tmp:
     for key in ('x', 'loaded', 'placement_hash', 'pixel_hash'):
         assert len({row[key] for row in a}) > 1, key
     for i, row in enumerate(run(root / 'timing', 2, False)):
-        assert all(v == a[i][k] for k, v in row.items() if not k.endswith('_hash'))
+        assert not row['far_parts'] and not row['far_triangles']
+        assert all(v == a[i][k] for k, v in row.items()
+                   if not k.endswith('_hash') and k not in ('far_parts', 'far_triangles'))
 
+    assert all(row['far_grid'] == '1' and int(row['far_triangles']) > int(row['far_parts']) > 0
+               and int(row['far_resource_bytes']) > 0 and row['far_placement_bytes'] == '0'
+               for row in a)
     lod = ['--tree-lod', '.14']
     fade = lod + ['--tree-band', '.1']
     hard = run(root / 'hard', 8, True, extra=lod)

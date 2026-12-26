@@ -169,7 +169,7 @@ int main(int argc, char **argv)
         Check(argc >= 6 && std::string_view(argv[4]) == "--replay",
               "usage: open_world_probe shaders assets output-prefix [--replay frames [--verify] "
               "[--passes] [--tree-lod height] [--tree-band fraction] [--tree-shadow metres] "
-              "[--fovy radians] [--capture-frame index]]");
+              "[--fovy radians] [--far-dir directory] [--capture-frame index]]");
         std::unordered_set<std::string_view> flags;
         for (int arg = 6; arg < argc; ++arg)
         {
@@ -187,6 +187,11 @@ int main(int argc, char **argv)
             options.trees.shadowDistance = open_world::LodNumber(argv[++arg]);
           else if (flag == "--fovy" && arg + 1 < argc)
             options.fovy = open_world::LodNumber(argv[++arg]);
+          else if (flag == "--far-dir" && arg + 1 < argc)
+          {
+            options.farRoot = argv[++arg];
+            Check(!options.farRoot.empty(), "empty far directory");
+          }
           else if (flag == "--capture-frame" && arg + 1 < argc)
           {
             const auto value  = std::string_view(argv[++arg]);

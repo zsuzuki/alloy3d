@@ -83,12 +83,66 @@ static void CheckGrass(const open_world::World<int> &world, simd_float3 eye)
   check(origin, 2209, true);
 }
 
+// Look straight down on all cells, including while the streamed terrain
+// has not arrived. Every cell must choose exactly one representation.
+static void CheckFarHandoff(const std::filesystem::path &root)
+{
+  using namespace open_world;
+  auto load = [](const std::filesystem::path &path)
+  {
+    auto name = path.stem().string();
+    if (name.empty() || name[0] < '0' || name[0] > '9')
+      return std::make_shared<int>(0);
+    const int key = std::stoi(name) + 1;
+    return std::make_shared<int>(name.ends_with("_far") ? -key : key);
+  };
+  World<int> world(root, load);
+  alloy3d::CameraData camera;
+  camera.buildOrthographic(5500, 1, 1, 3000);
+  camera.buildModelView({2500, 1500, 2500}, {2500, 0, 2500}, {0, 0, -1});
+  auto inspect = [&]
+  {
+    std::array<int, Count> selected{};
+    world.Draw(camera,
+               [&](const auto &model, auto, auto, auto)
+               {
+                 if (!*model)
+                   return;
+                 int &cell = selected.at(std::abs(*model) - 1);
+                 Check(!cell, "duplicate far and detail submissions");
+                 cell = *model;
+               });
+    Check(std::none_of(selected.begin(), selected.end(), [](int n) { return n == 0; }),
+          "hole in far coverage");
+    return selected;
+  };
+  inspect();
+  Check(world.frame.farCells == Count, "cold start needs complete far coverage");
+  for (float x : {2950.f, 2949.f, 2950.f, 400.f, 2949.f})
+  {
+    const simd_float3 eye{x, 100, 2600};
+    world.Update(eye, .1f);
+    inspect();
+    for (int i = 0; world.Stats().pending && i < 500; ++i)
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      world.Update(eye, 0);
+      inspect();
+    }
+    Check(!world.Stats().failed && !world.Stats().pending, "far handoff timeout");
+    auto selected = inspect();
+    for (unsigned key = 0; key < Count; ++key)
+      Check((selected[key] > 0) == (Distance(key, eye) < 450), "incorrect far switch");
+  }
+}
+
 int main(int argc, char **argv)
 {
   try
   {
     Check(argc == 2, "usage: navigation assets");
     CheckTreeLod();
+    CheckFarHandoff(argv[1]);
     open_world::World<int> world(argv[1],
                                  [](const auto &p)
                                  {

@@ -168,6 +168,19 @@ def add_house_proxy(m,row):
         tile=min(3,int(uv[0]*4))+4*min(1,int(uv[1]*2));m.c.append((*colors[tile],1));m.uv.append((0,0))
 
 
+def far_object(row):
+    kind, x, _, z, _, _ = row
+    return kind in (2, 3) or (kind < 2 and (int(x) + int(z)) % 3 != 0)
+
+
+def add_far_object(proxy, leaves, row):
+    kind, x, y, z, _, scale = row
+    if kind in (2, 3):
+        add_house_proxy(proxy, row)
+    else:
+        proxy_tree(proxy, leaves, x, y, z, scale, kind == 1)
+
+
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('output',type=Path);args=parser.parse_args();out=args.output;out.mkdir(parents=True,exist_ok=True)
     for name in (ATLAS,FOLIAGE,MEADOW):shutil.copyfile(ROOT/name,out/name)
@@ -193,9 +206,8 @@ def main():
             save(out/f'{key}.glb',[(ground,ATLAS,False),(meadow,MEADOW,False)])
             proxy=terrain(cx,cz,8,heights,zones)[0];leaves=Mesh()
             for row in rows:
-                kind,x,y,z,angle,s=row
-                if kind in (2,3):add_house_proxy(proxy,row)
-                elif kind<2 and (int(x)+int(z))%3!=0:proxy_tree(proxy,leaves,x,y,z,s,kind==1)
+                if far_object(row):
+                    add_far_object(proxy,leaves,row)
             save(out/f'{key}_far.glb',[(proxy,None,False),(leaves,FOLIAGE,True)])
         print(f'Terrain row {cz+1}/{CELLS}',flush=True)
     structures=Mesh()

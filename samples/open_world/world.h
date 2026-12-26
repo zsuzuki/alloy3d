@@ -76,7 +76,7 @@ public:
   Landscape                 landscape;
   struct FrameStats
   {
-    size_t detailCells = 0, farCells = 0, placements = 0;
+    size_t detailCells = 0, farCells = 0, placements = 0, farInstances = 0;
     // Submitted candidates before the renderer's per-part frustum tests.
     size_t treeNear = 0, treeFar = 0, treeBlend = 0, shadowNear = 0, shadowFar = 0;
   } frame;
@@ -98,10 +98,20 @@ private:
   bool                                                        first_          = true;
   float                                                       schedulingTime_ = 0;
   std::vector<unsigned>                                       desired_;
-  std::shared_ptr<Chunk>                                      LoadChunk(unsigned key)
+  // Optional replay reference: same far population as the baked proxies,
+  // but submitted as individual low models. Never used for collisions or shadows.
+  struct FarInstances
+  {
+    std::array<std::shared_ptr<Chunk>, Count>              cells;
+    std::array<std::vector<alloy3d::ModelInstance>, Kinds> batches;
+  };
+  std::unique_ptr<FarInstances> farInstances_;
+  unsigned                      farGrid_ = 1;
+
+  static std::shared_ptr<Chunk> ReadPlacements(const std::filesystem::path &root, unsigned key)
   {
     auto          result = std::make_shared<Chunk>();
-    std::ifstream file(root_ / (std::to_string(key) + ".cell"));
+    std::ifstream file(root / (std::to_string(key) + ".cell"));
     std::string   version;
     size_t        count = 0;
     if (!(file >> version >> count) || version != "ALLOY3D_CELL_V2" || count > 4096)
@@ -126,6 +136,11 @@ private:
       result->hasBuildings |= p.kind == 2 || p.kind == 3;
       result->buckets[bz * 4 + bx].push_back(p);
     }
+    return result;
+  }
+  std::shared_ptr<Chunk> LoadChunk(unsigned key)
+  {
+    auto result     = ReadPlacements(root_, key);
     result->terrain = load_(root_ / (std::to_string(key) + ".glb"));
     if (!result->terrain)
       throw std::runtime_error("missing terrain " + std::to_string(key));
@@ -168,7 +183,7 @@ private:
   }
 
 public:
-  World(std::filesystem::path root, Load load)
+  World(std::filesystem::path root, Load load, std::filesystem::path farRoot = {})
       : landscape(root), root_(std::move(root)), load_(std::move(load))
   {
     std::ifstream file(root_ / "world.txt");
@@ -195,14 +210,47 @@ public:
     paths_      = load_(root_ / "paths.glb");
     if (!grass_ || !river_ || !structures_ || !paths_)
       throw std::runtime_error("missing landscape assets");
+    size_t expected = 0, objects = 0;
+    if (farRoot.empty())
+      farRoot = root_;
+    else
+    {
+      std::ifstream manifest(farRoot / "hlod.txt");
+      if (!(manifest >> version >> farGrid_ >> expected) || version != "ALLOY3D_HLOD_V1" ||
+          (farGrid_ != 0 && farGrid_ != 1 && farGrid_ != 2 && farGrid_ != 4))
+        throw std::runtime_error("invalid HLOD manifest");
+      if (!farGrid_)
+        farInstances_ = std::make_unique<FarInstances>();
+    }
     for (unsigned i = 0; i < Count; ++i)
-      far_[i] = load_(root_ / (std::to_string(i) + "_far.glb"));
+    {
+      far_[i] = load_(farRoot / (std::to_string(i) + "_far.glb"));
+      if (farInstances_)
+      {
+        auto cell = ReadPlacements(farRoot, i);
+        for (const auto &bucket : cell->buckets)
+          objects += bucket.size();
+        farInstances_->cells[i] = std::move(cell);
+      }
+    }
+    if (farInstances_ && objects != expected)
+      throw std::runtime_error("incomplete HLOD placements");
     if (std::any_of(shared_.begin(), shared_.end(), [](const auto &p) { return !p; }) ||
         std::any_of(far_.begin(), far_.end(), [](const auto &p) { return !p; }))
       throw std::runtime_error("missing shared/far world assets");
     stream_ = std::make_unique<Stream>([this](unsigned key) { return LoadChunk(key); }, 4);
   }
   ~World() { stream_.reset(); }
+  unsigned FarGrid() const { return farGrid_; }
+  size_t   FarPlacementBytes() const
+  {
+    if (!farInstances_)
+      return 0;
+    size_t bytes = sizeof(FarInstances);
+    for (const auto &cell : farInstances_->cells)
+      bytes += cell->Bytes();
+    return bytes;
+  }
 
   void SetTreeLod(TreeLodSettings settings)
   {
@@ -271,6 +319,9 @@ public:
     frame = {};
     for (auto &batch : batches_)
       batch.clear();
+    if (farInstances_)
+      for (auto &batch : farInstances_->batches)
+        batch.clear();
     const alloy3d::Frustum3D     frustum(camera);
     static constexpr alloy3d::ModelInstance identity{};
     for (unsigned key = 0; key < Count; ++key)
@@ -290,7 +341,7 @@ public:
         else
           ++frame.farCells;
       }
-      if (!detailed)
+      if (!detailed && (!farInstances_ || !visible))
         continue;
       for (unsigned b = 0; b < 16; ++b)
       {
@@ -302,7 +353,17 @@ public:
         // Bounds include maximum crown overhang. Shadow-only buckets remain submitted.
         box.min -= simd_float3{12, 0, 12};
         box.max += simd_float3{12, 0, 12};
-        const bool  show   = visible && frustum.intersects(box);
+        const bool show = visible && frustum.intersects(box);
+        if (!detailed)
+        {
+          if (show)
+            for (const auto &p : farInstances_->cells[key]->buckets[b])
+            {
+              farInstances_->batches[p.kind].push_back(p.instance);
+              ++frame.farInstances;
+            }
+          continue;
+        }
         const float dx     = std::max({box.min.x - eye_.x, 0.f, eye_.x - box.max.x});
         const float dz     = std::max({box.min.z - eye_.z, 0.f, eye_.z - box.max.z});
         const bool  shadow = std::hypot(dx, dz) < 180;
@@ -336,6 +397,16 @@ public:
                std::span<const alloy3d::ModelInstance>(batches_[i]),
                alloy3d::ModelVisibility3D{i / Assets != 2, i / Assets != 1},
                i % Kinds < 2 ? Vegetation : Solid);
+    if (farInstances_)
+      for (unsigned kind = 0; kind < Kinds; ++kind)
+      {
+        const auto &batch = farInstances_->batches[kind];
+        if (!batch.empty())
+          submit(shared_[Kinds + kind],
+                 std::span(batch),
+                 alloy3d::ModelVisibility3D{true, false},
+                 Solid);
+      }
     submit(paths_, std::span(&identity, 1), alloy3d::ModelVisibility3D{true, false}, Solid);
     submit(structures_, std::span(&identity, 1), alloy3d::ModelVisibility3D{true, true}, Solid);
     submit(river_, std::span(&identity, 1), alloy3d::ModelVisibility3D{true, false}, Water);

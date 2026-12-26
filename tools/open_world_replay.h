@@ -6,6 +6,7 @@
 #include <iomanip>
 #include <optional>
 #include <thread>
+#include <unordered_set>
 
 namespace open_world
 {
@@ -14,6 +15,7 @@ struct ReplayAsset
 {
   std::string name;
   MetalModel *model;
+  bool        farCell = name.ends_with("_far.glb");
   ReplayAsset(Harness &h, const std::filesystem::path &path)
       : name(path.filename().string()), model(h.Load(path))
   {
@@ -29,6 +31,7 @@ struct ReplayOptions
   TreeLodSettings         trees;
   float                   fovy = .95f;
   std::optional<unsigned> captureFrame;
+  std::filesystem::path   farRoot;
 };
 
 inline void Replay(Harness &h, const char *root, const char *prefix, unsigned frames, bool verify,
@@ -45,7 +48,9 @@ inline void Replay(Harness &h, const char *root, const char *prefix, unsigned fr
       << "frame,seconds,x,y,z,yaw,resident,loaded,evicted,detail_cells,far_cells,placements,"
          "instances,shadow_only,draws,shadow_draws,update_ms,settle_ms,gather_ms,submit_ms,"
          "encode_ms,gpu_ms,placement_hash,pixel_hash,tree_height,tree_band,tree_shadow_m,fovy,"
-         "tree_near,tree_far,tree_blend,tree_shadow_near,tree_shadow_far\n";
+         "tree_near,tree_far,tree_blend,tree_shadow_near,tree_shadow_far,"
+         "far_grid,far_instances,far_parts,far_triangles,far_resource_bytes,far_placement_bytes,"
+         "instance_bytes\n";
   using Timings = alloy3d::metal::PassTimings;
   std::unique_ptr<Timings> timings[3];
   std::ofstream            intervals;
@@ -57,15 +62,26 @@ inline void Replay(Harness &h, const char *root, const char *prefix, unsigned fr
     for (auto &slot : timings)
       slot = std::make_unique<Timings>(h.device);
   }
-  Scene world(root,
-              [&](const auto &path)
-              {
-                @autoreleasepool
-                {
-                  return std::make_shared<ReplayAsset>(h, path);
-                }
-              });
+  Scene world(
+      root,
+      [&](const auto &path)
+      {
+        @autoreleasepool
+        {
+          return std::make_shared<ReplayAsset>(h, path);
+        }
+      },
+      options.farRoot);
   world.SetTreeLod(options.trees);
+  size_t                     farBytes       = 0;
+  const auto                 placementBytes = world.FarPlacementBytes();
+  std::unordered_set<void *> seen;
+  for (const auto &asset : world.Models())
+    if (asset->farCell)
+      for (ModelPart *part in asset->model.parts)
+        for (auto resource : [part resourceFootprints])
+          if (seen.insert(resource.identity).second)
+            farBytes += resource.bytes;
   struct Batch
   {
     const ReplayAsset                      *asset;
@@ -81,12 +97,13 @@ inline void Replay(Harness &h, const char *root, const char *prefix, unsigned fr
     Scene::Stream::Statistics stream;
     Scene::FrameStats         scene;
     size_t                    instances, shadowOnly, draws, shadows;
+    size_t                    farParts, farTriangles, instanceBytes;
     double                    update, settle, gather, submit, encode;
     uint64_t                  placements;
   } samples[3]{};
   constexpr uint64_t seed = 14695981039346656037ULL;
   auto mix     = [](uint64_t &hash, uint32_t value) { hash = (hash ^ value) * 1099511628211ULL; };
-  auto               collect = [&](unsigned frame)
+  auto collect = [&](unsigned frame)
   {
     const auto  slot = frame % 3;
     const auto &s    = samples[slot];
@@ -121,8 +138,8 @@ inline void Replay(Harness &h, const char *root, const char *prefix, unsigned fr
     csv << ',';
     if (verify)
     {
-      uint64_t pixels = seed;
-      const auto image = h.Read(slot);
+      uint64_t   pixels = seed;
+      const auto image  = h.Read(slot);
       for (auto pixel : image)
         mix(pixels, pixel);
       if (options.captureFrame == frame)
@@ -141,7 +158,12 @@ inline void Replay(Harness &h, const char *root, const char *prefix, unsigned fr
     csv << ',' << options.trees.height << ',' << options.trees.band << ','
         << options.trees.shadowDistance << ',' << options.fovy << ',' << s.scene.treeNear << ','
         << s.scene.treeFar << ',' << s.scene.treeBlend << ',' << s.scene.shadowNear << ','
-        << s.scene.shadowFar << '\n';
+        << s.scene.shadowFar << ',' << world.FarGrid() << ',' << s.scene.farInstances << ',';
+    if (verify)
+      csv << s.farParts << ',' << s.farTriangles;
+    else
+      csv << ',';
+    csv << ',' << farBytes << ',' << placementBytes << ',' << s.instanceBytes << '\n';
   };
   for (unsigned frame = 0; frame < frames; ++frame)
     @autoreleasepool
@@ -206,14 +228,25 @@ inline void Replay(Harness &h, const char *root, const char *prefix, unsigned fr
       h.Encode(slot, camera, {}, timings[slot].get());
       s.encode = ms(Clock::now() - encode);
       [h.commands[slot] commit];
-      s.gather     = ms(submit - gather);
-      s.submit     = ms(encode - submit);
-      s.scene      = world.frame;
-      s.draws      = [h.draw modelDrawCallCount];
-      s.shadows    = [h.draw shadowDrawCallCount];
-      s.placements = seed;
+      s.gather        = ms(submit - gather);
+      s.submit        = ms(encode - submit);
+      s.scene         = world.frame;
+      s.draws         = [h.draw modelDrawCallCount];
+      s.shadows       = [h.draw shadowDrawCallCount];
+      s.placements    = seed;
+      s.instanceBytes = [h.draw memoryStats].instanceBufferBytes;
+      // Far cells are untransformed, static and never cast shadows. Count
+      // their submitted geometry after the same per-part frustum test.
+      const alloy3d::Frustum3D frustum(camera);
       for (const auto &b : batches)
       {
+        if (verify && b.asset->farCell)
+          for (ModelPart *part in b.asset->model.parts)
+            if (frustum.intersects(part.renderBounds))
+            {
+              ++s.farParts;
+              s.farTriangles += part.indexCount / 3;
+            }
         s.instances += b.instances.size();
         if (!b.visibility.visible && b.visibility.castShadow)
           s.shadowOnly += b.instances.size();

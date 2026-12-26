@@ -396,6 +396,10 @@ add_test(NAME open_world_replay COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_S
   $<TARGET_FILE:alloy3d_open_world_probe> ${CMAKE_BINARY_DIR}/shaders/shaders.metallib ${OPEN_WORLD_ASSETS})
 set_tests_properties(open_world_replay PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77 TIMEOUT 120)
 
+add_test(NAME open_world_hlod COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/hlod_regression.py"
+  $<TARGET_FILE:alloy3d_open_world_probe> ${CMAKE_BINARY_DIR}/shaders/shaders.metallib ${OPEN_WORLD_ASSETS})
+set_tests_properties(open_world_hlod PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77 TIMEOUT 180)
+
 add_test(NAME model_loader_lifetime COMMAND alloy3d_renderer_lifecycle 3
   ${CMAKE_SOURCE_DIR}/assets/tests/materials/mask_checker.glb)
 set_tests_properties(model_loader_lifetime PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77)
