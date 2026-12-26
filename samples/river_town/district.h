@@ -24,7 +24,7 @@ inline std::vector<WalkPoint> DistrictWalk(float duration, unsigned hz, unsigned
   const auto             visits = ShopWalk(duration, hz, true, true);
   std::vector<WalkPoint> path;
   constexpr simd_float3  eye{-237, 180, 145}, target{0, 0, -DistrictPitch / 2};
-  path.push_back({0, eye, target, -1});
+  path.push_back({0, eye, target, -1, VisitArea::Flight});
   auto fly = [&](simd_float3 to, simd_float3 look, float seconds, size_t cell, unsigned lap)
   {
     const auto a = path.back();
@@ -36,7 +36,7 @@ inline std::vector<WalkPoint> DistrictWalk(float duration, unsigned hz, unsigned
                       i == n ? to : a.eye + (to - a.eye) * t,
                       i == n ? look : a.target + (look - a.target) * t,
                       -1,
-                      VisitArea::Street,
+                      VisitArea::Flight,
                       lap,
                       1,
                       cell});

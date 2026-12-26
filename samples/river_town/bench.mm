@@ -14,6 +14,7 @@
 #include <map>
 #include <numbers>
 #include <optional>
+#include <sys/resource.h>
 #include <thread>
 
 namespace
@@ -1380,7 +1381,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     size_t                          draws, shadows, shadowBytes;
     bool                            reused;
     float                           height;
-    double                          update, submit, encode;
+    double                          update, submit, encode, cpu;
   } samples[3]{};
   DelayedParts delayed;
   IntegrationBudget budget;
@@ -1411,7 +1412,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
   if (run.grid)
     std::cout << ",blocks,asset_sets,hlod_mask";
   if (run.district)
-    std::cout << ",visit_cell,placements";
+    std::cout << ",visit_cell,placements,cpu_ms,gpu_interval_ms,peak_rss_bytes";
   if (run.pace)
     std::cout << ",pace_hz";
   if (run.adaptive)
@@ -1421,6 +1422,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
   if (run.loadStats || run.stream)
     std::cout << ",init_ms,first_frame_ms,commit_interval_ms";
   std::cout << '\n';
+  double previousEnd = 0;
   auto collect = [&](size_t i)
   {
     const size_t slot = i % 3;
@@ -1459,7 +1461,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     if (run.visit)
     {
       constexpr const char *areas[]   = {"street", "entrance", "inside", "exit", "bank",
-                                         "approach", "overview"};
+                                         "approach", "overview", "flight"};
       constexpr const char *actions[] = {"advance", "wait", "blocked"};
       std::cout << ',' << point.visit << ',' << areas[size_t(point.area)] << ','
                 << actions[size_t(s.passage)] << ',' << s.targetOpen;
@@ -1500,7 +1502,21 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       std::cout << ',' << run.cells() << ',' << (run.separate ? run.cells() : 1) << ','
                 << s.grouped;
     if (run.district)
-      std::cout << ',' << point.cell << ',' << base.size();
+    {
+      std::cout << ',' << point.cell << ',' << base.size() << ',' << s.cpu << ',';
+      // The queue is ordered. Only subtract adjacent valid Metal timestamps.
+      const double end = cmd.GPUEndTime;
+      if (previousEnd > 0 && end >= previousEnd)
+        std::cout << 1000 * (end - previousEnd);
+      previousEnd = end;
+      std::cout << ',';
+      if (s.point + 1 == path.size() && s.passage == Passage::Advance)
+      {
+        rusage usage{};
+        if (getrusage(RUSAGE_SELF, &usage) == 0)
+          std::cout << usage.ru_maxrss;
+      }
+    }
     if (run.pace)
       std::cout << ',' << run.hz;
     if (run.adaptive)
@@ -1540,6 +1556,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
         std::this_thread::sleep_until(scheduled);
         frameStart = std::max(frameStart, scheduled);
       }
+      const auto cpuStart = run.district ? Clock::now() : Clock::time_point{};
       h.Begin(slot);
       auto       camera   = MakeCamera(p.eye, p.target, run.district ? 1600 : run.grid ? 650 : 350);
       const auto start    = Clock::now();
@@ -1640,6 +1657,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       if (run.stream || run.loadStats)
       {
         const auto committed = Clock::now();
+        if (run.district)
+          s.cpu = ms(committed - cpuStart);
         if (run.adaptive)
           budget.record(ms(committed - start),
                         s.streamMs,

@@ -401,6 +401,8 @@ if(ALLOY3D_BUILD_MODEL_BENCH)
     $<TARGET_FILE:alloy3d_town_bench> ${CMAKE_BINARY_DIR}/shaders/shaders.metallib
     ${CMAKE_SOURCE_DIR}/assets/tests/materials/unlit.glb)
   set_tests_properties(town_bench PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77 TIMEOUT 90)
+  add_test(NAME town_district_report COMMAND ${Python3_EXECUTABLE} -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/town_district_report.py" "${CMAKE_CURRENT_SOURCE_DIR}/../samples/river_town")
   set(ALLOY3D_TOWN_BUILD_DIR "" CACHE PATH "Optional external river town build with assets and building-lod")
   if(ALLOY3D_TOWN_BUILD_DIR)
     add_test(NAME town_building_replay COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/town_building_replay.py"

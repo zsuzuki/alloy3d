@@ -19,7 +19,8 @@ enum class VisitArea
   Exit,
   Bank,
   Approach,
-  Overview
+  Overview,
+  Flight
 };
 inline bool NeedsInterior(VisitArea area)
 {
