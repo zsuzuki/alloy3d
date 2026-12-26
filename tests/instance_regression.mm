@@ -456,6 +456,52 @@ static void TestWorldInstances(Harness &h, const std::filesystem::path &root)
   Check(stats.gpuCulling && stats.indirectDraws == 4 &&
             [h.draw verifyInstanceCulling:stats.cullingPage] > 0,
         "missing boundary contact");
+  // One visible tree at the end of a second batch. Compare exact equality,
+  // both adjacent floats, a tilted tree and fallback without culling.
+  auto                  low = h.Load(root / "normals.glb");
+  std::vector<Instance> trees(4099);
+  for (auto &tree : trees)
+    tree.position.x = 20;
+  trees.back().position = {};
+  alloy3d::Bounds3D bounds;
+  Check([model getBounds:&bounds], "missing detailed bounds");
+  const float threshold = (bounds.max.y - bounds.min.y) * .5f;
+  auto        render    = [&](float size, bool detailed, bool paired)
+  {
+    const auto pixels = h.Run(reversed,
+                              [&]
+                              {
+                                [h.draw drawModelInstances:model
+                                                 instances:std::span(trees).first(128)];
+                                [h.draw drawModelInstances:model
+                                                 instances:std::span(trees).subspan(128)
+                                                   treeLow:low
+                                                 threshold:size];
+                              });
+    const auto state  = [h.draw instanceReuse];
+    Check(state.gpuCulling && state.indirectDraws == (paired ? 5 : 4) &&
+              [h.draw verifyInstanceCulling:state.cullingPage] == (detailed ? 2 : 1),
+          "incorrect tree threshold, fallback or batch offset");
+    return pixels;
+  };
+  auto detailed = render(threshold, true, true);
+  Check(render(std::nextafter(threshold, 0.f), true, true) == detailed, "unstable near tree");
+  Check(render(std::nextafter(threshold, INFINITY), false, true) != detailed, "missing low tree");
+  trees.back().rotation.x = .1f;
+  render(threshold * 2, true, false);
+  trees.back().rotation.x = 0;
+  [h.draw setFrustumCulling:false];
+  Check(h.Run(reversed,
+              [&]
+              {
+                [h.draw drawModelInstances:model
+                                 instances:trees
+                                   treeLow:low
+                                 threshold:threshold * 2];
+              }) == detailed &&
+            ![h.draw instanceReuse].worldSpace,
+        "tree fallback did not use high only");
+  [low release];
   [h.draw releaseUnusedMemory];
   for (int frame = 0; frame < 3; ++frame)
     h.Run(view, [] {});

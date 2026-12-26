@@ -110,8 +110,35 @@ id<MTLFunction> NewModelFragment(id<MTLLibrary> library, bool coverage, NSError 
   return function;
 }
 
+struct TreeLevels
+{
+  MetalModel *low;
+  simd_float3 metric;
+  TreeLevels(MetalModel *model, simd_float3 size) : low([model retain]), metric(size) {}
+  TreeLevels(const TreeLevels &)            = delete;
+  TreeLevels &operator=(const TreeLevels &) = delete;
+  ~TreeLevels() { [low release]; }
+};
+
 struct DrawModel3D
 {
+  std::unique_ptr<TreeLevels> trees;
+  // Compute jobs and indirect commands must visit the exact same parts in order.
+  template <class Visit> bool visitWorldParts(Visit visit) const
+  {
+    auto lod = trees ? trees->metric : simd_float3{};
+    for (ModelPart *part in model.parts)
+      if (!visit(part, lod))
+        return false;
+    if (trees)
+    {
+      lod.z = -lod.z;
+      for (ModelPart *part in trees->low.parts)
+        if (!visit(part, lod))
+          return false;
+    }
+    return true;
+  }
   MetalModel                       *model;
   simd_float3                       position;
   simd_float3                       rotation;
@@ -153,16 +180,16 @@ struct DrawModel3D
   DrawModel3D(const DrawModel3D &)            = delete;
   DrawModel3D &operator=(const DrawModel3D &) = delete;
   DrawModel3D(DrawModel3D &&other) noexcept
-      : model(std::exchange(other.model, nil)), position(other.position), rotation(other.rotation),
-        scale(other.scale), color(other.color), shader(std::move(other.shader)),
-        parameters(other.parameters), highlight(other.highlight),
+      : trees(std::move(other.trees)), model(std::exchange(other.model, nil)),
+        position(other.position), rotation(other.rotation), scale(other.scale), color(other.color),
+        shader(std::move(other.shader)), parameters(other.parameters), highlight(other.highlight),
         textureTransform(other.textureTransform), maxAnisotropy(other.maxAnisotropy),
         alphaToCoverage(other.alphaToCoverage), fullInstanceCoverage(other.fullInstanceCoverage),
         autoBatch(other.autoBatch), instanceParity(other.instanceParity),
-        normalStrength(other.normalStrength),
-        materialDetail(other.materialDetail), transmission(other.transmission),
-        coverage(other.coverage), wind(other.wind), visibility(other.visibility),
-        softDistance(other.softDistance), sunlightReceiver(other.sunlightReceiver), screenSpace(other.screenSpace),
+        normalStrength(other.normalStrength), materialDetail(other.materialDetail),
+        transmission(other.transmission), coverage(other.coverage), wind(other.wind),
+        visibility(other.visibility), softDistance(other.softDistance),
+        sunlightReceiver(other.sunlightReceiver), screenSpace(other.screenSpace),
         instanceOffset(other.instanceOffset), instanceCount(other.instanceCount)
   {
   }
@@ -558,6 +585,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   alloy3d::metal::VertexBuffer<ModelInstanceUniforms> instanceBuffers_[3];
   alloy3d::metal::VertexBuffer<uint32_t>              visibleIDs_[3];
   id<MTLRenderPipelineState>                          worldInstancePipeline_;
+  id<MTLRenderPipelineState>                          worldMaskPipeline_;
   bool                                               indirectWorldInstances_;
   std::unique_ptr<alloy3d::metal::InstanceCulling>     instanceCuller_;
   alloy3d::metal::VertexBuffer<MTLDrawIndexedPrimitivesIndirectArguments> indirectArgs_[3];
@@ -1059,6 +1087,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
     [shadowPipelines_[i] release];
   }
   [opaqueInstanceShadow_ release];
+  [worldMaskPipeline_ release];
   [worldInstancePipeline_ release];
   [fontRender_ release];
   [textTextureCache_ release];
@@ -1945,6 +1974,8 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
     return false;
   instanceCuller_.reset();
   [worldInstancePipeline_ release];
+  [worldMaskPipeline_ release];
+  worldMaskPipeline_      = nil;
   worldInstancePipeline_  = nil;
   indirectWorldInstances_ = indirect;
   if (!library)
@@ -1960,7 +1991,18 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   desc.depthAttachmentPixelFormat = desc.stencilAttachmentPixelFormat = depthFormat_;
   desc.colorAttachments[0].pixelFormat                                = colorFormat_;
   worldInstancePipeline_ = [device_ newRenderPipelineStateWithDescriptor:desc error:&error];
-  return worldInstancePipeline_ != nil;
+  if (!worldInstancePipeline_)
+    return false;
+  desc.fragmentFunction = [NewModelFragment(library, false, &error) autorelease];
+  if (desc.fragmentFunction)
+    worldMaskPipeline_ = [device_ newRenderPipelineStateWithDescriptor:desc error:&error];
+  if (!worldMaskPipeline_)
+  {
+    [worldInstancePipeline_ release];
+    worldInstancePipeline_ = nil;
+    return false;
+  }
+  return true;
 }
 
 - (bool)enableGPUInstanceCulling:(id<MTLLibrary>)library
@@ -1994,21 +2036,29 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
     if (draw.shader || draw.visibility.background || !draw.fullInstanceCoverage ||
         !draw.instanceParity || draw.wind.strength > 0)
       return false;
-    for (ModelPart *part in draw.model.parts)
+    auto add = [&](ModelPart *part, simd_float3 lod)
     {
-      if (part.alphaMode || !part.rigidVertexStride || !part.renderBounds.isValid() ||
+      const bool mask = part.alphaMode == 1 && !(draw.alphaToCoverage && sampleCount_ > 1);
+      if ((part.alphaMode && !mask) || !part.rigidVertexStride || !part.renderBounds.isValid() ||
           (!part.doubleSided && ModelCullMode(part, draw.instanceParity) == MTLCullModeNone) ||
           draw.instanceCount > remaining)
         return false;
       if (indirectWorldInstances_ && part.indexCount > UINT32_MAX)
         return false;
       if (instanceCuller_ && draw.visibility.visible &&
-          !instanceCuller_->add(
-              part.renderBounds, draw.instanceOffset, draw.instanceCount, part.indexCount, limit))
+          !instanceCuller_->add(part.renderBounds,
+                                draw.instanceOffset,
+                                draw.instanceCount,
+                                part.indexCount,
+                                limit,
+                                lod))
         return false;
       ++commands;
       remaining -= draw.instanceCount;
-    }
+      return true;
+    };
+    if (!draw.visitWorldParts(add))
+      return false;
   }
   if (indirectWorldInstances_)
   {
@@ -2514,14 +2564,25 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
 - (void)drawModelInstances:(MetalModel *)model
                  instances:(std::span<const alloy3d::ModelInstance>)instances
 {
+  [self drawModelInstances:model instances:instances treeLow:nil threshold:0];
+}
+
+- (void)drawModelInstances:(MetalModel *)model
+                 instances:(std::span<const alloy3d::ModelInstance>)instances
+                   treeLow:(MetalModel *)low
+                 threshold:(float)threshold
+{
   if (model == nil || !model.loaded || instances.empty())
     return;
   bool opaque = true, fullCoverage = true;
+  bool upright = low && instanceCuller_;
   int parity = ScaleParity(instances.front().scale);
   for (const auto &i : instances)
   {
     if (parity && ScaleParity(i.scale) != parity)
       parity = 0;
+    if (upright)
+      upright = !i.rotation.x && !i.rotation.z && i.scale.y > 0 && simd_all(i.scale == i.scale.y);
     opaque &= i.color.w >= 1.f;
     fullCoverage &= i.coverage.x == 0 && i.coverage.y == 1;
     if (!simd_all(i.coverage >= 0) || !simd_all(i.coverage <= 1) || i.coverage.x > i.coverage.y)
@@ -2560,11 +2621,22 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
     }
     return;
   }
+  std::unique_ptr<TreeLevels> trees;
+  if (upright && low.loaded && low.parts.count && std::isfinite(threshold) && threshold > 0)
+  {
+    alloy3d::Bounds3D bounds;
+    if ([model getBounds:&bounds] && bounds.isValid() && bounds.max.y > bounds.min.y)
+      trees = std::make_unique<TreeLevels>(low,
+                                           simd_make_float3((bounds.max.y + bounds.min.y) * .5f,
+                                                            (bounds.max.y - bounds.min.y) * .5f,
+                                                            threshold));
+  }
   const auto offset = modelInstances_.size();
   modelInstances_.insert(modelInstances_.end(), instances.begin(), instances.end());
   try
   {
     drawModelList_.emplace_back(model, offset, instances.size());
+    drawModelList_.back().trees = std::move(trees);
     drawModelList_.back().fullInstanceCoverage = fullCoverage;
     drawModelList_.back().instanceParity = parity;
     drawModelList_.back().shader           = modelShader_;
@@ -2903,7 +2975,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
                                            : (instanced ? pipelineStateModelInstances_[mode]
                                                         : pipelineStateModel_[mode]);
         if (world)
-          pipeline = worldInstancePipeline_;
+          pipeline = part.alphaMode == 1 ? worldMaskPipeline_ : worldInstancePipeline_;
         bindPipeline(pipeline, cullMode);
         if (shader)
           [renderEncoder setFragmentBytes:&parameters length:sizeof(parameters) atIndex:6];
@@ -3032,6 +3104,25 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
         if (!dmodel.visibility.visible || dmodel.visibility.background != background ||
             (mirror && !dmodel.visibility.reflectInPlane))
           continue;
+        if (instanceReuse_.gpuCulling && dmodel.instanceCount)
+        {
+          if (phase != ScenePhase::Transparent)
+          {
+            // Both levels use the same placement prefix, even for zero-count draws.
+            DrawModel3D selected(dmodel, 0, dmodel.instanceCount);
+            dmodel.visitWorldParts(
+                [&](ModelPart *part, simd_float3)
+                {
+                  const auto offset = instanceCuller_->output(instanceReuse_.indirectDraws);
+                  [renderEncoder setVertexBuffer:visibleIDs_[pageIndex_].buffer()
+                                          offset:offset * sizeof(uint32_t)
+                                         atIndex:BufferIndexVisibleIDs];
+                  drawPart(selected, part, false, true);
+                  return true;
+                });
+          }
+          continue;
+        }
         for (ModelPart *part in dmodel.model.parts)
         {
           bool blend = part.alphaMode == 2 || (dmodel.instanceCount == 0 && dmodel.color.w < 1);
@@ -3043,17 +3134,6 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
             const auto bounds = WindBounds(part.renderBounds, dmodel.wind);
             if (dmodel.instanceCount)
             {
-              if (instanceReuse_.gpuCulling)
-              {
-                // Issue even empty parts. Only the GPU knows their actual count.
-                const auto offset = instanceCuller_->output(instanceReuse_.indirectDraws);
-                [renderEncoder setVertexBuffer:visibleIDs_[pageIndex_].buffer()
-                                        offset:offset * sizeof(uint32_t)
-                                       atIndex:BufferIndexVisibleIDs];
-                DrawModel3D selected(dmodel, 0, dmodel.instanceCount);
-                drawPart(selected, part, false, true);
-                continue;
-              }
               if (instanceReuse_.worldSpace)
               {
                 const auto offset = instanceReuse_.visibleIDs;

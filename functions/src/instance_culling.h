@@ -2,6 +2,7 @@
 #include "shader_def.h"
 #include <alloy3d/metal/vertex_buffer.h>
 #include <alloy3d/visibility.h>
+#include <alloy3d/lod.h>
 #include <algorithm>
 #include <cstdint>
 #include <vector>
@@ -60,21 +61,23 @@ public:
     blocks_ = candidates_ = 0;
   }
 
-  bool add(Bounds3D bounds, size_t first, size_t count, size_t indices, size_t limit)
+  bool add(Bounds3D bounds, size_t first, size_t count, size_t indices, size_t limit,
+           simd_float3 lod)
   {
     const size_t blocks = (count + blockSize - 1) / blockSize;
     if (candidates_ + count > UINT32_MAX || jobs_.size() >= limit / sizeof(InstanceCullJob) ||
         blocks_ + blocks >
             std::min<size_t>((UINT32_MAX - 32) / 4, limit / (4 * sizeof(simd_uint2))))
       return false;
-    jobs_.push_back({bounds.min,
-                     bounds.max,
+    jobs_.push_back({simd_make_float4(bounds.min, lod.x),
+                     simd_make_float4(bounds.max, lod.y),
                      uint32_t(first),
                      uint32_t(count),
                      uint32_t(candidates_),
                      uint32_t(indices),
                      uint32_t(blocks_),
-                     uint32_t(blocks)});
+                     uint32_t(blocks),
+                     lod.z});
     blocks_ += blocks;
     candidates_ += count;
     return true;
@@ -108,6 +111,12 @@ public:
     [encoder setBuffer:page.masks.buffer() offset:0 atIndex:2];
     [encoder setBuffer:instances offset:0 atIndex:3];
     [encoder setBytes:&clip length:sizeof(clip) atIndex:4];
+    const auto        view       = camera.getModelViewMatrix();
+    const simd_float2 projection = {
+        std::abs(camera.getProjectionMatrix().columns[1].y),
+        float(camera.getProjectionMode() == ProjectionMode::Perspective)};
+    [encoder setBytes:&view length:sizeof(view) atIndex:7];
+    [encoder setBytes:&projection length:sizeof(projection) atIndex:8];
     [encoder setBuffer:args offset:0 atIndex:5];
     [encoder setBuffer:ids.buffer() offset:0 atIndex:6];
     // Default serial encoder and tracked resources order the three stages and
@@ -138,12 +147,24 @@ public:
       const auto &draw  = draws[i];
       size_t      count = 0;
       for (size_t j = job.first; j < size_t(job.first) + job.count; ++j)
-        if (frustum.intersects({job.lower, job.upper}, data[j].modelView))
+      {
+        const auto &model = data[j].modelView;
+        if (job.threshold)
+        {
+          auto        center = model.columns[3].xyz;
+          const float scale  = model.columns[1].y;
+          center.y += job.lower.w * scale;
+          const float size = ProjectedHeight3D(page.camera, center, job.upper.w * scale);
+          if ((size >= std::abs(job.threshold)) != (job.threshold > 0))
+            continue;
+        }
+        if (frustum.intersects({job.lower.xyz, job.upper.xyz}, model))
         {
           if (count >= draw.instanceCount || visible[job.output + count] != j)
             throw std::runtime_error("GPU visible IDs differ from CPU order");
           ++count;
         }
+      }
       if (draw.indexCount != job.indexCount || draw.instanceCount != count || draw.indexStart ||
           draw.baseVertex || draw.baseInstance)
         throw std::runtime_error("GPU indirect arguments differ from CPU reference");

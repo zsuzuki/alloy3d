@@ -190,6 +190,12 @@ enum class ScenePhase
 - (void)discardFrame;
 - (void)drawModelInstances:(nonnull MetalModel *)model
                  instances:(std::span<const alloy3d::ModelInstance>)instances;
+// Internal GPU test: upright trees, two levels sharing one placement range.
+// Unsupported frames draw only the detailed model.
+- (void)drawModelInstances:(nonnull MetalModel *)model
+                 instances:(std::span<const alloy3d::ModelInstance>)instances
+                   treeLow:(nullable MetalModel *)low
+                 threshold:(float)threshold;
 // Number of model draw calls encoded by the most recent render, for diagnostics.
 - (NSUInteger)modelDrawCallCount;
 - (alloy3d::metal::InstanceReuse)instanceReuse;

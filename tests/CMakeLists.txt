@@ -375,9 +375,10 @@ add_test(NAME open_world_streaming COMMAND alloy3d_open_world_probe
 set_tests_properties(open_world_streaming PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77 TIMEOUT 120)
 
 if(ALLOY3D_BUILD_MODEL_BENCH)
+  add_dependencies(alloy3d_instance_bench alloy3d_open_world_assets)
   add_test(NAME instance_bench COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/instance_bench.py"
     $<TARGET_FILE:alloy3d_instance_bench> ${CMAKE_BINARY_DIR}/shaders/shaders.metallib
-    ${CMAKE_SOURCE_DIR}/assets/tests/rendering)
+    ${CMAKE_SOURCE_DIR}/assets/tests/rendering ${OPEN_WORLD_ASSETS})
   set_tests_properties(instance_bench PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77 TIMEOUT 90)
   add_test(NAME town_bench COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/town_bench.py"
     $<TARGET_FILE:alloy3d_town_bench> ${CMAKE_BINARY_DIR}/shaders/shaders.metallib

@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 
-exe, shader, root = sys.argv[1:]
+exe, shader, root, valley = sys.argv[1:]
 
 
 def run(model, *args, invalid=False):
@@ -16,7 +16,8 @@ def run(model, *args, invalid=False):
     if result.returncode == 77:
         sys.exit(77)
     if invalid:
-        assert result.returncode == 1 and 'invalid number' in result.stderr
+        message = invalid if isinstance(invalid, str) else 'invalid number'
+        assert result.returncode == 1 and message in result.stderr, result.stderr
         return
     assert result.returncode == 0, result.stderr
     row, = csv.DictReader(result.stdout.splitlines())
@@ -106,6 +107,26 @@ with tempfile.TemporaryDirectory() as temp:
         assert copies - int(row['blend_count']) == 512
         assert copies == int(row['draw_triangles'])
         assert row['pixel_hash'] == full['pixel_hash']
+    # Real two-part trees (OPAQUE trunk and MASK leaves). Compare the GPU
+    # selector to CPU lists rendered with the same world-space vertex shader.
+    for name, extra in [('oak', []), ('pine', ['--perspective', '--pan'])]:
+        high = Path(valley) / (name + '.glb')
+        args = ['--tree-low', Path(valley) / (name + '_low.glb'), '--count', '4103', *extra]
+        for size, inside in [('.0035', '2051'), ('1', '1'), ('.0001', '4103'), ('.0035', '0')]:
+            opts = [*args, '--tree-lod', size, '--inside', inside]
+            cpu = run(high, *opts, '--indirect')
+            gpu = run(high, *opts, '--gpu-cull', '--verify')
+            assert gpu['gpu_culling'] == '1' and gpu['verified_frames'] == '11'
+            assert gpu['indirect_draws'] == '4' and int(gpu['visible_ids']) == int(inside) * 2
+            assert gpu['reused_base'] == gpu['reused_world'] == '4103'
+            assert cpu['pixel_hash'] == gpu['pixel_hash']
+            assert int(gpu['near_count']) + int(gpu['far_count']) == int(inside)
+            if inside == '2051':
+                assert min(int(gpu[k]) for k in ('near_count', 'far_count')) > 0
+                if not extra:
+                    assert run(high, *opts)['pixel_hash'] == gpu['pixel_hash']
+        run(high, *args, '--gpu-cull', '--tree-lod', '.01', '--tree-band', '.1',
+            invalid='no dither')
     run('normals', '--inside', '2', '--count', '1', invalid=True)
     run('normals', '--visible', '101', invalid=True)
     run('normals', '--batch', '0', invalid=True)

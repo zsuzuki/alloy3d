@@ -107,9 +107,11 @@ struct MaterialUniforms
 // so the renderer can bind each slice before its visible count is known.
 struct InstanceCullJob
 {
-  simd_float3 lower, upper;
+  // xyz: local part bounds. w: center Y and half-height of the detailed model.
+  simd_float4 lower, upper;
   unsigned int first, count, output, indexCount;
   unsigned int block, blocks;
+  float threshold; // 0: no LOD, positive: detailed, negative: lightweight
 };
 
 struct ModelInstanceUniforms

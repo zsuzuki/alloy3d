@@ -97,8 +97,10 @@ Options Parse(int argc, char **argv)
   Check(!opt.verify || opt.gpuCull, "--verify requires --gpu-cull");
   opt.lod.validate();
   Check(!opt.treeLow.empty() || !opt.lod.height, "--tree-lod requires --tree-low");
-  Check(opt.treeLow.empty() || (!opt.world && !opt.shadows && opt.batch >= opt.count),
-        "tree comparison uses one CPU batch per level without shadows");
+  Check(opt.treeLow.empty() || (!opt.shadows && opt.batch >= opt.count),
+        "tree comparison requires one batch without shadows");
+  Check(!opt.world || opt.treeLow.empty() || (opt.cull && opt.count >= 4096 && !opt.lod.band),
+        "world-space trees require culling, at least 4096 instances and no dither");
   return opt;
 }
 
@@ -252,7 +254,8 @@ void Run(id<MTLDevice> device, const char *shader, const char *file, const Optio
     if (opt.verify)
     {
       verifiedIDs = [h.draw verifyInstanceCulling:pages[frame % 3]];
-      Check(verifiedIDs == visible * model.get().parts.count, "unexpected visible ID count");
+      if (!opt.lod.height || low.get().parts.count == model.get().parts.count)
+        Check(verifiedIDs == visible * model.get().parts.count, "unexpected visible ID count");
       ++verified;
     }
     if (frame >= warmup && cmd.GPUStartTime > 0 && cmd.GPUEndTime > cmd.GPUStartTime)
@@ -273,10 +276,15 @@ void Run(id<MTLDevice> device, const char *shader, const char *file, const Optio
       const auto start = Clock::now();
       for (unsigned i = 0; i < moving; ++i)
         items[i].rotation.y = float(i % 71) * .075f + f * .03f;
-      if (opt.lod.height)
+      if (opt.lod.height && !opt.gpuCull)
         trees.select(camera, items, opt.lod);
       const auto updated = Clock::now();
-      if (opt.lod.height)
+      if (opt.lod.height && opt.gpuCull)
+        [h.draw drawModelInstances:model.get()
+                         instances:items
+                           treeLow:low.get()
+                         threshold:opt.lod.height];
+      else if (opt.lod.height)
       {
         if (!trees.nearTrees.empty())
           [h.draw drawModelInstances:model.get() instances:trees.nearTrees];
@@ -326,6 +334,9 @@ void Run(id<MTLDevice> device, const char *shader, const char *file, const Optio
   size_t     nearCount = opt.cull ? visible : opt.count, farCount = 0, blendCount = 0;
   if (opt.lod.height)
   {
+    // Report the same CPU reference for both paths. No GPU readback in timed runs.
+    if (opt.gpuCull)
+      trees.select(camera, items, opt.lod);
     // The two synthetic grids are disjoint. Count the final selection outside
     // the timing loop, including both copies of a transition.
     const auto submitted = [&](const Instance &item) { return !opt.cull || item.position.x < 4; };
@@ -335,7 +346,16 @@ void Run(id<MTLDevice> device, const char *shader, const char *file, const Optio
     Check(blendCount <= std::min(nearCount, farCount), "invalid tree selection");
     expected = (nearCount ? model.get().parts.count : 0) + (farCount ? low.get().parts.count : 0);
   }
-  if (reuse.gpuCulling)
+  if (low && opt.world)
+    Check(reuse.worldSpace && reuse.gpuCulling == opt.gpuCull, "tree selection unavailable");
+  if (opt.gpuCull && low)
+  {
+    expected = model.get().parts.count + (opt.lod.height ? low.get().parts.count : 0);
+    if (opt.verify)
+      Check(verifiedIDs == nearCount * model.get().parts.count + farCount * low.get().parts.count,
+            "unexpected visible tree IDs");
+  }
+  else if (reuse.gpuCulling)
     expected = ((opt.count + opt.batch - 1) / opt.batch) * model.get().parts.count;
   Check(draws == expected && shadows == (opt.shadows ? expected : 0), "unexpected draw counts");
   std::cout
