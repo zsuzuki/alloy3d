@@ -1,0 +1,230 @@
+#include "a3m.h"
+#include "render_harness.h"
+#include <zlib.h>
+#include <algorithm>
+#include <future>
+#include <fstream>
+
+namespace fs = std::filesystem;
+using namespace alloy3d::a3m;
+
+struct Scratch
+{
+  fs::path path = fs::temp_directory_path() / [NSUUID UUID].UUIDString.UTF8String;
+  Scratch() { fs::create_directory(path); }
+  ~Scratch()
+  {
+    std::error_code ec;
+    fs::remove_all(path, ec);
+  }
+};
+
+static void TestFiles(const fs::path &root, const fs::path &dir)
+{
+  const auto src = dir / "source.glb", dst = dir / "test.a3m", cache = dir / "cache";
+  fs::copy_file(root / "rendering/textured_parts.glb", src);
+  Check(!Convert(src, src), "source overwrite");
+  Check(Convert(src, dst), "conversion");
+  Check(!Convert(root / "animation/elbow.gltf", dst), "unexpected glTF conversion");
+  fs::remove(src);
+  Check(Document(dst).get(), "standalone A3M");
+  auto  bytes = [NSData dataWithContentsOfFile:@(dst.c_str())];
+  auto  bad   = [NSMutableData dataWithData:bytes];
+  auto *ptr   = static_cast<uint8_t *>(bad.mutableBytes);
+  ptr[4]++;
+  [bad writeToFile:@(dst.c_str()) atomically:YES];
+  Check(!Document(dst).get(), "version accepted");
+  ptr[4]--;
+  ptr[bad.length - 1] ^= 1;
+  [bad writeToFile:@(dst.c_str()) atomically:YES];
+  Check(!Document(dst).get(), "checksum ignored");
+  // Keep the checksum valid: this tests structural validation, not just the digest.
+  uint32_t sceneSize;
+  memcpy(&sceneSize, ptr + 8, 4);
+  memset(ptr + 28 + sceneSize + 4, 0xff, 4);
+  const auto size     = bad.length - 4;
+  uint32_t   checksum = crc32(0, ptr, static_cast<uInt>(size));
+  memcpy(ptr + size, &checksum, 4);
+  [bad writeToFile:@(dst.c_str()) atomically:YES];
+  Check(!Document(dst).get(), "oversized record accepted");
+  fs::resize_file(dst, 10);
+  Check(!Document(dst).get(), "truncated A3M");
+
+  fs::copy_file(root / "rendering/textured_parts.glb", src);
+  setenv("ALLOY3D_MODEL_CACHE_DIR", cache.c_str(), 1);
+  Check(!Document(src).cached() && Document(src).cached(), "cold/warm path");
+  const auto file = fs::directory_iterator(cache)->path();
+  fs::resize_file(file, 3);
+  Document rebuilt(src);
+  Check(rebuilt.get() && !rebuilt.cached() && Document(src).cached(), "broken cache not rebuilt");
+  const auto time = fs::last_write_time(src);
+  fs::copy_file(root / "animation/rig_25.glb", src, fs::copy_options::overwrite_existing);
+  fs::last_write_time(src, time);
+  Check(!Document(src).cached() && Document(src).cached(), "stale cache");
+  setenv("ALLOY3D_MODEL_CACHE_DIR", dst.c_str(), 1);
+  Document blocked(src);
+  Check(blocked.get() && !blocked.cached(), "cache failure blocked GLB");
+  unsetenv("ALLOY3D_MODEL_CACHE_DIR");
+}
+
+static void TestPolicy(const fs::path &root, const fs::path &dir)
+{
+  auto cache = dir / "bounded", small = root / "rendering/textured_parts.glb",
+       rig = root / "animation/rig_25.glb";
+  setenv("ALLOY3D_MODEL_CACHE_DIR", cache.c_str(), 1);
+  unsetenv("ALLOY3D_MODEL_CACHE_MIN_GEOMETRY_BYTES");
+  unsetenv("ALLOY3D_MODEL_CACHE_MAX_BYTES");
+  Check(Document(small).get() && !fs::exists(cache), "small GLB created a cache");
+  setenv("ALLOY3D_MODEL_CACHE_MIN_GEOMETRY_BYTES", "0", 1);
+  setenv("ALLOY3D_MODEL_CACHE_MAX_BYTES", "0", 1);
+  Check(Document(rig).get() && !fs::exists(cache), "cache should be disabled");
+  unsetenv("ALLOY3D_MODEL_CACHE_MAX_BYTES");
+  Check(Document(rig).get(), "rig load");
+  const auto entry = fs::directory_iterator(cache)->path();
+  auto       held  = Document(rig);
+  Check(held.cached(), "missing rig cache");
+  setenv("ALLOY3D_MODEL_CACHE_MAX_BYTES", std::to_string(fs::file_size(entry)).c_str(), 1);
+  const auto unrelated = cache / "v1-00000000000000000000000000000000.cache";
+  std::ofstream(unrelated) << "leave this alone";
+  Check(Document(small).get() && Document(small).cached() && !fs::exists(entry) &&
+            fs::exists(unrelated),
+        "budget eviction");
+  Geometry    g;
+  const auto &node = held.get()->meshes[0];
+  Check(held.geometry(node.primitives[0], nullptr, g), "eviction invalidated mapped data");
+  setenv("ALLOY3D_MODEL_CACHE_MAX_BYTES", "1", 1);
+  Check(Document(rig).get() && !fs::exists(entry) && fs::exists(unrelated),
+        "oversized cache saved");
+  unsetenv("ALLOY3D_MODEL_CACHE_MAX_BYTES");
+  std::vector<std::future<bool>> requests;
+  for (int i = 0; i < 4; ++i)
+    requests.push_back(std::async(std::launch::async,
+                                  [&]
+                                  {
+                                    @autoreleasepool
+                                    {
+                                      return Document(rig).get() != nullptr;
+                                    }
+                                  }));
+  for (auto &r : requests)
+    Check(r.get(), "concurrent load");
+  Check(Document(rig).cached(), "concurrent cache corrupt");
+  unsetenv("ALLOY3D_MODEL_CACHE_DIR");
+}
+
+static void TestExternal(Harness &h, const fs::path &file, const fs::path &dir)
+{
+  const auto root = dir / "models", cache = dir / "external",
+             glb = root / "chunks/detail/shared_external.glb", png = root / "maps/shared_0.png";
+  const auto maps = file.parent_path().parent_path().parent_path() / "maps";
+  fs::create_directories(glb.parent_path());
+  fs::create_directories(png.parent_path());
+  fs::copy_file(file, glb);
+  fs::copy_file(maps / "shared_0.png", png);
+  setenv("ALLOY3D_MODEL_CACHE_DIR", cache.c_str(), 1);
+  auto a = h.Load(glb);
+  Check(!a.geometryCacheHit && a.parts.firstObject.texture && !Convert(glb, dir / "external.a3m"),
+        "external GLB setup");
+  fs::remove(png);
+  fs::copy_file(maps / "palette_1_16_rgb.png", png);
+  auto b = h.Load(glb);
+  Check(b.geometryCacheHit && b.parts.firstObject.texture &&
+            a.parts.firstObject.texture != b.parts.firstObject.texture,
+        "stale external texture");
+  fs::remove(png);
+  auto c = h.Load(glb);
+  Check(c.geometryCacheHit && !c.parts.firstObject.texture, "missing external texture resurrected");
+  [a release];
+  [b release];
+  [c release];
+  unsetenv("ALLOY3D_MODEL_CACHE_DIR");
+}
+
+static void TestModel(Harness &h, const fs::path &src, const fs::path &dir)
+{
+  auto dst = dir / "scene.a3m", cache = dir / "render-cache";
+  Check(Convert(src, dst), "model conversion failed");
+  Document original(src, false), cooked(dst);
+  Check(cooked.get() && original.get(), "scene data missing");
+  // Tiny scenes may retain the original if rewriting the JSON would cost more.
+  if (src.filename() != "textured_parts.glb")
+    Check(cooked.get()->bin_size < original.get()->bin_size, "duplicate geometry retained");
+  auto reference = h.Load(src);
+  auto scene     = h.Load(dst);
+  setenv("ALLOY3D_MODEL_CACHE_DIR", cache.c_str(), 1);
+  auto cold = h.Load(src);
+  Check(Document(src).cached(), "model loader did not populate cache");
+  auto warm = h.Load(src);
+  unsetenv("ALLOY3D_MODEL_CACHE_DIR");
+  alloy3d::CameraData camera;
+  auto                render = [&](MetalModel *model)
+  {
+    if ([model animationCount])
+      [model setAnimationTime:.7f];
+    return h.Run(camera,
+                 [&]
+                 {
+                   [h.draw drawModel:model
+                            position:{0, 0, .5f}
+                            rotation:{}
+                               scale:{.8f, .8f, .8f}
+                               color:{1, 1, 1, 1}];
+                 });
+  };
+  auto pixels = render(reference);
+  Check(std::any_of(pixels.begin(), pixels.end(), [](auto v) { return v != 0; }),
+        "empty reference");
+  for (auto model : {scene, cold, warm})
+  {
+    Check([model animationCount] == [reference animationCount] &&
+              [model rigCount] == [reference rigCount],
+          "animation metadata");
+    Check(pixels == render(model), "render mismatch");
+    for (NSUInteger i = 0; i < [reference rigCount]; ++i)
+    {
+      simd_float4x4 a, b;
+      Check([model rigTransformAtIndex:i transform:&a] &&
+                [reference rigTransformAtIndex:i transform:&b] && simd_equal(a, b),
+            "rig mismatch");
+    }
+    [model release];
+  }
+  [reference release];
+}
+
+int main(int argc, char **argv)
+{
+  @autoreleasepool
+  {
+    if (argc != 5)
+      return 2;
+    try
+    {
+      Scratch        scratch;
+      const fs::path root(argv[2]);
+      TestPolicy(root, scratch.path);
+      TestFiles(root, scratch.path);
+      const auto external = fs::path(argv[4]) / "external-buffer.glb";
+      auto       skip     = scratch.path / "external-geometry";
+      setenv("ALLOY3D_MODEL_CACHE_DIR", skip.c_str(), 1);
+      Check(Document(external).get() && !fs::exists(skip), "external geometry cached");
+      unsetenv("ALLOY3D_MODEL_CACHE_DIR");
+      auto device = MTLCreateSystemDefaultDevice();
+      if (!device)
+        return 77;
+      {
+        Harness h(device, argv[1]);
+        TestExternal(h, argv[3], scratch.path);
+        TestModel(h, root / "rendering/textured_parts.glb", scratch.path);
+        TestModel(h, root / "animation/rig_25.glb", scratch.path);
+        TestModel(h, fs::path(argv[4]) / "shared-morph.glb", scratch.path);
+      }
+      [device release];
+    }
+    catch (const std::exception &e)
+    {
+      fprintf(stderr, "%s\n", e.what());
+      return 1;
+    }
+  }
+}

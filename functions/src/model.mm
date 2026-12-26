@@ -4,8 +4,7 @@
 #include "shader_def.h"
 #import <alloy3d/metal/model.h>
 
-#define CGLTF_IMPLEMENTATION
-#include "cgltf.h"
+#include "a3m.h"
 
 #import <Foundation/Foundation.h>
 #import <MetalKit/MetalKit.h>
@@ -79,28 +78,7 @@ TextureCache &SharedTextureCache()
   return *cache;
 }
 
-struct SourceVertex
-{
-  simd_float3 position;
-  simd_float3 normal;
-  simd_float2 texcoord;
-  simd_float4 color;
-  uint32_t    joints[4];
-  float       weights[4];
-  bool        skinned;
-  simd_float4 tangent{};
-};
-
-struct GpuModelVertex
-{
-  simd_float3 position;
-  simd_float3 normal;
-  simd_float2 texcoord;
-  simd_uint4  joints;
-  simd_float4 weights;
-  float16x4_t color;
-  simd_float4 tangent;
-};
+using GpuModelVertex = alloy3d::a3m::Vertex;
 static_assert(sizeof(GpuModelVertex) == sizeof(VertexDataModel3D));
 
 // Targets are shared across instances. Keep only nonzero deltas, including
@@ -445,28 +423,6 @@ int SkinIndex(const cgltf_data *data, const cgltf_skin *skin)
   return static_cast<int>(skin - data->skins);
 }
 
-const cgltf_accessor *FindAttribute(const cgltf_primitive &primitive, cgltf_attribute_type type)
-{
-  for (cgltf_size i = 0; i < primitive.attributes_count; i++)
-  {
-    const auto &attribute = primitive.attributes[i];
-    if (attribute.type == type && attribute.index == 0)
-    {
-      return attribute.data;
-    }
-  }
-  return nullptr;
-}
-
-simd_float4 MaterialBaseColor(const cgltf_material *material)
-{
-  if (material != nullptr && material->has_pbr_metallic_roughness)
-  {
-    const auto *factor = material->pbr_metallic_roughness.base_color_factor;
-    return simd_make_float4(factor[0], factor[1], factor[2], factor[3]);
-  }
-  return simd_make_float4(1.0f, 1.0f, 1.0f, 1.0f);
-}
 
 // Image URIs are local assets, resolved relative to the actual GLB file.
 // A models/assets ancestor is the sharing boundary; otherwise use the GLB folder.
@@ -1210,17 +1166,17 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
 
 - (BOOL)getBounds:(alloy3d::Bounds3D *)bounds;
 - (void)configureMaterial:(const cgltf_material *)material
-                 vertices:(const std::vector<SourceVertex> &)vertices
+                 vertices:(const std::vector<GpuModelVertex> &)vertices
                jointCount:(NSUInteger)jointCount
-                   sources:(TextureSources &)sources;
+                  sources:(TextureSources &)sources;
 
-- (nonnull instancetype)initWithSourceVertices:(const std::vector<SourceVertex> &)vertices
-                                       indices:(const std::vector<uint32_t> &)indices
-                                       texture:(nullable id<MTLTexture>)texture
-                                     baseColor:(simd_float4)baseColor
-                                     nodeIndex:(int)nodeIndex
-                                     skinIndex:(int)skinIndex
-                                        device:(nonnull id<MTLDevice>)device;
+- (nonnull instancetype)initWithVertices:(const std::vector<GpuModelVertex> &)vertices
+                                 indices:(const std::vector<uint32_t> &)indices
+                                 texture:(nullable id<MTLTexture>)texture
+                               baseColor:(simd_float4)baseColor
+                               nodeIndex:(int)nodeIndex
+                               skinIndex:(int)skinIndex
+                                  device:(nonnull id<MTLDevice>)device;
 - (void)updateWithNodeWorldMatrices:(const std::vector<simd_float4x4> &)nodeWorldMatrices
                               skins:(const std::vector<SkinData> &)skins;
 
@@ -1314,13 +1270,13 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
   return self;
 }
 
-- (nonnull instancetype)initWithSourceVertices:(const std::vector<SourceVertex> &)vertices
-                                       indices:(const std::vector<uint32_t> &)indices
-                                       texture:(nullable id<MTLTexture>)texture
-                                     baseColor:(simd_float4)baseColor
-                                     nodeIndex:(int)nodeIndex
-                                     skinIndex:(int)skinIndex
-                                        device:(nonnull id<MTLDevice>)device
+- (nonnull instancetype)initWithVertices:(const std::vector<GpuModelVertex> &)vertices
+                                 indices:(const std::vector<uint32_t> &)indices
+                                 texture:(nullable id<MTLTexture>)texture
+                               baseColor:(simd_float4)baseColor
+                               nodeIndex:(int)nodeIndex
+                               skinIndex:(int)skinIndex
+                                  device:(nonnull id<MTLDevice>)device
 {
   self = [super init];
   if (self != nil)
@@ -1333,25 +1289,8 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
     nodeIndex_  = nodeIndex;
     skinIndex_  = skinIndex;
 
-    std::vector<GpuModelVertex> gpuVertices(vertices.size());
-    for (size_t i = 0; i < vertices.size(); i++)
-    {
-      const auto &src         = vertices[i];
-      gpuVertices[i].position = src.position;
-      gpuVertices[i].normal   = src.normal;
-      gpuVertices[i].texcoord = src.texcoord;
-      gpuVertices[i].joints =
-          simd_make_uint4(src.joints[0], src.joints[1], src.joints[2], src.joints[3]);
-      gpuVertices[i].weights =
-          src.skinned
-              ? simd_make_float4(src.weights[0], src.weights[1], src.weights[2], src.weights[3])
-              : simd_make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-      gpuVertices[i].color   = vcvt_f16_f32(src.color);
-      gpuVertices[i].tangent = src.tangent;
-    }
-
-    vertexBuffer_ = [device newBufferWithBytes:gpuVertices.data()
-                                        length:sizeof(GpuModelVertex) * gpuVertices.size()
+    vertexBuffer_ = [device newBufferWithBytes:vertices.data()
+                                        length:sizeof(GpuModelVertex) * vertices.size()
                                        options:MTLResourceStorageModeShared];
     indexBuffer_  = [device newBufferWithBytes:indices.data()
                                         length:sizeof(uint32_t) * indices.size()
@@ -1370,7 +1309,7 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
 // Bounds per influencing joint provide a conservative skinned bound without
 // scanning vertices each frame. Immutable bounds are shared by model instances.
 - (void)configureMaterial:(const cgltf_material *)material
-                 vertices:(const std::vector<SourceVertex> &)vertices
+                 vertices:(const std::vector<GpuModelVertex> &)vertices
                jointCount:(NSUInteger)jointCount
                    sources:(TextureSources &)sources
 {
@@ -1441,7 +1380,7 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
   for (const auto &vertex : vertices)
   {
     float sum = vertex.weights[0] + vertex.weights[1] + vertex.weights[2] + vertex.weights[3];
-    if (!vertex.skinned || sum <= .000001f)
+    if (sum <= .000001f)
       (*bounds)[0].include(vertex.position);
     else
       for (int i = 0; i < 4; ++i)
@@ -1791,6 +1730,7 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
 }
 
 @synthesize loaded = loaded_;
+@synthesize geometryCacheHit = geometryCacheHit_;
 @synthesize parts  = parts_;
 
 - (nonnull instancetype)initWithFile:(nonnull NSString *)fname device:(nonnull id<MTLDevice>)device
@@ -1815,19 +1755,10 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
       }
     }
 
-    cgltf_options options = {};
-    cgltf_data   *data    = nullptr;
-    auto          result  = cgltf_parse_file(&options, path.string().c_str(), &data);
-    if (result == cgltf_result_success)
-    {
-      result = cgltf_load_buffers(&options, data, path.string().c_str());
-    }
-    if (result == cgltf_result_success)
-    {
-      result = cgltf_validate(data);
-    }
-
-    if (result == cgltf_result_success)
+    alloy3d::a3m::Document document(path);
+    geometryCacheHit_ = document.cached();
+    auto *data = document.get();
+    if (data)
     {
       TextureSources textureSources(path);
       asset->nodes          = BuildNodes(data, asset->bindPose, asset->bindWeights);
@@ -1866,162 +1797,36 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
               continue;
             }
 
-            auto *positions = FindAttribute(primitive, cgltf_attribute_type_position);
-            if (positions == nullptr || positions->count == 0)
-            {
-              NSLog(@"Skipping glTF primitive without POSITION.");
+            alloy3d::a3m::Geometry geometry;
+            if (!document.geometry(primitive, node->skin, geometry))
               continue;
-            }
-
-            auto *normals   = FindAttribute(primitive, cgltf_attribute_type_normal);
-            auto *tangents  = FindAttribute(primitive, cgltf_attribute_type_tangent);
-            auto *texcoords = FindAttribute(primitive, cgltf_attribute_type_texcoord);
-            auto *colors    = FindAttribute(primitive, cgltf_attribute_type_color);
-            auto *joints    = FindAttribute(primitive, cgltf_attribute_type_joints);
-            auto *weights   = FindAttribute(primitive, cgltf_attribute_type_weights);
-            auto  baseColor = MaterialBaseColor(primitive.material);
-            auto  skinIndex = SkinIndex(data, node->skin);
-
-            std::vector<uint32_t> indices;
-            if (primitive.indices != nullptr)
-            {
-              indices.resize(primitive.indices->count);
-              for (cgltf_size i = 0; i < primitive.indices->count; i++)
-              {
-                indices[i] = static_cast<uint32_t>(cgltf_accessor_read_index(primitive.indices, i));
-              }
-            }
-            else
-            {
-              indices.resize(positions->count);
-              for (uint32_t i = 0; i < indices.size(); i++)
-              {
-                indices[i] = i;
-              }
-            }
-
-            if (indices.size() < 3 || (indices.size() % 3) != 0)
-            {
-              NSLog(@"Skipping glTF primitive with invalid triangle index count.");
-              continue;
-            }
-            if (std::any_of(indices.begin(),
-                            indices.end(),
-                            [&](uint32_t index) { return index >= positions->count; }))
-            {
-              NSLog(@"Skipping glTF primitive with out-of-range indices.");
-              continue;
-            }
-
-            // A glTF mesh may share the full attribute stream across materials.
-            // Keep only the interval referenced by this primitive, including morphs.
-            const auto range = std::minmax_element(indices.begin(), indices.end());
-            const size_t first = *range.first, count = size_t(*range.second) - first + 1;
-            for (auto &index : indices)
-              index -= first;
-            std::vector<SourceVertex> vertices(count);
-            for (cgltf_size vertexIndex = 0; vertexIndex < count; vertexIndex++)
-            {
-              cgltf_float tmp[4] = {};
-              cgltf_accessor_read_float(positions, first + vertexIndex, tmp, 3);
-              vertices[vertexIndex].position = simd_make_float3(tmp[0], tmp[1], tmp[2]);
-              if (tangents && cgltf_accessor_read_float(tangents, first + vertexIndex, tmp, 4))
-                vertices[vertexIndex].tangent = simd_make_float4(tmp[0], tmp[1], tmp[2], tmp[3]);
-
-              if (normals != nullptr && cgltf_accessor_read_float(normals, first + vertexIndex, tmp, 3))
-              {
-                vertices[vertexIndex].normal = simd_make_float3(tmp[0], tmp[1], tmp[2]);
-              }
-              else
-              {
-                vertices[vertexIndex].normal = simd_make_float3(0.0f, 0.0f, 0.0f);
-              }
-
-              if (texcoords != nullptr && cgltf_accessor_read_float(texcoords, first + vertexIndex, tmp, 2))
-              {
-                vertices[vertexIndex].texcoord = simd_make_float2(tmp[0], tmp[1]);
-              }
-              else
-              {
-                vertices[vertexIndex].texcoord = simd_make_float2(0.0f, 0.0f);
-              }
-
-              simd_float4 vertexColor = simd_make_float4(1.0f, 1.0f, 1.0f, 1.0f);
-              if (colors != nullptr && cgltf_accessor_read_float(colors, first + vertexIndex, tmp, 4))
-              {
-                vertexColor = simd_make_float4(tmp[0], tmp[1], tmp[2], tmp[3]);
-              }
-              vertices[vertexIndex].color = baseColor * vertexColor;
-
-              vertices[vertexIndex].skinned = false;
-              std::fill(std::begin(vertices[vertexIndex].joints),
-                        std::end(vertices[vertexIndex].joints),
-                        0);
-              std::fill(std::begin(vertices[vertexIndex].weights),
-                        std::end(vertices[vertexIndex].weights),
-                        0.0f);
-              if (joints != nullptr && weights != nullptr && skinIndex != NoIndex)
-              {
-                cgltf_uint  jointValues[4]  = {};
-                cgltf_float weightValues[4] = {};
-                if (cgltf_accessor_read_uint(joints, first + vertexIndex, jointValues, 4) &&
-                    cgltf_accessor_read_float(weights, first + vertexIndex, weightValues, 4))
-                {
-                  for (size_t influence = 0; influence < 4; influence++)
-                  {
-                    vertices[vertexIndex].joints[influence]  = jointValues[influence];
-                    vertices[vertexIndex].weights[influence] = weightValues[influence];
-                  }
-                  vertices[vertexIndex].skinned = true;
-                }
-              }
-            }
-
-            if (normals == nullptr)
-            {
-              for (size_t i = 0; i < indices.size(); i += 3)
-              {
-                auto i0     = indices[i + 0];
-                auto i1     = indices[i + 1];
-                auto i2     = indices[i + 2];
-                auto normal = simd_cross(vertices[i1].position - vertices[i0].position,
-                                         vertices[i2].position - vertices[i0].position);
-                if (simd_length_squared(normal) > 0.000001f)
-                {
-                  normal = simd_normalize(normal);
-                  vertices[i0].normal += normal;
-                  vertices[i1].normal += normal;
-                  vertices[i2].normal += normal;
-                }
-              }
-              for (auto &vertex : vertices)
-              {
-                vertex.normal = simd_length_squared(vertex.normal) > 0.000001f
-                                    ? simd_normalize(vertex.normal)
-                                    : simd_make_float3(0.0f, 1.0f, 0.0f);
-              }
-            }
+            const auto &vertices  = geometry.vertices;
+            const auto &indices   = geometry.indices;
+            const auto  baseColor = alloy3d::a3m::MaterialBaseColor(primitive.material);
+            const auto  skinIndex = SkinIndex(data, node->skin);
 
             auto material = primitive.material;
-            auto texture  = LoadModelTexture(
-                material && material->has_pbr_metallic_roughness
-                    ? material->pbr_metallic_roughness.base_color_texture.texture
-                    : nullptr,
-                device, true, textureSources);
-            auto part = [[ModelPart alloc] initWithSourceVertices:vertices
-                                                          indices:indices
-                                                          texture:texture
-                                                        baseColor:baseColor
-                                                        nodeIndex:nodeIndex
-                                                        skinIndex:skinIndex
-                                                           device:device];
+            auto texture =
+                LoadModelTexture(material && material->has_pbr_metallic_roughness
+                                     ? material->pbr_metallic_roughness.base_color_texture.texture
+                                     : nullptr,
+                                 device,
+                                 true,
+                                 textureSources);
+            auto part = [[ModelPart alloc] initWithVertices:vertices
+                                                    indices:indices
+                                                    texture:texture
+                                                  baseColor:baseColor
+                                                  nodeIndex:nodeIndex
+                                                  skinIndex:skinIndex
+                                                     device:device];
             if (primitive.targets_count && nodeIndex != NoIndex)
-              [part configureMorph:ReadMorphTargets(primitive, first, count)
+              [part configureMorph:ReadMorphTargets(primitive, geometry.first, vertices.size())
                             offset:asset->nodes[nodeIndex].weightOffset];
             [part configureMaterial:primitive.material
                            vertices:vertices
                          jointCount:skinIndex == NoIndex ? 1 : data->skins[skinIndex].joints_count
-                             sources:textureSources];
+                            sources:textureSources];
             if (data->lights_count)
               materials.push_back(material);
             if (asset->skins.size() >= alloy3d::ParallelPoseThreshold)
@@ -2095,12 +1900,7 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
     }
     else
     {
-      NSLog(@"Failed to load glTF/GLB model: %@ (%d)", fname, result);
-    }
-
-    if (data != nullptr)
-    {
-      cgltf_free(data);
+      NSLog(@"Failed to load model: %@", fname);
     }
 
     parts_ = [parts copy];

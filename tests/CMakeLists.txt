@@ -1,3 +1,19 @@
+add_executable(alloy3d_a3m_regression a3m_regression.mm)
+target_include_directories(alloy3d_a3m_regression PRIVATE ../functions/internal ../functions/src ../third_party/cgltf)
+target_link_libraries(alloy3d_a3m_regression PRIVATE Alloy3D::application)
+set(A3M_FIXTURES "${CMAKE_BINARY_DIR}/a3m-fixtures")
+add_custom_command(OUTPUT "${A3M_FIXTURES}/shared-morph.glb" "${A3M_FIXTURES}/external-buffer.glb"
+  "${A3M_FIXTURES}/geometry.bin"
+  COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/a3m_fixtures.py" "${A3M_FIXTURES}"
+  DEPENDS a3m_fixtures.py rain_street.gltf VERBATIM)
+add_custom_target(alloy3d_a3m_fixtures DEPENDS "${A3M_FIXTURES}/shared-morph.glb"
+  "${A3M_FIXTURES}/external-buffer.glb" "${A3M_FIXTURES}/geometry.bin")
+add_dependencies(alloy3d_a3m_regression shaders alloy3d_a3m_fixtures)
+add_test(NAME a3m_regression COMMAND alloy3d_a3m_regression
+  ${CMAKE_BINARY_DIR}/shaders/shaders.metallib ${CMAKE_SOURCE_DIR}/assets/tests
+  ${CMAKE_BINARY_DIR}/external-texture-fixtures/assets/models/chunks/detail/shared_external.glb ${A3M_FIXTURES})
+set_tests_properties(a3m_regression PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77 TIMEOUT 60)
+
 add_executable(alloy3d_streaming_regression streaming_regression.cpp)
 target_link_libraries(alloy3d_streaming_regression PRIVATE Alloy3D::application)
 add_test(NAME streaming_regression COMMAND alloy3d_streaming_regression)
@@ -401,6 +417,7 @@ add_custom_command(OUTPUT "${EXTERNAL_TEXTURE_FIXTURES}/assets/models/chunks/det
     "${CMAKE_SOURCE_DIR}/assets/tests/normals/mirrored_uv.glb" VERBATIM)
 add_custom_target(alloy3d_external_texture_fixtures DEPENDS "${EXTERNAL_TEXTURE_FIXTURES}/assets/models/chunks/detail/shared_external.glb")
 add_dependencies(alloy3d_external_texture_regression alloy3d_external_texture_fixtures)
+add_dependencies(alloy3d_a3m_regression alloy3d_external_texture_fixtures)
 add_test(NAME external_texture_regression COMMAND alloy3d_external_texture_regression
   ${CMAKE_BINARY_DIR}/shaders/shaders.metallib ${EXTERNAL_TEXTURE_FIXTURES})
 set_tests_properties(external_texture_regression PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77 TIMEOUT 90)

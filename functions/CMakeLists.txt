@@ -18,6 +18,8 @@ set(SOURCES
   src/memory_cache.mm
   src/game_pad.mm
   src/keyboard.mm
+  src/a3m.mm
+  src/a3m_scene.mm
   src/model.mm
   src/texture.mm
 )

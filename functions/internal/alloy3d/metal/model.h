@@ -52,6 +52,8 @@
 @interface MetalModel : NSObject
 
 @property(readonly) BOOL loaded;
+// Diagnostics only: an existing on-disk geometry cache was consumed.
+@property(readonly) BOOL geometryCacheHit;
 // Conservative aggregate for the current pose. No vertex readback.
 @property(readonly) alloy3d::Bounds3D casterBounds;
 @property(readonly) NSArray<ModelPart *> *_Nonnull parts;

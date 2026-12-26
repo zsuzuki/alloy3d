@@ -22,6 +22,7 @@ option(ALLOY3D_BUILD_FOREST "Build the forest atmosphere sample app" ${ALLOY3D_B
 option(ALLOY3D_BUILD_OPEN_WORLD "Build the 5 km streaming sample" ${ALLOY3D_BUILD_VIEWER})
 option(ALLOY3D_BUILD_RAIN_STREET "Build the Rain Street reference scene (requires two local GLBs)" OFF)
 option(ALLOY3D_INSTALL "Enable install rules for Alloy3D library targets and headers" ON)
+option(ALLOY3D_BUILD_CONVERTER "Build the GLB to A3M converter" ${ALLOY3D_BUILD_VIEWER})
 option(ALLOY3D_BUILD_TESTS "Build Metal regression tests and render benchmark" OFF)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -92,8 +93,15 @@ add_subdirectory(functions)
 add_library(Alloy3D::functions ALIAS functions)
 add_library(Alloy3D::application ALIAS application)
 
+if(ALLOY3D_BUILD_CONVERTER)
+  add_executable(alloy3d-convert tools/convert.mm)
+  target_include_directories(alloy3d-convert PRIVATE functions/src third_party/cgltf)
+  target_link_libraries(alloy3d-convert PRIVATE Alloy3D::functions)
+endif()
+
 target_link_libraries(functions
   PUBLIC
+    z
     ${METAL_FRAMEWORK}
     ${METALKIT_FRAMEWORK}
     ${GAMECONTROLLER_FRAMEWORK}
