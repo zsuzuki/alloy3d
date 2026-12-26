@@ -48,6 +48,26 @@ MTLCullMode ModelCullMode(ModelPart *part, int parity)
   return !winding ? MTLCullModeNone : winding < 0 ? MTLCullModeFront : MTLCullModeBack;
 }
 
+// One previous submission, not one copy per in-flight page. The base uniform
+// prefix survives page rotation; compacted and transparent ranges never do.
+struct InstanceHistory
+{
+  static constexpr size_t             threshold = 4096, blockSize = 64;
+  std::vector<alloy3d::ModelInstance> previous;
+  std::vector<uint8_t>                validPages;
+  simd_float4x4                       views[3]{};
+  bool                                hasTransforms = false;
+
+  void finish(std::vector<alloy3d::ModelInstance> &current)
+  {
+    if (current.size() >= threshold)
+      previous.swap(current);
+    else
+      previous.clear();
+    current.clear();
+  }
+};
+
 struct DrawText3D
 {
   TextTexturePtr texture;
@@ -530,6 +550,8 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   std::vector<DrawModel3D>                            drawModelList_;
   std::vector<alloy3d::ModelInstance>                 modelInstances_;
   std::vector<simd_float4x4>                          instanceTransforms_;
+  InstanceHistory                                     instanceHistory_;
+  alloy3d::metal::InstanceReuse                        instanceReuse_;
   std::vector<size_t>                                 visibleInstances_;
   alloy3d::metal::VertexBuffer<ModelInstanceUniforms> instanceBuffers_[3];
   NSUInteger                                          modelDrawCalls_;
@@ -1924,21 +1946,60 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
                    { return draw.instanceCount && draw.model.parts.count > 1; });
   const size_t count = deferInstanceUniforms_ ? 0 : modelInstances_.size();
   auto instances = instanceBuffers_[pageIndex_].append(device_, 0, count);
-  if (frustumCulling_ || shadowCulling_ || planar_.strength > 0 || modelLighting_.pointShadowCount ||
-      modelLighting_.shadowCasterDistance)
-    instanceTransforms_.resize(modelInstances_.size());
-  for (NSUInteger i = 0; i < modelInstances_.size(); ++i)
+  const bool   needTransforms = frustumCulling_ || shadowCulling_ || planar_.strength > 0 ||
+                                modelLighting_.pointShadowCount ||
+                                modelLighting_.shadowCasterDistance;
+  const auto   size           = modelInstances_.size();
+  if (needTransforms)
+    instanceTransforms_.resize(size);
+
+  auto      &history = instanceHistory_;
+  const auto pageBit = uint8_t(1u << pageIndex_);
+  const bool cache   = size >= InstanceHistory::threshold;
+  if (!cache)
+    history.previous.clear();
+  const bool compare  = cache && history.previous.size() == size;
+  const bool sameView = compare && !std::memcmp(&view, &history.views[pageIndex_], sizeof(view));
+  if (cache)
+    history.validPages.resize((size + InstanceHistory::blockSize - 1) / InstanceHistory::blockSize);
+
+  for (size_t first = 0; first < size;)
   {
-    const auto &source = modelInstances_[i];
-    const auto transform = BuildModelMatrix(source.position, source.rotation, source.scale);
-    if (frustumCulling_ || shadowCulling_ || planar_.strength > 0 || modelLighting_.pointShadowCount ||
-        modelLighting_.shadowCasterDistance)
-      instanceTransforms_[i] = transform;
-    if (!deferInstanceUniforms_)
-      WriteInstance(instances[i], source, simd_mul(view, transform));
+    const auto block = first / InstanceHistory::blockSize;
+    const auto end   = cache ? std::min(first + InstanceHistory::blockSize, size) : size;
+    // Padding differences can only cause a redundant rebuild, never a false hit.
+    const bool same       = compare && !std::memcmp(modelInstances_.data() + first,
+                                                    history.previous.data() + first,
+                                                    (end - first) * sizeof(alloy3d::ModelInstance));
+    uint8_t    pages      = same ? history.validPages[block] : 0;
+    const bool reuseWorld = same && needTransforms && history.hasTransforms;
+    const bool reuseBase  = !deferInstanceUniforms_ && sameView && (pages & pageBit);
+    if (reuseWorld)
+      instanceReuse_.worldTransforms += end - first;
+    if (reuseBase)
+      instanceReuse_.baseUniforms += end - first;
+    const bool writeWorld = needTransforms && !reuseWorld;
+    const bool writeBase  = !deferInstanceUniforms_ && !reuseBase;
+    if (writeWorld || writeBase)
+      for (size_t i = first; i < end; ++i)
+      {
+        const auto &source = modelInstances_[i];
+        const auto  transform =
+            reuseWorld ? instanceTransforms_[i]
+                       : BuildModelMatrix(source.position, source.rotation, source.scale);
+        if (writeWorld)
+          instanceTransforms_[i] = transform;
+        if (writeBase)
+          WriteInstance(instances[i], source, simd_mul(view, transform));
+      }
+    if (cache)
+      history.validPages[block] = deferInstanceUniforms_ ? pages & ~pageBit : pages | pageBit;
+    first = end;
   }
-  instanceUsed_      = count;
-  instancesPrepared_ = true;
+  history.views[pageIndex_] = view;
+  history.hasTransforms     = needTransforms;
+  instanceUsed_             = count;
+  instancesPrepared_        = true;
 }
 
 - (NSUInteger)shadowDrawCallCount
@@ -2434,6 +2495,11 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   }
 }
 
+- (alloy3d::metal::InstanceReuse)instanceReuse
+{
+  return instanceReuse_;
+}
+
 - (NSUInteger)modelDrawCallCount
 {
   return modelDrawCalls_;
@@ -2923,7 +2989,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
       if (phase != ScenePhase::Opaque && !mirror && !background)
       {
         drawModelList_.clear();
-        modelInstances_.clear();
+        instanceHistory_.finish(modelInstances_);
       }
     }
 
@@ -3004,11 +3070,13 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   drawTextList_.clear();
   drawModelList_.clear();
   modelInstances_.clear();
+  instanceHistory_.previous.clear();
 }
 
 // Called after the host acquires a free frame slot, before adding any draws.
 - (void)beginFrame
 {
+  instanceReuse_ = {};
   lights_.clear();
   lightsPrepared_     = false;
   lightStats_         = {};
@@ -3028,6 +3096,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
     verticesPlane_[pageIndex_].releaseUnused();
     textVertices_[pageIndex_].releaseUnused();
     instanceBuffers_[pageIndex_].releaseUnused();
+    instanceHistory_.previous.clear();
     lightBuffers_[pageIndex_].releaseUnused();
     reflectedLights_[pageIndex_].releaseUnused();
     reflection_[pageIndex_].clear();
@@ -3052,6 +3121,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   if (modelInstances_.empty())
   {
     std::vector<alloy3d::ModelInstance>{}.swap(modelInstances_);
+    instanceHistory_ = {};
     std::vector<simd_float4x4>{}.swap(instanceTransforms_);
     std::vector<size_t>{}.swap(visibleInstances_);
   }

@@ -27,6 +27,11 @@ namespace alloy3d::metal
 {
 class PostProcess;
 class PassTimings;
+struct InstanceReuse
+{
+  size_t worldTransforms = 0;
+  size_t baseUniforms    = 0;
+};
 }
 enum class ScenePhase
 {
@@ -182,6 +187,7 @@ enum class ScenePhase
                  instances:(std::span<const alloy3d::ModelInstance>)instances;
 // Number of model draw calls encoded by the most recent render, for diagnostics.
 - (NSUInteger)modelDrawCallCount;
+- (alloy3d::metal::InstanceReuse)instanceReuse;
 - (void)beginFrame;
 - (void)setTextBitmapLimit:(NSUInteger)bitmapBytes textureLimit:(NSUInteger)textureBytes;
 - (void)releaseUnusedMemory;

@@ -183,7 +183,7 @@ void Run(id<MTLDevice> device, const char *shader, const char *file, const Optio
   std::cout << "count,batch,inside,moving,pan,cull,shadows,parts,triangles,draws,shadow_draws,"
                "instance_bytes,"
                "frames,update_ms,submit_ms,encode_ms,gpu_samples,gpu_ms,pixel_hash,encode_p95_ms,"
-               "gpu_p95_ms\n"
+               "gpu_p95_ms,reused_world,reused_base\n"
             << opt.count << ',' << std::min(opt.count, opt.batch) << ',' << visible << ',' << moving
             << ',' << opt.pan << ',' << opt.cull << ',' << opt.shadows << ','
             << model.get().parts.count << ',' << triangles << ',' << draws << ',' << shadows << ','
@@ -196,7 +196,8 @@ void Run(id<MTLDevice> device, const char *shader, const char *file, const Optio
   std::cout << ',' << hash << ',' << encode[(encode.size() * 95 - 1) / 100] << ',';
   if (!gpu.empty())
     std::cout << gpu[(gpu.size() * 95 - 1) / 100];
-  std::cout << '\n';
+  const auto reuse = [h.draw instanceReuse];
+  std::cout << ',' << reuse.worldTransforms << ',' << reuse.baseUniforms << '\n';
 }
 } // namespace
 

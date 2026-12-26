@@ -231,6 +231,79 @@ static void TestInstances(Harness &h, const std::filesystem::path &root)
   [model release];
 }
 
+// Small reference batches never use the large-placement history. Place the same
+// three objects on either side of a block boundary and in the short final block.
+static void TestInstanceReuse(Harness &h, const std::filesystem::path &root)
+{
+  auto                  multi  = h.Load(root / "opaque_parts.glb");
+  auto                  single = h.Load(root / "normals.glb");
+  constexpr size_t      count  = 4097;
+  std::vector<Instance> items(count);
+  for (auto &p : items)
+    p.position.x = 20;
+  auto sample  = Placements(4);
+  items[63]    = sample[0];
+  items[64]    = sample[1];
+  items.back() = sample[2];
+  [h.draw setFrustumCulling:true];
+  alloy3d::CameraData camera;
+  auto                reference = [&](MetalModel *model)
+  {
+    std::array<Instance, 3> small{items[63], items[64], items.back()};
+    return h.Run(camera, [&] { [h.draw drawModelInstances:model instances:small]; });
+  };
+  const auto original   = reference(multi);
+  const auto deferred   = reference(single);
+  items[64].color       = {1, .1f, .2f, 1};
+  const auto tinted     = reference(multi);
+  items.back().coverage = {0, .4f};
+  const auto masked     = reference(multi);
+  items[63].position.x  = 20;
+  const auto moved      = reference(multi);
+  camera.buildModelView({.12f, 0, 0}, {.12f, 0, -1}, {0, 1, 0});
+  const auto panned = reference(multi);
+  Check(original != tinted && tinted != masked && masked != moved && moved != panned,
+        "instance history reference lacks contrast");
+
+  camera       = alloy3d::CameraData{};
+  items[63]    = sample[0];
+  items[64]    = sample[1];
+  items.back() = sample[2];
+  auto verify  = [&](MetalModel *model, const Pixels &expected, size_t world, size_t base)
+  {
+    const auto pixels = h.Run(camera, [&] { [h.draw drawModelInstances:model instances:items]; });
+    Check(expected == pixels, "stale instance data");
+    const auto reuse = [h.draw instanceReuse];
+    Check(reuse.worldTransforms == world && reuse.baseUniforms == base,
+          "unexpected transform or page reuse");
+  };
+  for (int i = 0; i < 4; ++i)
+    verify(multi, original, i ? count : 0, i >= 3 ? count : 0);
+  // Compaction in a deferred frame overwrites only the current page's prefix.
+  verify(single, deferred, count, 0);
+  verify(multi, original, count, count);
+  verify(multi, original, count, count);
+  verify(multi, original, count, 0);
+  items[64].color = {1, .1f, .2f, 1};
+  for (int i = 0; i < 3; ++i)
+    verify(multi, tinted, i ? count : count - 64, count - 64);
+  items.back().coverage = {0, .4f};
+  verify(multi, masked, count - 1, count - 1);
+  items[63].position.x = 20;
+  verify(multi, moved, count - 64, count - 65);
+  camera.buildModelView({.12f, 0, 0}, {.12f, 0, -1}, {0, 1, 0});
+  for (int i = 0; i < 4; ++i)
+    verify(multi, panned, count, i >= 3 ? count : 0);
+  [h.draw discardFrame];
+  verify(multi, panned, 0, 0);
+  [h.draw releaseUnusedMemory];
+  for (int i = 0; i < 3; ++i)
+    verify(multi, panned, 0, 0);
+  [h.draw setFrustumCulling:false];
+  [multi release];
+  [single release];
+}
+
 static std::vector<simd_float4x4> Pose(MetalModel *model)
 {
   std::vector<simd_float4x4> result([model rigCount]);
@@ -443,6 +516,7 @@ int main(int argc, char **argv)
         Harness h(device, argv[1]);
         TestNormals(h, argv[2]);
         TestInstances(h, argv[2]);
+        TestInstanceReuse(h, argv[2]);
         TestOpaqueBatching(h, argv[2]);
         TestSharing(h, argv[3]);
         if (argc > 4 && std::strcmp(argv[4], "--benchmark") == 0)
