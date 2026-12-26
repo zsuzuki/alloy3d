@@ -2039,6 +2039,13 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:nbPlanes_];
     ++drawCalls;
   }
+  // Bindings are local to this depth encoder (including each point-light face).
+  id<MTLRenderPipelineState> boundPipeline = nil;
+  MTLCullMode boundCull = MTLCullModeNone;
+  id<MTLTexture> boundTexture = nil;
+  uint32_t boundAnisotropy = 0;
+  MaterialUniforms boundMaterial{};
+  bool hasMaterial = false, fragmentMatches = false;
   const auto fromView = simd_mul(viewProjection, simd_inverse(view));
   for (const auto &draw : drawModelList_)
   {
@@ -2117,11 +2124,19 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
                           offset:offset * sizeof(ModelInstanceUniforms)
                          atIndex:BufferIndexInstances];
       const auto cullMode = ModelCullMode(part, draw.placementParity());
-      [encoder setCullMode:cullMode];
+      if (boundCull != cullMode)
+      {
+        [encoder setCullMode:cullMode];
+        boundCull = cullMode;
+      }
       const bool depthOnly = draw.fullInstanceCoverage && part.alphaMode == 0 &&
                              (part.doubleSided || cullMode != MTLCullModeNone);
-      [encoder setRenderPipelineState:depthOnly ? opaqueInstanceShadow_
-                                                : shadowPipelines_[instanced ? 2 : 1]];
+      auto pipeline = depthOnly ? opaqueInstanceShadow_ : shadowPipelines_[instanced ? 2 : 1];
+      if (boundPipeline != pipeline)
+      {
+        [encoder setRenderPipelineState:pipeline];
+        boundPipeline = pipeline;
+      }
       MaterialUniforms material{
           {float(part.alphaMode), part.alphaCutoff, float(part.doubleSided), float(part.unlit)},
           {},
@@ -2130,13 +2145,32 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
       SetWindUniforms(material, draw);
       material.highlight.w = float(part.hasIdentityTransform);
       material.rigidVertexStride = static_cast<unsigned>(part.rigidVertexStride);
-      [encoder setVertexBytes:&material length:sizeof(material) atIndex:BufferIndexMaterial];
+      if (!hasMaterial || std::memcmp(&boundMaterial, &material, sizeof(material)) != 0)
+      {
+        [encoder setVertexBytes:&material length:sizeof(material) atIndex:BufferIndexMaterial];
+        boundMaterial = material;
+        hasMaterial = true;
+        // A depth-only draw may change vertex bytes without touching fragment bytes.
+        fragmentMatches = false;
+      }
       if (!depthOnly)
       {
-        [encoder setFragmentSamplerState:[self modelSampler:draw.maxAnisotropy] atIndex:0];
-        [encoder setFragmentBytes:&material length:sizeof(material) atIndex:BufferIndexMaterial];
-        [encoder setFragmentTexture:part.texture ? part.texture : whiteTexture_
-                            atIndex:TextureIndexColor];
+        if (boundAnisotropy != draw.maxAnisotropy)
+        {
+          [encoder setFragmentSamplerState:[self modelSampler:draw.maxAnisotropy] atIndex:0];
+          boundAnisotropy = draw.maxAnisotropy;
+        }
+        if (!fragmentMatches)
+        {
+          [encoder setFragmentBytes:&material length:sizeof(material) atIndex:BufferIndexMaterial];
+          fragmentMatches = true;
+        }
+        auto texture = part.texture ?: whiteTexture_;
+        if (boundTexture != texture)
+        {
+          [encoder setFragmentTexture:texture atIndex:TextureIndexColor];
+          boundTexture = texture;
+        }
       }
       [encoder setVertexBuffer:[part vertexBufferForPage:pageIndex_] offset:0 atIndex:0];
       [part bindJointMatrices:encoder page:pageIndex_];

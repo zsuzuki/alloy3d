@@ -267,6 +267,27 @@ static void Test(Harness &h, const std::filesystem::path &root)
   auto partial = proxy(simd_float2{0, .5f});
   Check(Red(At(emptyShadow, .5)) > 180 && partial != emptyShadow && partial != shadowOnly,
         "opaque shadow pipeline ignored instance coverage");
+  // The depth-only instance updates the vertex material but not the fragment
+  // material. The next scalar draw needs the same double-sided flags on both.
+  auto mixed = [&](bool depthFirst) {
+    return h.Run(camera, [&] {
+      Quad(h.draw, 0, 0);
+      [h.draw setModelVisibility:(alloy3d::ModelVisibility3D{false, true})];
+      Instance hidden{{-.3f, 0, 1}, {}, {.6f, .6f, .6f}, {1, 1, 1, 1}, {0, 0}};
+      Instance solid{{-1.7f, 0, 1}, {}, {.3f, .3f, .3f}};
+      [h.draw drawModelInstances:caster instances:std::span(&hidden, 1)];
+      if (depthFirst)
+        [h.draw drawModelInstances:twoSided instances:std::span(&solid, 1)];
+      [h.draw drawModel:twoSided position:{-.3f, 0, 1} rotation:{0, 3.14159265f, 0}
+                   scale:{.6f, .6f, .6f} color:{1, 1, 1, 1}];
+      if (!depthFirst)
+        [h.draw drawModelInstances:twoSided instances:std::span(&solid, 1)];
+      [h.draw setModelVisibility:alloy3d::ModelVisibility3D{}];
+    });
+  };
+  auto scalarFirst = mixed(false);
+  Check(Red(At(scalarFirst, .5)) < 60 && scalarFirst == mixed(true),
+        "stale fragment material after depth-only shadow");
   [twoSided release];
   auto noCast = h.Run(camera,
                       [&]
