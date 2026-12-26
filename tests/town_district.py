@@ -103,6 +103,31 @@ assert len({int(r['scenery_shadow_cells']) for r in filtered}) == 1
 compare(filtered, baseline)
 
 
+def check_timeline():
+    assert 'cpu_begin_ms' not in filtered[0]
+    args = [exe, shaders, manifest, '--district', '2', '--stream', '--timeline']
+    refused = subprocess.run([*args, '--verify'], capture_output=True, text=True)
+    assert refused.returncode == 1 and 'excludes readback' in refused.stderr
+    result = subprocess.run(args, capture_output=True, text=True, check=True)
+    timed = list(csv.DictReader(result.stdout.splitlines()))
+    assert timed and timed[0]['origin_s'] and not any(r['origin_s'] for r in timed[1:])
+    check_visits(timed)
+    for i, row in enumerate(timed):
+        assert not row['pixel_hash'] and 'target_ms' not in row
+        cpu, begin, sent, gpu, end, collect, done = (
+            float(row[k + '_ms']) for k in ('cpu_begin', 'commit_begin', 'commit_end',
+                                            'gpu_begin', 'gpu_end', 'collect_begin', 'collect_end'))
+        assert 0 <= cpu <= begin <= sent <= collect <= done
+        assert begin <= gpu < end <= done
+        if row['kernel_begin_ms'] and row['kernel_end_ms']:
+            assert begin <= float(row['kernel_begin_ms']) <= float(row['kernel_end_ms']) <= done
+        if i >= 3:
+            assert float(timed[i-3]['collect_end_ms']) <= cpu
+
+
+check_timeline()
+
+
 def check_streamed(side, work, missing=None, data=root):
     rows = replay(side, '--stream', data=data)
     check_visits(rows, missing)

@@ -2,7 +2,7 @@
 import sys
 
 sys.path.insert(0, sys.argv[1])
-from district import VISITS, summarize
+from district import VISITS, summarize, timeline_spans
 from district_images import select_frames
 
 
@@ -19,6 +19,38 @@ def check_frame_selection():
 
 
 check_frame_selection()
+
+
+def check_timeline():
+    # CPU work starts 1 ms after the target. The previous buffer still runs
+    # while this one is sent. Driver and GPU timestamps need not serialize.
+    row = dict(frame=7, target_ms=10, cpu_begin_ms=11, commit_begin_ms=12, commit_end_ms=13,
+               kernel_begin_ms=14, kernel_end_ms=16, gpu_begin_ms=18, gpu_end_ms=20,
+               collect_begin_ms=19, collect_end_ms=21, gpu_ms=2)
+    spans = timeline_spans(row, 15, True)
+    assert spans == dict(target_to_end_ms=10, commit_call_ms=1, commit_to_gpu_ms=5,
+                         post_commit_gap_ms=3, driver_ms=2, slot_wait_ms=2,
+                         before_cpu_ms=1, cpu_to_commit_ms=1,
+                         previous_gpu_ms=3, to_driver_ms=0, scheduling_ms=1,
+                         after_scheduling_ms=2, gpu_tail_ms=2)
+    # A return from commit after GPU start is legal. Keep the actual interval
+    # when the GPU overlaps the previous buffer and driver work.
+    spans = timeline_spans(dict(row, kernel_end_ms=19, commit_end_ms=19), 19, False)
+    assert spans['commit_to_gpu_ms'] == spans['after_scheduling_ms'] == 0
+    assert spans['gpu_tail_ms'] == spans['gpu_interval_ms'] == 1
+    spans = timeline_spans(dict(row, kernel_end_ms=''), 11, False)
+    assert spans['unresolved_ms'] == 6 and 'scheduling_ms' not in spans
+    for changes in (dict(kernel_end_ms=13), dict(kernel_begin_ms='', kernel_end_ms='nan'),
+                    dict(gpu_ms=3), dict(gpu_begin_ms='nan'),
+                    dict(cpu_begin_ms=14), dict(commit_end_ms=11), dict(collect_end_ms=19)):
+        try:
+            timeline_spans(dict(row, **changes), 15, False)
+        except ValueError:
+            continue
+        raise AssertionError(f'accepted invalid timestamps {changes}')
+
+
+check_timeline()
 
 
 def route():
@@ -71,6 +103,26 @@ assert run['lod']['far_requests'] == 0 and run['lod']['max_far_wait_ms'] is None
 paced = summarize((dict(r, pace_hz='120') for r in rows), True, True)
 assert 'gpu_interval_ms' not in paced['times']['all'] and 'worst_p99_ms' not in paced
 assert 'longest_completion_interval' not in paced and 'completion_overruns' not in paced
+assert 'timeline' not in paced and 'timeline' not in run
+
+
+def timed_route():
+    for i, row in enumerate(rows):
+        now = i * 10
+        yield dict(row, pace_hz='120', target_ms=now, cpu_begin_ms=now+1, commit_begin_ms=now+2,
+                   commit_end_ms=now+3, kernel_begin_ms=now+3, kernel_end_ms=now+4,
+                   gpu_begin_ms=now+5, gpu_end_ms=now+7, collect_begin_ms=now+20,
+                   collect_end_ms=now+21, gpu_ms=2)
+
+
+timed = list(timed_route())
+for i in (1, 100, 101, 150):
+    timed[i] = dict(timed[i], gpu_begin_ms=i*10+7, gpu_end_ms=i*10+9)
+report = summarize(iter(timed), True, True)['timeline']
+assert report['all']['target_to_end_ms']['over_120'] == 3
+assert report['over_120']['after_scheduling_ms']['median'] == 3
+assert report['first_over_120']['target_to_end_ms']['count'] == 2
+assert report['worst']['frame'] == 100 and report['longest_over_120'] == 2
 
 # Exclude warmup, keep consecutive late frames separate and never wrap the last slot.
 steady = rows.copy()

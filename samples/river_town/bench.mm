@@ -17,6 +17,7 @@
 #include <optional>
 #include <sys/resource.h>
 #include <thread>
+#include <time.h>
 
 namespace
 {
@@ -24,6 +25,12 @@ using Clock = std::chrono::steady_clock;
 using Path  = std::filesystem::path;
 using Model = std::shared_ptr<MetalModel>;
 constexpr alloy3d::DirectionalLight3D TownSun{{-.5f, -1, .3f}, {1, .96f, .86f}, .44f, .8f};
+
+// Metal command-buffer timestamps use host Mach time, which excludes sleep.
+double HostSeconds()
+{
+  return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
+}
 
 struct Placement
 {
@@ -45,6 +52,7 @@ struct BuildingRun
   DistantEquipment            distant  = DistantEquipment::Live;
   unsigned                    grid     = 0;
   bool                        district = false, allPlacements = false;
+  bool                        timeline = false;
   bool                        separate = false, pace = false;
   bool                        prioritize = false, adaptive = false;
   bool                        distanceLimit = false;
@@ -107,12 +115,15 @@ BuildingRun ParseBuilding(int argc, char **argv)
     if (run.district)
       Check(flag == "--hz" || flag == "--verify" || flag == "--world-shadows" ||
                 flag == "--lod-reference" || flag == "--capture" || flag == "--stream" ||
-                flag == "--pace" || flag == "--settle" || flag == "--all-placements",
+                flag == "--pace" || flag == "--settle" || flag == "--all-placements" ||
+                flag == "--timeline",
             "unexpected district option");
     if (flag == "--verify" && !run.verify)
       run.verify = true;
     else if (run.district && flag == "--all-placements" && !run.allPlacements)
       run.allPlacements = true;
+    else if (run.district && flag == "--timeline" && !run.timeline)
+      run.timeline = true;
     else if (flag == "--add-lod" && i + 2 < argc)
     {
       std::string asset = argv[++i];
@@ -229,6 +240,7 @@ BuildingRun ParseBuilding(int argc, char **argv)
         "distance limit requires automatic LOD");
   Check(!run.pace || (run.grid && run.stream && run.hz && !run.verify),
         "paced grid requires --stream --hz without readback");
+  Check(!run.timeline || !run.verify, "district timeline excludes readback");
   Check(!run.hlod || fullBlock, "block HLOD requires all four v1 building assets");
   Check(run.capture.empty() ||
             (run.verify && !run.settle && !run.stream &&
@@ -1503,6 +1515,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     bool                            reused;
     float                           height;
     double                          update, submit, encode, cpu;
+    double                          cpuBegin, commitBegin, commitEnd;
   } samples[3]{};
   DelayedParts delayed;
   IntegrationBudget budget;
@@ -1543,13 +1556,22 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     std::cout << ",first_equipment_ms,first_far_ms";
   if (run.loadStats || run.stream)
     std::cout << ",init_ms,first_frame_ms,commit_interval_ms";
-  std::cout << '\n';
-  double previousEnd = 0;
-  auto collect = [&](size_t i)
+  if (run.timeline)
   {
-    const size_t slot = i % 3;
-    auto         cmd  = h.commands[slot];
+    if (run.pace)
+      std::cout << ",target_ms";
+    std::cout << ",origin_s,cpu_begin_ms,commit_begin_ms,commit_end_ms,kernel_begin_ms,"
+                 "kernel_end_ms,gpu_begin_ms,gpu_end_ms,collect_begin_ms,collect_end_ms";
+  }
+  std::cout << '\n';
+  double origin = 0, previousEnd = 0;
+  auto   collect = [&](size_t i)
+  {
+    const size_t slot         = i % 3;
+    auto         cmd          = h.commands[slot];
+    const double collectBegin = run.timeline ? HostSeconds() : 0;
     [cmd waitUntilCompleted];
+    const double collectEnd = run.timeline ? HostSeconds() : 0;
     Check(cmd.status == MTLCommandBufferStatusCompleted, "building GPU command failed");
     const auto &s     = samples[slot];
     const auto &point = path[s.point];
@@ -1656,12 +1678,41 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       else
         std::cout << ",,," << s.interval;
     }
+    if (run.timeline)
+    {
+      // Read timestamps on ordinary slot reuse. The kernel and GPU can begin
+      // before commit returns. Preserve their actual order and missing data.
+      const auto precision = std::cout.precision(15);
+      if (run.pace)
+        std::cout << ',' << point.time * 1000.;
+      std::cout << ',';
+      if (!i)
+        std::cout << origin;
+      std::cout.precision(12);
+      for (double stamp : {s.cpuBegin,
+                           s.commitBegin,
+                           s.commitEnd,
+                           cmd.kernelStartTime,
+                           cmd.kernelEndTime,
+                           cmd.GPUStartTime,
+                           cmd.GPUEndTime,
+                           collectBegin,
+                           collectEnd})
+      {
+        std::cout << ',';
+        if (stamp > 0)
+          std::cout << (stamp - origin) * 1000;
+      }
+      std::cout.precision(precision);
+    }
     std::cout << '\n';
   };
-  size_t       point = 0, framesDrawn = 0;
-  auto         waitingSince = Clock::now();
-  const auto   routeStart   = waitingSince;
-  const size_t length       = reference.empty() ? path.size() : reference.size();
+  size_t     point = 0, framesDrawn = 0;
+  auto       waitingSince = Clock::now();
+  const auto routeStart   = waitingSince;
+  if (run.timeline)
+    origin = HostSeconds();
+  const size_t length = reference.empty() ? path.size() : reference.size();
   for (; point < length; ++framesDrawn)
     @autoreleasepool
     {
@@ -1683,6 +1734,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
         frameStart = std::max(frameStart, scheduled);
       }
       const auto cpuStart = run.district ? Clock::now() : Clock::time_point{};
+      if (run.timeline)
+        s.cpuBegin = HostSeconds();
       h.Begin(slot);
       auto       camera   = MakeCamera(p.eye, p.target, run.district ? 1600 : run.grid ? 650 : 350);
       const auto start    = Clock::now();
@@ -1782,7 +1835,11 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
         [h.commands[slot] addCompletedHandler:^(id<MTLCommandBuffer>) {
           firstFrame->store(ms(Clock::now() - begin));
         }];
+      if (run.timeline)
+        s.commitBegin = HostSeconds();
       [h.commands[slot] commit];
+      if (run.timeline)
+        s.commitEnd = HostSeconds();
       if (run.stream || run.loadStats)
       {
         const auto committed = Clock::now();
@@ -2290,7 +2347,7 @@ int main(int argc, char **argv)
             "[--no-cull] [--frames N] [--capture new-directory] OR shaders town_a.json "
             "--cargo-replay OR shaders town.json --equipment-replay OR shaders town.json "
             "--district 2|4|8 [--all-placements] [--stream [--pace | --settle]] [--hz N] [--verify] "
-            "[--world-shadows] [--lod-reference file] [--capture new-directory] "
+            "[--timeline] [--world-shadows] [--lod-reference file] [--capture new-directory] "
             "OR shaders town.json --building-lod directory [--add-lod asset directory] [--level 0|1|2 | "
             "--distance-limit] [--hz N] "
             "[--verify] [--world-shadows | --split-shadows] "

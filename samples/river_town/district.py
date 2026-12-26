@@ -49,6 +49,51 @@ def completion_overruns(samples):
     return result
 
 
+def timeline_spans(row, previous_end, paced):
+    """Durations in ms from one host clock. Scheduling can overlap commit and GPU work."""
+    cpu, begin, sent, gpu, end, collect, done = (
+        float(row[k + '_ms']) for k in ('cpu_begin', 'commit_begin', 'commit_end', 'gpu_begin',
+                                        'gpu_end', 'collect_begin', 'collect_end'))
+    start = float(row['target_ms']) if paced else previous_end
+    if not (0 <= cpu <= begin <= sent <= collect <= done < math.inf and
+            begin <= gpu < end <= done and 0 <= previous_end <= end and 0 <= start <= end and
+            math.isclose(end - gpu, float(row['gpu_ms']), rel_tol=1e-5, abs_tol=1e-5)):
+        raise ValueError(f"invalid command timeline at frame {row['frame']}")
+    budget = 'target_to_end_ms' if paced else 'gpu_interval_ms'
+    result = {budget: end - start, 'commit_call_ms': sent - begin,
+              'commit_to_gpu_ms': max(0., gpu - sent),
+              'post_commit_gap_ms': max(0., gpu - max(previous_end, sent)),
+              'slot_wait_ms': done - collect}
+
+    # Partition the budget interval once. Charge only the part of each stage
+    # left after earlier milestones and before this GPU buffer starts.
+    cursor = start
+
+    def until(stamp):
+        nonlocal cursor
+        limit = max(cursor, min(gpu, stamp))
+        elapsed = limit - cursor
+        cursor = limit
+        return elapsed
+
+    result['before_cpu_ms'] = until(cpu)
+    result['cpu_to_commit_ms'] = until(begin)
+    result['previous_gpu_ms'] = until(previous_end)
+    driver = [float(row[k]) for k in ('kernel_begin_ms', 'kernel_end_ms') if row[k] != '']
+    if not all(begin <= t <= done for t in driver) or driver != sorted(driver):
+        raise ValueError(f"invalid driver timeline at frame {row['frame']}")
+    if len(driver) == 2:
+        k0, k1 = driver
+        result['driver_ms'] = k1 - k0
+        result['to_driver_ms'] = until(k0)
+        result['scheduling_ms'] = until(k1)
+        result['after_scheduling_ms'] = until(gpu)
+    else:
+        result['unresolved_ms'] = until(gpu)
+    result['gpu_tail_ms'] = end - cursor
+    return result
+
+
 def summarize(rows, stream, paced):
     """Keep per-run tails. Never combine a paced interval with throughput samples."""
     areas = ('approach', 'entrance', 'exit')
@@ -64,6 +109,9 @@ def summarize(rows, stream, paced):
     point = peak = lag = 0
     coarser = finer = 0
     slowest = None
+    timeline = {'all': {}, 'over_120': {}, 'first_over_120': {}}
+    worst = None
+    consecutive = longest = 0
     transitions, elapsed = [], 0.0
     submitted, color, shadow = [], [], []
     overviews = []
@@ -113,6 +161,20 @@ def summarize(rows, stream, paced):
         if not (0 <= visible <= combined <= 64 and 0 <= casters <= combined <= visible + casters):
             raise ValueError(f'invalid scenery counts at frame {i}')
         if i >= WARMUP:
+            if 'cpu_begin_ms' in first:
+                spans = timeline_spans(r, float(prev['gpu_end_ms']), paced)
+                budget = 'target_to_end_ms' if paced else 'gpu_interval_ms'
+                late = spans[budget] > 1000/120
+                consecutive = consecutive + 1 if late else 0
+                longest = max(longest, consecutive)
+                if not worst or spans[budget] > worst[budget]:
+                    worst = dict(frame=i, sample=int(r['sample']), area=area, **spans)
+                for key, value in spans.items():
+                    timeline['all'].setdefault(key, []).append(value)
+                    if late:
+                        timeline['over_120'].setdefault(key, []).append(value)
+                    if consecutive == 1:
+                        timeline['first_over_120'].setdefault(key, []).append(value)
             submitted.append(combined)
             color.append(visible)
             shadow.append(casters)
@@ -174,6 +236,10 @@ def summarize(rows, stream, paced):
         result['worst_p99_ms'] = max(stats['all'][f]['p99'] for f in BUDGET)
         result['longest_completion_interval'] = slowest
         result['completion_overruns'] = completion_overruns(samples)
+    if worst:
+        result['timeline'] = {group: {k: timings(v) for k, v in data.items()}
+                              for group, data in timeline.items()}
+        result['timeline'].update(worst=worst, longest_over_120=longest)
     return result
 
 
@@ -184,6 +250,8 @@ def main():
     parser.add_argument('out', type=Path, help='new directory for raw CSVs and summary.json')
     parser.add_argument('--compare-culling', action='store_true',
                         help='also submit all static scenery as the reference')
+    parser.add_argument('--timeline', action='store_true',
+                        help='align CPU, driver and GPU timestamps and report deadline misses')
     rate = parser.add_mutually_exclusive_group()
     rate.add_argument('--hz', type=int, help='samples per route second, 3..120 (default 3)')
     rate.add_argument('--pace', action='store_true', help='one real-time 120 Hz stream run (~13 min)')
@@ -197,6 +265,8 @@ def main():
                args.town / 'assets/town.json', '--district', '8', '--hz', str(hz)]
     if args.pace:
         command.append('--pace')
+    if args.timeline:
+        command.append('--timeline')
     args.out.mkdir(parents=True)
     runs = {}
     modes = ('preload', 'stream')
@@ -216,17 +286,28 @@ def main():
             raise SystemExit(status)
         with path.open(newline='') as source:
             run = summarize(csv.DictReader(source), stream, args.pace)
+        if args.timeline and 'timeline' not in run:
+            raise ValueError('missing command timeline')
         runs.setdefault(mode, []).append(run)
         times = run['times']['all']
         p99 = ' '.join(f"{k}={times[k]['p99']:.3f}" for k in BUDGET if k in times)
         print(path.name, run['visits'], 'visits, waits', run['waits'],
               f"init={run['init_ms']:.1f}ms peak={run['peak_bytes']/1e6:.2f}MB",
               'p99', p99, flush=True)
+        if args.timeline:
+            key = 'target_to_end_ms' if args.pace else 'gpu_interval_ms'
+            budget = run['timeline']['all'][key]
+            print(f"  {key} p99={budget['p99']:.3f}ms late={budget['over_120']}/{budget['count']}"
+                  f" consecutive={run['timeline']['longest_over_120']}", flush=True)
     if len({r['samples'] for group in runs.values() for r in group}) != 1:
         raise ValueError('route sample counts differ')
     if args.pace:
         waits = runs['stream'][0]['waits']
         checks = dict(no_door_waits=not waits['approach'], no_entrance_waits=not waits['entrance'])
+        if args.timeline:
+            elapsed = runs['stream'][0]['timeline']['all']['target_to_end_ms']
+            checks['target_120'] = elapsed['p99'] <= 1000/120
+            checks['minimum_60'] = elapsed['p99'] <= 1000/60
     else:
         def mid(mode, field):
             return median(r[field] for r in runs[mode])
