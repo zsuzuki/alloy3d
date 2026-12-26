@@ -269,6 +269,10 @@ enum class Passage
 
 inline Passage CheckPassage(VisitArea area, unsigned level, bool open, bool failed, bool retired)
 {
+  // A static exterior cannot respond to the door control. An available
+  // door can still open while the room behind it is being loaded.
+  if (area == VisitArea::Approach && level == BuildingLod::distant)
+    return failed ? Passage::Blocked : Passage::Wait;
   if (area == VisitArea::Entrance)
   {
     if (!open || failed)

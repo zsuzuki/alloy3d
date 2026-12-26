@@ -149,12 +149,16 @@ struct BuildingLod
   // must separately retain resources used by frames still in flight.
   Parts desired() const { return required(active) | required(requested); }
 
-  void handoff(Parts ready)
+  void handoff(Parts ready, bool atDoor = false)
   {
     if ((required(active) & ~ready).any())
       throw std::logic_error("current building LOD was evicted before handoff");
     if ((required(requested) & ~ready).none())
       active = requested;
+    // A fast arrival can skip levels 2 and 1. The complete level 1 is a
+    // subset of level 0 and permits door control even if the floor is missing.
+    else if (atDoor && active == distant && requested == 0 && (required(1) & ~ready).none())
+      active = 1;
   }
 };
 

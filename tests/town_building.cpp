@@ -561,6 +561,23 @@ void CheckGrid()
 
 void CheckDistrict()
 {
+  using Area = VisitArea;
+  Lod jump{0, Lod::distant, true};
+  auto available = jump.required(Lod::distant) | jump.required(1);
+  jump.handoff(available);
+  Check(jump.active == Lod::distant, "unexpected intermediate LOD away from the door");
+  jump.handoff(available & ~Lod::Parts().set(Lod::Visible), true);
+  Check(jump.active == Lod::distant, "incomplete entrance facade");
+  jump.handoff(available, true);
+  Check(jump.active == 1 && jump.requested == 0, "door usable before interior");
+  jump.handoff(jump.required(0), true);
+  Check(jump.active == 0, "interior never became available");
+  Check(CheckPassage(Area::Approach, Lod::distant, false, false, true) == Passage::Wait &&
+            CheckPassage(Area::Approach, Lod::distant, false, true, true) == Passage::Blocked &&
+            CheckPassage(Area::Approach, 2, false, false, true) == Passage::Advance &&
+            CheckPassage(Area::Entrance, 2, true, false, true) == Passage::Wait &&
+            CheckPassage(Area::Entrance, 2, true, true, true) == Passage::Blocked,
+        "district door and interior readiness must be independent");
   for (unsigned side : {2u, 4u, 8u})
   {
     Check(simd_equal(DistrictOffset(0, side), simd_float3{}) &&

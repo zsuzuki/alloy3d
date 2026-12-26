@@ -103,7 +103,8 @@ BuildingRun ParseBuilding(int argc, char **argv)
     std::string_view flag(argv[i]);
     if (run.district)
       Check(flag == "--hz" || flag == "--verify" || flag == "--world-shadows" ||
-                flag == "--lod-reference" || flag == "--capture",
+                flag == "--lod-reference" || flag == "--capture" || flag == "--stream" ||
+                flag == "--pace" || flag == "--settle",
             "unexpected district option");
     if (flag == "--verify" && !run.verify)
       run.verify = true;
@@ -200,6 +201,7 @@ BuildingRun ParseBuilding(int argc, char **argv)
   if (run.district)
   {
     run.hlod = run.separate = run.visit = run.loadStats = true;
+    run.prioritize = run.adaptive = run.prefetch = run.compact = run.stream;
     run.distanceLimit = run.reference.empty();
     run.distant       = DistantEquipment::Static;
   }
@@ -689,6 +691,7 @@ struct Building
     // An unkeyed point observes the state left by the previous visit.
     if (time < 0 || time == doorTime)
       return false;
+    Check(binding && lod.active != Lod::distant, "door operated without resident equipment");
     auto      &door    = state.doors.at("Door_01");
     auto      &lamp    = mainLamp();
     const bool closing = visit && time < doorTime;
@@ -808,10 +811,16 @@ struct BuildingBlock
             Check(it != state.end(), "missing equipment state");
             NSDictionary *itemsForAsset =
                 town[@"equipment"][[NSString stringWithUTF8String:asset.id.c_str()]];
-            sources[slot].validateEquipment = [itemsForAsset, initial = it->second](const Model &m)
+            sources[slot].validateEquipment =
+                [itemsForAsset, initial = it->second, district = run.district](const Model &m)
             {
               for (ModelPart *part in m.get().parts)
                 Check(part.alphaMode != 2, "transparent equipment incompatible with HLOD");
+              if (district)
+                Check([m.get() setAnimationName:itemsForAsset[@"Door_01"][@"clip"]] &&
+                          std::abs([m.get() currentAnimationDuration] - river_town::DoorDuration) <
+                              1e-5f,
+                      "unexpected district door duration");
               river_town::EquipmentBinding probe(m, itemsForAsset, initial);
               probe.sync(initial);
             };
@@ -1065,7 +1074,7 @@ struct BuildingBlock
       if (hold && (hold & bit(b)))
         continue;
       const auto prior = b.lod.active;
-      b.lod.handoff(stream->ready(b.slot));
+      b.lod.handoff(stream->ready(b.slot), &b == entrance);
       if (prior != b.lod.active)
       {
         if (prior == Lod::distant)
@@ -1100,11 +1109,23 @@ struct BuildingBlock
   }
 
   river_town::Passage passage(const Building &shop, river_town::VisitArea area, bool open,
-                              const Stream::Snapshot &resources) const
+                              const Stream::Snapshot &resources, size_t rebuilt) const
   {
+    using namespace river_town;
+    if (area == VisitArea::Overview && stream)
+    {
+      // The flight has left the streaming radius. Open or lit buildings
+      // still need their individual far exterior, even at this distance.
+      const auto &c = resources.cache;
+      // A failed far mesh leaves the previous complete building in place.
+      // Only the shop entrance can reject a visit, never this checkpoint.
+      if (rebuilt || c.pending || c.evicted != resources.released ||
+          c.resident + c.failed != stream->requestedCount())
+        return Passage::Wait;
+    }
     // A failed component on a neighbouring shop must not block this doorway.
     bool retired = true;
-    bool failed  = stream && stream->failed(shop.slot, 0);
+    bool failed  = stream && stream->failed(shop.slot, area == VisitArea::Approach ? 1 : 0);
     if (area == river_town::VisitArea::Bank)
     {
       // Only the checkpoint between laps waits for the entire block.
@@ -1264,12 +1285,12 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
   auto m = stops[0]->equipment.get();
   // A tour may visit another shop first. Apply spindle's initial switches
   // before submitting any frame, including when streaming the equipment.
-  if (!run.grid || run.district)
+  if (!run.grid || (run.district && !run.stream))
   {
     Check([m setAnimationName:walk[@"clip"]], "missing walk clip");
     stops[0]->binding->sync(spindle);
   }
-  const float            duration = run.grid && !run.district ? 0.f : [m currentAnimationDuration];
+  const float duration = run.district ? DoorDuration : run.grid ? 0.f : [m currentAnimationDuration];
   std::vector<WalkPoint> points;
   VisitMarkers           markers;
   if (tour)
@@ -1290,11 +1311,11 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       auto model = it->equipment.get();
       Check(std::ranges::none_of(initial.doors,
                                  [](const auto &d) { return d.second.targetOpen(); }) &&
-                !it->mainLamp() && [model setAnimationName:walk[@"clip"]] &&
-                std::abs([model currentAnimationDuration] - duration) < 1e-5f,
+                !it->mainLamp() &&
+                [it->definitions[@"Door_01"][@"clip"] isEqual:walk[@"clip"]] &&
+                (!model || ([model setAnimationName:walk[@"clip"]] &&
+                            std::abs([model currentAnimationDuration] - duration) < 1e-5f)),
             "incompatible shop door or initial state");
-      if (run.verify)
-        closed[k] = ClosedAxes(model, initial);
       stops[k] = &*it;
     }
   }
@@ -1540,8 +1561,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
         if (run.prioritize)
           view.emplace(camera, p, path[s.point ? s.point - 1 : 0]);
         s.limit   = run.adaptive ? budget.limit(ms(streamStart - frameStart)) : 1;
-        s.rebuilt = block.update(
-            i, view, NeedsInterior(p.area) ? &building : nullptr, s.limit, run.prefetch);
+        const bool atDoor = NeedsInterior(p.area) || p.area == VisitArea::Approach;
+        s.rebuilt = block.update(i, view, atDoor ? &building : nullptr, s.limit, run.prefetch);
         s.resources            = block.stream->snapshot();
         s.requested            = lod.requested;
         s.streamMs             = ms(Clock::now() - streamStart);
@@ -1588,15 +1609,21 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       if (run.visit && reference.empty() && !(run.district && p.area == VisitArea::Bank))
       {
         const bool open = s.targetOpen && door.fraction() * duration >= duration - .0011f;
-        s.passage       = block.passage(building, p.area, open, s.resources);
+        s.passage       = block.passage(building, p.area, open, s.resources, s.rebuilt);
       }
       if (tour)
         for (size_t k = 0; k < stopCount; ++k)
         {
           s.doors[k] = stops[k]->doorTime;
           s.lamps[k] = stops[k]->mainLamp();
-          if (run.verify)
+          if (stops[k]->lod.active == BuildingLod::distant)
+            Check(stops[k]->state.canUseStaticExterior(), "static exterior hides live equipment");
+          if (run.verify && stops[k]->equipment)
+          {
+            if (closed[k].empty())
+              closed[k] = ClosedAxes(stops[k]->equipment.get(), stops[k]->state);
             VerifyEquipment(stops[k]->equipment.get(), stops[k]->state, closed[k]);
+          }
         }
       const auto updated = Clock::now();
       block.submit(h, base, s.grouped);
@@ -1647,7 +1674,16 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       if (s.passage == Passage::Blocked)
       {
         // A failed load is terminal for this attempt, not permission to enter.
-        if (tour && p.area == VisitArea::Entrance)
+        if (p.area == VisitArea::Approach)
+        {
+          // No equipment to animate. Resume beyond this shop's door actions.
+          do
+            ++point;
+          while (point < path.size() &&
+                 (NeedsInterior(path[point].area) || path[point].doorTime >= 0));
+          waitingSince = Clock::now();
+        }
+        else if (tour && p.area == VisitArea::Entrance)
         {
           // Resume outside at the next street action, without crossing the door.
           do
@@ -2106,7 +2142,8 @@ int main(int argc, char **argv)
             "--world-shadows | --cache-shadows] "
             "[--no-cull] [--frames N] [--capture new-directory] OR shaders town_a.json "
             "--cargo-replay OR shaders town.json --equipment-replay OR shaders town.json "
-            "--district 2|4|8 [--hz N] [--verify] [--world-shadows] [--lod-reference file] "
+            "--district 2|4|8 [--stream [--pace | --settle]] [--hz N] [--verify] "
+            "[--world-shadows] [--lod-reference file] "
             "OR shaders town.json --building-lod directory [--add-lod asset directory] [--level 0|1|2 | "
             "--distance-limit] [--hz N] "
             "[--verify] [--world-shadows | --split-shadows] "

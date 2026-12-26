@@ -2,8 +2,10 @@
 import csv
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tempfile
 
 exe, shaders, build = sys.argv[1:]
 root = Path(build)
@@ -21,8 +23,9 @@ order = ['baker', 'spindle', 'herbs', 'lane', 'wharf', 'east_store']
 assert sorted(ids) == sorted(stops)
 
 
-def replay(side, *args):
-    result = subprocess.run([exe, shaders, manifest, '--district', str(side), '--verify', *args],
+def replay(side, *args, data=root):
+    result = subprocess.run([exe, shaders, data / 'assets/town.json', '--district', str(side),
+                             '--verify', *args],
                             capture_output=True, text=True)
     if result.returncode == 77:
         sys.exit(77)
@@ -35,7 +38,7 @@ def replay(side, *args):
         levels = row['building_levels']
         assert len(levels) == 6 * side ** 2 and set(levels) <= set('0123')
         mask = sum(1 << i for i in range(side ** 2) if levels[6*i:6*i+6] == '333333')
-        assert int(row['hlod_mask']) == mask and int(row['hlod']) == mask.bit_count()
+        assert int(row['hlod_mask']) == mask and int(row['hlod']) == bin(mask).count('1')
         cell, shop = int(row['visit_cell']), row['visit_shop']
         assert row['level'] == levels[6*cell + ids.index(shop)]
         doors, lamps = row['shop_doors'].split('|'), row['shop_lamps']
@@ -48,21 +51,34 @@ def replay(side, *args):
     return rows
 
 
-def check_visits(rows):
+def check_visits(rows, missing=None):
     visits = [(lap, cell, shop) for lap in ('1', '2') for cell in ('0', '1') for shop in order]
+    denied = missing in ('interior', 'equipment')
     for area in ('approach', 'entrance', 'exit'):
+        expected = [v for v in visits if v[2] != 'herbs' or not denied or
+                    (missing == 'interior' and area == 'approach')]
         assert [(r['visit'], r['visit_cell'], r['visit_shop']) for r in rows
-                if r['area'] == area and r['passage'] == 'advance'] == visits
+                if r['area'] == area and r['passage'] == 'advance'] == expected, (area, missing)
+    blocked = [r for r in rows if r['passage'] == 'blocked']
+    assert len(blocked) == (4 if denied else 0)
+    for r in blocked:
+        assert r['visit_shop'] == 'herbs' and int(r['failed']) > 0
+        assert r['area'] == ('approach' if missing == 'equipment' else 'entrance')
     for row in rows:
         if row['area'] in ('inside', 'exit') or (
                 row['area'] == 'entrance' and row['passage'] == 'advance'):
             assert row['level'] == '0' and row['door_s'] == '0.899' and row['lamp'] == '1'
         if row['area'] == 'approach':
             half = row['visit_shop'] in ('baker', 'wharf')
-            assert row['door_s'] == ('0' if row['visit'] == '1' else '0.45' if half else '0.899')
-            assert row['door_target_open'] == str(int(row['visit'] == '2' and not half))
+            closed = row['visit'] == '1' or (missing == 'equipment' and row['visit_shop'] == 'herbs')
+            assert row['door_s'] == ('0' if closed else '0.45' if half else '0.899')
+            assert row['door_target_open'] == str(int(not closed and not half))
     overviews = [r for r in rows if r['area'] == 'overview' and r['passage'] == 'advance']
-    assert [r['shop_lamps'] for r in overviews] == ['111111000000', '1'*12, '000000111111', '0'*12]
+    on, off = '111011' if missing == 'equipment' else '111111', '000000'
+    assert [r['shop_lamps'] for r in overviews] == [on + off, on + on, off + on, off + off]
+    if missing == 'far':
+        for r in overviews[:2]:
+            assert int(r['failed']) and r['building_levels'][ids.index('herbs')] in '01'
     assert rows[-1]['pixel_hash'] == rows[0]['pixel_hash']
 
 
@@ -80,3 +96,39 @@ baseline = replay(8, '--world-shadows')
 assert len(baseline) == 329 and all(r['passage'] == 'advance' for r in baseline)
 check_visits(baseline)
 compare(replay(8), baseline)
+
+
+def check_streamed(side, work, missing=None, data=root):
+    rows = replay(side, '--stream', data=data)
+    check_visits(rows, missing)
+    for prev, row in zip(rows, rows[1:]):
+        assert int(row['pending']) <= 4
+        assert 0 <= int(row['loaded']) - int(prev['loaded']) <= int(row['integration_limit']) <= 4
+        assert int(row['loaded']) - int(row['evicted']) == int(row['resident'])
+        if not missing:
+            assert row['failed'] == '0'
+            assert row['requested_levels'] == baseline[int(row['sample'])]['building_levels']
+        if prev['passage'] == 'wait':
+            assert row['sample'] == prev['sample'] and prev['area'] in ('approach', 'entrance', 'overview')
+    for r in (rows[0], rows[-1]):
+        assert r['resident'] == r['pending'] == r['failed'] == '0'
+        assert r['loaded'] == r['released'] == r['evicted']
+        assert int(r['live_buffers']) == 2 * side ** 2
+        assert r['resident_bytes'] == r['hlod_bytes']
+    assert int(rows[-1]['released']) > int(rows[0]['released'])
+    trace = work / 'levels.txt'
+    trace.write_text(''.join(f"{r['sample']} {r['building_levels']}\n" for r in rows))
+    # Even the missing-file case must match the same displayed LOD with intact files.
+    compare(rows, replay(side, '--world-shadows', '--lod-reference', trace))
+
+
+with tempfile.TemporaryDirectory() as temp:
+    work = Path(temp)
+    check_streamed(8, work)
+    for name in ('assets', 'building-distant', *folders):
+        shutil.copytree(root / name, work / name)
+    for missing in ('interior', 'equipment', 'far'):
+        part = work / 'building-lod-shop_house_03' / f'{missing}.glb'
+        part.unlink()
+        check_streamed(2, work, missing, work)
+        shutil.copyfile(root / 'building-lod-shop_house_03' / part.name, part)

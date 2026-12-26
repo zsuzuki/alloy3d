@@ -6,6 +6,7 @@ namespace river_town
 // The first two cells are always the original harbour and its northern
 // neighbour. Larger grids add rings without changing the visit coordinates.
 inline constexpr float  DistrictPitch      = 125;
+inline constexpr float  DoorDuration       = .9f; // Checked again when each equipment GLB arrives.
 inline constexpr size_t DistrictPlacements = 68;
 inline constexpr size_t VisitedCells       = 2;
 inline constexpr size_t DistrictStops      = VisitedCells * Shops.size();
