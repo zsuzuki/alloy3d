@@ -2,6 +2,8 @@
 
 独立した制作プロジェクト `alloy3d-river-town` のローカル出力を使う。モデルや画像をAlloy3Dに取り込む必要はない。ベンチマーク自体のビルドと `town_bench` 回帰試験には外部データ不要。
 
+**街全体の目標と実行手順**は[1km四方の街で入退場と再訪を検証する](district-ja.md)を参照。以下の試験は読み込み・影・建物LODなどを個別に調べるときに使う。
+
 ```sh
 b=build/a3m-release
 t=../alloy3d-river-town/build

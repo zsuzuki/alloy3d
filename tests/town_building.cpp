@@ -1,5 +1,6 @@
 #include "building_visit.h"
 #include "building_grid.h"
+#include "district.h"
 #include <atomic>
 #include <chrono>
 #include <iostream>
@@ -558,11 +559,69 @@ void CheckGrid()
   }
 }
 
+void CheckDistrict()
+{
+  for (unsigned side : {2u, 4u, 8u})
+  {
+    Check(simd_equal(DistrictOffset(0, side), simd_float3{}) &&
+              simd_equal(DistrictOffset(1, side), simd_float3{0, 0, -125}),
+          "changed district visit origins");
+    for (size_t i = 0; i < side * side; ++i)
+    {
+      const auto offset = DistrictOffset(i, side);
+      Check(simd_all(offset >= -125.f * (side / 2)) && simd_all(offset < 125.f * (side / 2)),
+            "district exceeds tile extent");
+      for (size_t j = 0; j < i; ++j)
+        Check(simd_distance(offset, DistrictOffset(j, side)) >= 125, "overlapping harbour tiles");
+    }
+  }
+  for (unsigned hz : {0u, 1u, 60u, 120u})
+  {
+    const auto                       path = DistrictWalk(.9f, hz, 8);
+    std::array<float, DistrictStops> doors{};
+    size_t                           visits = 0, approaches = 0, entries = 0, exits = 0;
+    float                            previous = -1;
+    for (const auto &p : path)
+    {
+      Check(p.time > previous && p.cell < VisitedCells && p.shop < Shops.size() &&
+                simd_length_squared(simd_cross(p.target - p.eye, simd_float3{0, 1, 0})) > 1e-8f,
+            "invalid district camera, time or index");
+      previous = p.time;
+      const auto index = p.cell * Shops.size() + p.shop;
+      if (p.doorTime >= 0)
+        doors[index] = p.doorTime;
+      if (p.area == VisitArea::Approach)
+      {
+        Check(p.cell == visits % VisitedCells && p.visit == 1 + visits / VisitedCells &&
+                  simd_distance(p.eye, Shops[p.shop].origin + DistrictOffset(p.cell, 8)) < 7,
+              "approaching the wrong building");
+        const float expected = p.visit == 1 ? 0.f : Shops[p.shop].leaveHalfOpen ? .45f : .899f;
+        Check(doors[index] == expected, "visit lost the previous door state");
+        ++approaches;
+      }
+      if (NeedsInterior(p.area))
+        Check(doors[index] == .899f, "crossed a closed district door");
+      entries += p.area == VisitArea::Entrance;
+      exits += p.area == VisitArea::Exit;
+      if (p.area == VisitArea::Overview)
+      {
+        ++visits;
+        Check(simd_equal(p.eye, path.front().eye) && simd_equal(p.target, path.front().target) &&
+                  approaches == visits * Shops.size() && entries == approaches && exits == entries,
+              "incomplete district lap");
+      }
+    }
+    Check(visits == 4 && std::ranges::all_of(doors, [](float t) { return t == 0; }),
+          "district did not return to its initial state");
+  }
+}
+
 int main()
 {
   try
   {
     CheckGrid();
+    CheckDistrict();
     CheckTransitions();
     CheckCache();
     CheckBlock();

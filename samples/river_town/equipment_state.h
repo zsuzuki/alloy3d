@@ -34,6 +34,14 @@ struct BuildingState
   std::string                 asset;
   std::map<std::string, Door> doors;
   std::map<std::string, bool> lamps;
+
+  // The baked exterior includes closed doors and unlit emitters.
+  bool canUseStaticExterior() const
+  {
+    return std::ranges::none_of(lamps, [](const auto &l) { return l.second; }) &&
+           std::ranges::none_of(doors, [](const auto &d)
+                                { return d.second.targetOpen() || d.second.fraction() != 0; });
+  }
 };
 
 // Outer key: placement ID. Inner keys: equipment IDs from town.json.

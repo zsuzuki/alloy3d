@@ -17,7 +17,9 @@ enum class VisitArea
   Entrance,
   Inside,
   Exit,
-  Bank
+  Bank,
+  Approach,
+  Overview
 };
 inline bool NeedsInterior(VisitArea area)
 {
@@ -32,6 +34,7 @@ struct WalkPoint
   VisitArea   area  = VisitArea::Street;
   unsigned    visit = 0;
   size_t      shop  = 0; // Index into Shops on multi-building visits.
+  size_t      cell  = 0;
 };
 
 // Repeatable far-range camera path for the v1 block. Approach the first

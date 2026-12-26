@@ -46,6 +46,18 @@ int main()
     front.request(false);
     front.advance(100, .9f);
     check(front.fraction() == 0 && building.doors.at("back").fraction() == 1);
+    check(!building.canUseStaticExterior());
+    building.doors.at("back") = Door{};
+    check(!building.canUseStaticExterior()); // lamp alone
+    building.lamps.at("room") = false;
+    check(building.canUseStaticExterior());
+    front.request(true);
+    check(!building.canUseStaticExterior()); // opening before the first tick
+    front.advance(.45f, .9f);
+    front.request(false);
+    check(!building.canUseStaticExterior()); // still closing
+    front.advance(.45f, .9f);
+    check(building.canUseStaticExterior());
 
     auto invalid = [&](float dt, float duration)
     {

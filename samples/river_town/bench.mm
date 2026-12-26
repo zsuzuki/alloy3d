@@ -5,6 +5,7 @@
 #include "building_visit.h"
 #include "block_hlod.h"
 #include "building_grid.h"
+#include "district.h"
 #include <bit>
 #include <atomic>
 #include <charconv>
@@ -40,6 +41,7 @@ struct BuildingRun
 {
   DistantEquipment            distant  = DistantEquipment::Live;
   unsigned                    grid     = 0;
+  bool                        district = false;
   bool                        separate = false, pace = false;
   bool                        prioritize = false, adaptive = false;
   bool                        distanceLimit = false;
@@ -53,6 +55,10 @@ struct BuildingRun
     return {Lod::distant, Lod::distant, distant == DistantEquipment::Static};
   }
   size_t                      cells() const { return grid ? grid * grid : 1; }
+  simd_float3                 offset(size_t cell) const
+  {
+    return district ? river_town::DistrictOffset(cell, grid) : river_town::GridOffset(cell, grid);
+  }
   Path                        folder, reference, capture;
   std::map<std::string, Path> additions;
   int                         level     = -1;
@@ -65,12 +71,40 @@ struct BuildingRun
 
 BuildingRun ParseBuilding(int argc, char **argv)
 {
+  auto number = [](std::string_view text)
+  {
+    unsigned    value = 0;
+    const auto *end   = text.data() + text.size();
+    auto        parsed = std::from_chars(text.data(), end, value);
+    Check(parsed.ec == std::errc{} && parsed.ptr == end, "invalid building option value");
+    return value;
+  };
+  auto side = [&](std::string_view text)
+  {
+    const auto value = number(text);
+    Check(value == 2 || value == 4 || value == 8, "expected grid side 2, 4 or 8");
+    return value;
+  };
   BuildingRun run;
-  run.folder = argv[4];
+  run.district = std::string_view(argv[3]) == "--district";
+  if (run.district)
+  {
+    run.grid        = side(argv[4]);
+    const auto root = std::filesystem::absolute(argv[2]).parent_path().parent_path();
+    run.folder      = root / "building-lod";
+    for (std::string asset : {"shop_house_02", "shop_house_03", "warehouse_01"})
+      run.additions.emplace(asset, root / ("building-lod-" + asset));
+  }
+  else
+    run.folder = argv[4];
   Check(!run.folder.empty(), "empty building LOD directory");
   for (int i = 5; i < argc; ++i)
   {
     std::string_view flag(argv[i]);
+    if (run.district)
+      Check(flag == "--hz" || flag == "--verify" || flag == "--world-shadows" ||
+                flag == "--lod-reference" || flag == "--capture",
+            "unexpected district option");
     if (flag == "--verify" && !run.verify)
       run.verify = true;
     else if (flag == "--add-lod" && i + 2 < argc)
@@ -135,20 +169,13 @@ BuildingRun ParseBuilding(int argc, char **argv)
       run.split = true;
     else if (flag == "--world-shadows" && !run.redraw && !run.split)
       run.redraw = true;
-    else if ((flag == "--grid" || flag == "--level" || flag == "--hz" || flag == "--part-delay") &&
+    else if (flag == "--grid" && !run.grid && i + 1 < argc)
+      run.grid = side(argv[++i]);
+    else if ((flag == "--level" || flag == "--hz" || flag == "--part-delay") &&
              i + 1 < argc)
     {
-      unsigned    value = 0;
-      const char *start = argv[++i], *end = start + std::strlen(start);
-      auto        parsed = std::from_chars(start, end, value);
-      Check(parsed.ec == std::errc{} && parsed.ptr == end, "invalid building option value");
-      if (flag == "--grid")
-      {
-        Check(!run.grid && (value == 2 || value == 4 || value == 8),
-              "expected grid side 2, 4 or 8");
-        run.grid = value;
-      }
-      else if (flag == "--level")
+      const auto value = number(argv[++i]);
+      if (flag == "--level")
       {
         Check(run.level < 0 && value <= 2, "expected level 0..2");
         run.level = int(value);
@@ -170,7 +197,14 @@ BuildingRun ParseBuilding(int argc, char **argv)
   const bool fullBlock = run.additions.size() == 3 && run.additions.contains("shop_house_02") &&
                          run.additions.contains("shop_house_03") &&
                          run.additions.contains("warehouse_01");
-  Check(!run.grid || (fullBlock && !run.visit && !run.bank && !run.holdHalf && run.level < 0),
+  if (run.district)
+  {
+    run.hlod = run.separate = run.visit = run.loadStats = true;
+    run.distanceLimit = run.reference.empty();
+    run.distant       = DistantEquipment::Static;
+  }
+  Check(!run.grid || (fullBlock && (run.district || !run.visit) && !run.bank && !run.holdHalf &&
+                      run.level < 0),
         "grid requires all four assets and its own automatic walk");
   Check(!run.separate || run.grid, "separate assets require a grid");
   Check(!run.prioritize || run.stream, "priority requires --stream");
@@ -261,10 +295,13 @@ std::vector<Placement> LoadScene(Harness &h, NSArray *placements, const Path &ro
           "expected LOD 0 placement");
     Path file([p[@"file"] UTF8String]);
     Check(file == file.filename() && file.extension() == ".glb", "expected local GLB filename");
-    Model asset;
-    if (!opt.building.grid && (opt.building.folder.empty() ||
-                               (![p[@"id"] isEqual:@"spindle"] &&
-                                !opt.building.additions.contains(river_town::Name(p[@"asset"])))))
+    Model      asset;
+    const auto &run = opt.building;
+    const bool replace = run.grid ? [p[@"enterable"] boolValue]
+                                  : !run.folder.empty() &&
+                                        ([p[@"id"] isEqual:@"spindle"] ||
+                                         run.additions.contains(river_town::Name(p[@"asset"])));
+    if (!replace)
     {
       auto &shared = assets[file];
       if (!shared)
@@ -299,15 +336,23 @@ NSDictionary *ReadTown(const Path &manifest)
   return town;
 }
 
-// Keep the production placement order within every copy, but give each
-// placement independent equipment state. No river, terrain or props are tiled.
+// The original stress test copies buildings only. Districts preserve the
+// entire manifest order, including the ground, water and shared props.
 NSDictionary *GridTown(NSDictionary *town, const BuildingRun &run)
 {
   auto templates = [NSMutableArray array];
+  size_t buildings = 0;
   for (NSDictionary *p in town[@"placements"])
-    if ([p[@"enterable"] boolValue])
+  {
+    buildings += [p[@"enterable"] boolValue];
+    if (run.district || [p[@"enterable"] boolValue])
       [templates addObject:p];
-  Check(templates.count == river_town::Shops.size(), "expected the six v1 buildings");
+  }
+  Check(buildings == river_town::Shops.size(), "expected the six v1 buildings");
+  if (run.district)
+    Check(Number(town[@"size_m"]) == river_town::DistrictPitch &&
+              templates.count == river_town::DistrictPlacements,
+          "expected the 125 m v1 harbour");
   auto placements = [NSMutableArray array];
   for (size_t cell = 0; cell < run.cells(); ++cell)
     for (NSDictionary *source in templates)
@@ -315,7 +360,7 @@ NSDictionary *GridTown(NSDictionary *town, const BuildingRun &run)
       auto p = [NSMutableDictionary dictionaryWithDictionary:source];
       if (cell)
         p[@"id"] = [NSString stringWithFormat:@"%zu.%@", cell, source[@"id"]];
-      auto v         = Vector(source[@"position"]) + river_town::GridOffset(cell, run.grid);
+      auto v         = Vector(source[@"position"]) + run.offset(cell);
       p[@"position"] = @[ @(v.x), @(v.y), @(v.z) ];
       [placements addObject:p];
     }
@@ -671,6 +716,8 @@ struct Building
                 inPassage || std::hypot(offset.x, offset.z) < 9.f,
                 distanceSquared,
                 run.distant != DistantEquipment::Live);
+    if (run.district && lod.requested == Lod::distant && !state.canUseStaticExterior())
+      lod.requested = 2;
     return height;
   }
 };
@@ -800,14 +847,11 @@ struct BuildingBlock
           continue;
         const auto    id          = river_town::Name(items[i][@"id"]);
         auto         &initial     = state.at(id);
-        const auto    slot = slots.at(initial.asset) + (run.separate ? i / cellSize * types : 0);
+        const auto    slot =
+            slots.at(initial.asset) + (run.separate ? buildings.size() / cellSize * types : 0);
         NSDictionary *definitions = town[@"equipment"][items[i][@"asset"]];
         if (distant)
-          Check(std::ranges::none_of(initial.lamps, [](const auto &l) { return l.second; }) &&
-                    std::ranges::none_of(
-                        initial.doors,
-                        [](const auto &d)
-                        { return d.second.targetOpen() || d.second.fraction() != 0; }),
+          Check(initial.canUseStaticExterior(),
                 "distant equipment requires closed doors and unlit lamps");
         auto &proxy = frozen[slot % types];
         if (shared && !proxy)
@@ -866,7 +910,7 @@ struct BuildingBlock
     for (size_t cell = 0; cell < run.cells(); ++cell)
       @autoreleasepool
       {
-        const auto offset = river_town::GridOffset(cell, run.grid);
+        const auto offset = run.offset(cell);
         Model      model;
         if (cell && !run.separate)
           model = result.front().model;
@@ -901,7 +945,7 @@ struct BuildingBlock
                 level == river_town::BuildingLod::distant ? b.frozen : b.equipment;
             if (!b.placement.shadow || scene.size() != (modelEquipment ? 2u : 1u) ||
                 (modelEquipment && scene.back().model != modelEquipment) ||
-                b.index != buildings.front().index + cell * cellSize + i)
+                b.index != placements.front().index + i)
               return;
             for (ModelPart *part in modelEquipment.get().parts)
               if (part.alphaMode == 2)
@@ -1200,9 +1244,9 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
   const bool                           multiple = block.buildings.size() > 1;
   const bool                           tour     = run.visit && multiple;
   const bool                           allBuildings = tour && run.additions.size() == 3;
-  const size_t                         stopCount    = allBuildings ? Shops.size() : ThreeShopCount;
-  std::array<Building *, Shops.size()> stops{};
-  std::array<DoorAxes, Shops.size()>   closed;
+  const size_t stopCount = run.district ? DistrictStops : allBuildings ? Shops.size() : ThreeShopCount;
+  std::array<Building *, DistrictStops> stops{};
+  std::array<DoorAxes, DistrictStops>   closed;
   stops[0]         = &block.buildings[block.spindle];
   auto          ms = [](auto dt) { return std::chrono::duration<double, std::milli>(dt).count(); };
   const double  initMs     = ms(Clock::now() - begin);
@@ -1218,26 +1262,29 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
             [frames isKindOfClass:[NSArray class]],
         "invalid spindle walk");
   auto m = stops[0]->equipment.get();
-  if (!run.grid)
-    Check([m setAnimationName:walk[@"clip"]], "missing walk clip");
   // A tour may visit another shop first. Apply spindle's initial switches
   // before submitting any frame, including when streaming the equipment.
-  if (!run.grid)
+  if (!run.grid || run.district)
+  {
+    Check([m setAnimationName:walk[@"clip"]], "missing walk clip");
     stops[0]->binding->sync(spindle);
-  const float            duration = run.grid ? 0.f : [m currentAnimationDuration];
+  }
+  const float            duration = run.grid && !run.district ? 0.f : [m currentAnimationDuration];
   std::vector<WalkPoint> points;
   VisitMarkers           markers;
   if (tour)
   {
-    Check(block.buildings.size() == stopCount, "unexpected v1 visit count");
+    Check(block.buildings.size() == (run.district ? run.cells() * Shops.size() : stopCount),
+          "unexpected v1 visit count");
     for (size_t k = 0; k < stopCount; ++k)
     {
-      const auto &stop    = Shops[k];
-      auto       &initial = state.at(std::string(stop.id));
+      const auto &stop    = Shops[k % Shops.size()];
+      const auto  cell    = k / Shops.size();
+      auto       &initial = state.at((cell ? std::to_string(cell) + "." : "") + std::string(stop.id));
       auto it = std::ranges::find_if(block.buildings,
                                      [&](const Building &b) { return &b.state == &initial; });
       Check(it != block.buildings.end() &&
-                simd_distance(it->placement.transform.position, stop.origin) < .001f &&
+                simd_distance(it->placement.transform.position, stop.origin + run.offset(cell)) < .001f &&
                 std::abs(it->placement.transform.rotation.y - stop.yaw) < .0001f,
             "unexpected shop placement on visit route");
       auto model = it->equipment.get();
@@ -1281,7 +1328,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
                         Vector(f[@"target"]),
                         run.holdHalf ? duration * .5f : time});
     }
-  auto                   path = tour        ? ShopWalk(duration, run.hz, allBuildings)
+  auto                   path = run.district ? DistrictWalk(duration, run.hz, run.grid)
+                                : tour        ? ShopWalk(duration, run.hz, allBuildings)
                                 : run.visit ? VisitWalk(points, markers, duration, run.hz)
                                             : Resample(points, run.hz);
   std::vector<LodSample> reference;
@@ -1298,8 +1346,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     Passage                         passage;
     bool                            targetOpen, lamp;
     float                           doorTime;
-    std::array<float, Shops.size()> doors;
-    std::array<bool, Shops.size()>  lamps;
+    std::array<float, DistrictStops> doors;
+    std::array<bool, DistrictStops>  lamps;
     size_t                          readyParts, point;
     std::string                     levels, requests;
     size_t                          buildingTriangles;
@@ -1341,6 +1389,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     std::cout << ",hlod,hlod_parts,hlod_bytes,hlod_members";
   if (run.grid)
     std::cout << ",blocks,asset_sets,hlod_mask";
+  if (run.district)
+    std::cout << ",visit_cell,placements";
   if (run.pace)
     std::cout << ",pace_hz";
   if (run.adaptive)
@@ -1387,7 +1437,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     std::cout << ',' << s.shadowBytes;
     if (run.visit)
     {
-      constexpr const char *areas[]   = {"street", "entrance", "inside", "exit", "bank"};
+      constexpr const char *areas[]   = {"street", "entrance", "inside", "exit", "bank",
+                                         "approach", "overview"};
       constexpr const char *actions[] = {"advance", "wait", "blocked"};
       std::cout << ',' << point.visit << ',' << areas[size_t(point.area)] << ','
                 << actions[size_t(s.passage)] << ',' << s.targetOpen;
@@ -1427,6 +1478,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     if (run.grid)
       std::cout << ',' << run.cells() << ',' << (run.separate ? run.cells() : 1) << ','
                 << s.grouped;
+    if (run.district)
+      std::cout << ',' << point.cell << ',' << base.size();
     if (run.pace)
       std::cout << ',' << run.hz;
     if (run.adaptive)
@@ -1467,9 +1520,9 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
         frameStart = std::max(frameStart, scheduled);
       }
       h.Begin(slot);
-      auto       camera   = MakeCamera(p.eye, p.target, run.grid ? 650 : 350);
+      auto       camera   = MakeCamera(p.eye, p.target, run.district ? 1600 : run.grid ? 650 : 350);
       const auto start    = Clock::now();
-      auto      &building = *stops[p.shop];
+      auto      &building = *stops[p.cell * Shops.size() + p.shop];
       auto      &lod      = building.lod;
       auto      &shop     = building.state;
       for (auto &b : block.buildings)
@@ -1532,7 +1585,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       s.lamp            = building.mainLamp();
       s.targetOpen      = door.targetOpen();
       s.passage         = Passage::Advance;
-      if (run.visit && reference.empty())
+      if (run.visit && reference.empty() && !(run.district && p.area == VisitArea::Bank))
       {
         const bool open = s.targetOpen && door.fraction() * duration >= duration - .0011f;
         s.passage       = block.passage(building, p.area, open, s.resources);
@@ -1994,7 +2047,8 @@ void Run(id<MTLDevice> device, const char *shader, const Path &manifest, const O
 {
   NSDictionary *town  = ReadTown(manifest);
   NSDictionary *views = town[@"views"];
-  Harness       h(device, shader, 1440, 2, false, false, 900);
+  const bool    district = opt.building.district;
+  Harness       h(device, shader, district ? 2560 : 1440, 2, false, false, district ? 1600 : 900);
   h.clearColor = MTLClearColorMake(.48, .66, .79, 1);
   [h.draw setDirectionalLight:(alloy3d::DirectionalLight3D{
                                   {-.5f, -1, .3f}, {1, .96f, .86f}, .44f, .8f})];
@@ -2010,7 +2064,9 @@ void Run(id<MTLDevice> device, const char *shader, const Path &manifest, const O
     shadow.enabled    = true;
     shadow.resolution = 2048;
     shadow.bounds     = {{-65, -5, -65}, {65, 32, 65}};
-    if (opt.building.grid)
+    if (district)
+      shadow.bounds = {{-65, -5, -190}, {65, 32, 65}};
+    else if (opt.building.grid)
       shadow.bounds = {{-32, -5, -180}, {384, 32, 180}};
     if (!opt.building.folder.empty())
       return ReplayBuilding(h, shadow, town, scene, opt.building);
@@ -2050,7 +2106,8 @@ int main(int argc, char **argv)
             "--world-shadows | --cache-shadows] "
             "[--no-cull] [--frames N] [--capture new-directory] OR shaders town_a.json "
             "--cargo-replay OR shaders town.json --equipment-replay OR shaders town.json "
-            "--building-lod directory [--add-lod asset directory] [--level 0|1|2 | "
+            "--district 2|4|8 [--hz N] [--verify] [--world-shadows] [--lod-reference file] "
+            "OR shaders town.json --building-lod directory [--add-lod asset directory] [--level 0|1|2 | "
             "--distance-limit] [--hz N] "
             "[--verify] [--world-shadows | --split-shadows] "
             "[--hold-half | --bank | --visit | --grid 2|4|8 [--separate-assets] [--pace] "
@@ -2063,7 +2120,8 @@ int main(int argc, char **argv)
         opt.replay = true;
       if (argc == 4 && std::string_view(argv[3]) == "--equipment-replay")
         opt.equipment = true;
-      if (argc >= 5 && std::string_view(argv[3]) == "--building-lod")
+      if (argc >= 5 && (std::string_view(argv[3]) == "--building-lod" ||
+                        std::string_view(argv[3]) == "--district"))
         opt.building = ParseBuilding(argc, argv);
       for (int i = 3; !opt.replay && !opt.equipment && opt.building.folder.empty() && i < argc; ++i)
       {

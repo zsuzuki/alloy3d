@@ -113,7 +113,8 @@ inline constexpr std::array<ShopStop, 6> Shops{{
     {"east_store", {22, 0, 11}, std::numbers::pi_v<float>, 0, false},
 }};
 
-inline std::vector<WalkPoint> ShopWalk(float duration, unsigned hz, bool allBuildings)
+inline std::vector<WalkPoint> ShopWalk(float duration, unsigned hz, bool allBuildings,
+                                       bool prepareDoor = false)
 {
   if (!std::isfinite(duration) || std::abs(duration - .9f) > 1e-5f || hz > 120)
     throw std::invalid_argument("expected v1 shop door and walk frequency");
@@ -171,7 +172,7 @@ inline std::vector<WalkPoint> ShopWalk(float duration, unsigned hz, bool allBuil
       const auto  aisle       = local(counter ? -.2f : 0.f, 1.8f, 3.62f);
       const auto  destination = local(counter, 1.8f, counter ? 2.19f : -2.f);
       const auto  goods       = counter ? local(counter, 1.35f, -.82f) : local(2.8f, 1.3f, -3.5f);
-      move(outside, front);
+      move(outside, front, prepareDoor ? VisitArea::Approach : VisitArea::Street);
       if (visit == 1)
         move(outside, front, VisitArea::Street, 0, half);
       if (visit == 1 || stop.leaveHalfOpen)
