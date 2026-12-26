@@ -1,0 +1,163 @@
+# Alloy3D 開発の引き継ぎ
+
+**記録の基準は本体 `main` の `378111e`。次の第一候補は Phase 5.2b、雑貨店1棟の部材の非同期読み込みと解放。** ここまでの建物LODと影の比較は完了している。次の作業は提案であり、まだ実装していない。開発方針は [AGENTS.md](../AGENTS.md)、以後の進捗は [大規模描画の開発計画](large-scene-plan-ja.md) とGit履歴を確認する。
+
+## 最初の10分
+
+1. 本体で `git status -sb`、`git log -5 --oneline` を確認する。記録時点は作業ツリーに変更なし、`origin/main` より51コミット先行、未push。これはこの文書を追加する前の数。別の環境ではリモートだけで同じ内容が得られるとは限らない。`git merge-base --is-ancestor 378111e HEAD` で基準を含むか確認する。見つからなくても勝手にリセットしない。
+2. `git -C ../alloy3d-river-town status -sb` で制作側も確認する。記録時のHEADは `938e4d4` で、雑貨店の生成スクリプト・経路・文書には未コミットの作業がある。実データはローカルの `build/` に生成済み。**本体の担当は制作側を変更しない。** 別環境で不足している場合は制作担当から提供を受けるか、外部データ不要の試験から進める。
+3. [街のベンチと最新の実測](../samples/river_town/README.md) を読む。`samples/river_town/bench.mm` の `Building` と `ReplayBuilding()`、`building_lod.h` の `BuildingLod::select()`、`tests/town_building_replay.py` を確認する。
+4. 下記の手順で変更前の基準を再現する。履歴をたどるなら `7076bfd`（設備状態）→ `6f09bd9`（部材別LOD）→ `378111e`（影の分離試験）。既定の経路を残したまま新しい方式を比較できるようにする。
+
+## 次の実装：部材の非同期読み込み
+
+### 現在できること、できないこと
+
+`--building-lod` は元の配置順を保って `spindle` だけを置換する。5部材を先読みし、3段階の提出リストを作り、全段階で同一の設備モデルを共有する。`BuildingLod` は要求段階と表示段階を区別するが、実際の再生では3段階とも準備済みとして渡している。準備待ちを試すのは現状CPUテストのみ。**表示する部材が減っても、資源は解放されない。**
+
+| 段階 | 使用部材（各 `.glb`） | 三角形 / パーツ | 参照するMetal資源 |
+| --- | --- | ---: | ---: |
+| 0 | `shell`、`visible`、`interior`、`equipment` | 11,405 / 62 | 8,288,022 B |
+| 1 | `shell`、`visible`、`equipment` | 10,169 / 55 | 8,156,318 B |
+| 2 | `far`、`equipment` | 3,879 / 17 | 7,511,058 B |
+
+5部材の合計は重複を除き8,546,256 B。`level_bytes` はその段階が参照する資源、`resident_bytes` は全5部材の資源であり、プロセス全体や解放後の実メモリではない。設備と画像が共通なので、三角形数に比例してメモリが減るとは限らない。
+
+### 実装を分ける案
+
+1. **常駐管理をCPUだけで検証する。** 最初は `far` と `equipment` を確保する。接近時は `shell` と `visible`、次に `interior` を要求。現在表示中の部材と次の段階に必要な部材の和を保持し、そろったフレームで色と影の提出を一緒に切り替える。離脱時も代替が用意できるまで現在の部材を残す。遅延、失敗、要求取り消し、古い要求の遅着、急な往復を再現できるテストを先に用意する。
+2. **実際の読み込みと接続する。** [StreamingCache](../include/alloy3d/streaming_cache.h) と [谷の実装](../samples/open_world/world.h) を先に調べる。`Update()` は要求集合に含まれない常駐項目を外すため、次のLODだけを渡すと現在表示中の部材まで失う。逆に、現在の3つの `scenes` が全モデルへの強い参照を持ったままでは解放できない。部材の識別情報と常駐中の実体を分ける。
+3. **スレッドと寿命を確認する。** アプリの `CreateModelLoader()` はワーカーから利用可能だが、描画・モデル操作は所有側で行う。`StreamingCache` は単一ワーカーで、破棄時に終了を待つ。依存する資源を先に壊さない。街のベンチはアプリの `ModelPtr` ではなく `tests/render_harness.h` と `MetalModel` を使う。アプリのAPIをそのまま呼べるとは限らない。`application/src/renderer.mm` のデバイス保持と `@autoreleasepool` を参考にし、描画用の `Harness` 全体をワーカーから操作しない。
+4. **読み込み前にもLODを決められるようにする。** 現状は組み立てたLOD 0から高さを取得する。全詳細の先読みをやめた後も同じ基準で判定できるよう、詳細版の境界を事前に取得・検証する方法を決める。現在の軽量モデル自身の境界で再判定しない。投影高さの試験値は接近時0.30と1.00、離脱時0.85と0.26。中心から水平9m未満は詳細優先。全建物共通の仕様ではない。
+5. **設備状態と通行を守る。** 状態の識別子は配置IDと設備ID。GLB名、ポインター、クリップ番号ではない。扉は開度と動作方向、灯火は点灯状態を保持し、初期の全閉・消灯は初回のみ。再読み込み時は操作先を解決し直す。入口で必要な床・壁・設備が間に合わなければ進入を待ち、入室中や出口で必要な部材は外さない。描画省略を通行許可にしない。現在の経路は撮影用で、実行時の衝突判定やディスクへのセーブは未実装。
+
+### 完了の判断基準
+
+- 部材の準備待ちに、外観が消えない。元の建物と分割版、`shell` と `far`、同一の扉・光源・影を二重提出しない。カメラの視野外にある投影物も影に必要な場合がある。
+- 開きかけ・閉じかけ・全開、店だけ点灯した状態での離脱と再訪を確認する。`baker` と `lane` は同じ資産を使う別配置で、片方の操作が他方へ伝わらないこと。全段階で同じ設備モデルを使う試験と、破棄して作り直す試験を区別する。
+- 読み込みが遅れたときは、要求した段階ではなく**実際に表示した段階**の固定版と画素・命令数を比較する。非同期完了時刻の揺れは、制御した遅延を使う回帰試験と実時間の測定に分ける。
+- 先読み版と比較して、初回表示までの時間、読み込み待ち、フレームごとの取り込み負荷、常駐・保留・解放数、資源容量の最大値、CPU・GPUの分布を記録する。毎フレーム全ロード完了を待つ方式だけでは移動中の停止を検出できない。
+
+## 再現手順
+
+基準環境はApple M3 Ultra、arm64 macOS、AppleClang 21、CMake / Ninja、Metal。必要なツールは [ビルド手順](build-ja.md) を参照。以下は本体ルートから実行する。既存の `build/` と `build/a3m-release/` には比較用の結果があるので、一括削除しない。
+
+### 外部データなしの標準試験
+
+```sh
+cmake -S . -B build -DALLOY3D_BUILD_TESTS=ON -DALLOY3D_BUILD_MODEL_BENCH=ON
+cmake --build build -j 8
+ctest --test-dir build -R '^(streaming_regression|town_building|town_equipment|town_bench|shadow_regression)$' --output-on-failure
+ctest --test-dir build -j 3 --output-on-failure
+```
+
+`ALLOY3D_TOWN_BUILD_DIR` と `ALLOY3D_TOWN_CARGO_DIR` の既定は空。CMakeは前回の設定を保持する。既存の設定を変えずに試すには新しいビルド先を使う。
+
+### 制作データがある場合の追加試験
+
+制作側は `../alloy3d-river-town/build` を想定。`assets/town.json` は初回6棟・68配置・15視点のv1。`building-lod/` の `building-lod.json` と `walk.json` はそれとは別の対応表と経路。`cargo-shadow/` は木箱の移動・削除試験用。制作側の `docs/spindle-lod-ja.md`、`docs/building-lod-ja.md`、`layout/README.md` も参照する。検査用の `inspect-lod*.glb` は実行に不要。
+
+```sh
+t="$PWD/../alloy3d-river-town/build"
+(cd "$t" && shasum -a 256 -c ../layout/harbour-v1.sha256)
+(cd "$t/building-lod" && shasum -a 256 -c assets.sha256)
+```
+
+初回街区20件と部材関連12件が基準。差があれば生成や上書きをせず、版と制作状況を確認する。次の例は標準設定と分けてビルドする。片方しかない場合は該当する指定だけを使う。
+
+```sh
+b=build/town-tests
+cmake -S . -B "$b" -DALLOY3D_BUILD_TESTS=ON -DALLOY3D_BUILD_MODEL_BENCH=ON \
+  -DALLOY3D_TOWN_BUILD_DIR="$t" -DALLOY3D_TOWN_CARGO_DIR="$t/cargo-shadow"
+cmake --build "$b" -j 8
+ctest --test-dir "$b" -R '^town_|^shadow_regression$' --output-on-failure
+ctest --test-dir "$b" -j 3 --output-on-failure
+```
+
+前者の指定で `town_building_replay`、後者で `town_cargo_replay` と `town_equipment_replay` が増える。記録時は両方を有効にして**全62件成功、スキップなし、60.13秒**。記録はローカルの `build/shop-lod/fulltests.log`。テスト数や所要時間を固定の合格条件にはしない。
+
+### 街の再生と速度比較
+
+```sh
+b=build/a3m-release
+t=../alloy3d-river-town/build
+cmake -S . -B "$b" -DCMAKE_BUILD_TYPE=Release -DALLOY3D_BUILD_TESTS=ON -DALLOY3D_BUILD_MODEL_BENCH=ON
+cmake --build "$b" -j 8 --target alloy3d_town_bench
+out=$(mktemp -d build/town-run.XXXXXX)
+town() {
+  MTL_DEBUG_LAYER=0 "$b/alloy3d_town_bench" "$b/shaders/shaders.metallib" "$t/assets/town.json" "$@"
+}
+walk() { town --building-lod "$t/building-lod" "$@"; }
+town --equipment-replay > "$out/equipment.csv"
+walk --verify > "$out/walk.csv"
+walk --hold-half --verify > "$out/half.csv"
+walk --hz 60 --verify --world-shadows > "$out/reference.csv"
+walk --hz 60 --verify --split-shadows > "$out/split-check.csv"
+python3 - "$out" <<'PY'
+import csv, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+def hashes(name):
+    with (root / name).open() as f:
+        return [(int(r['frame']), r['pixel_hash']) for r in csv.DictReader(f)]
+ref = hashes('reference.csv')
+assert len(ref) == 3595 and all(i == frame and value for i, (frame, value) in enumerate(ref))
+assert ref == hashes('split-check.csv')
+print(len(ref), '枚一致')
+PY
+# 速度測定は読み戻しなし。比較順は固定→自動→自動→固定。
+walk --hz 60 --level 0 > "$out/fixed1.csv"
+walk --hz 60 > "$out/auto1.csv"
+walk --hz 60 > "$out/auto2.csv"
+walk --hz 60 --level 0 > "$out/fixed2.csv"
+```
+
+`--verify` は画素検査値を出力し、影の更新条件を検査する。別走行との画像一致はCSVの `frame` と `pixel_hash` を照合するか、外部CTestで確認する。`--hz 60` は撮影経路を時刻で補間する指定であり、実表示fpsではない。`--hold-half` は通行試験ではない。
+
+### 他の比較を再開するとき
+
+- [モデル読み込み・形状](../samples/model_bench/README.md)：`samples/model_bench/run.py` の `--check-reference`、`--compare-vertices`、`--compare-fetch`。GLB、A3M、キャッシュ初回・再利用を別々に測る。
+- [大量配置](../samples/instance_bench/README.md)：`alloy3d_instance_bench` の通常、`--world`、`--indirect`、`--gpu-cull` を比較。`--verify` はGPU選別結果の検査用、`--serial` は並行実行の影響の切り分け用。
+- [谷](open-world-ja.md)：`alloy3d_open_world_probe` の `--replay 420`、`--verify`、`--passes`。固定経路は読み込み待ちを分ける。実走行は `ALLOY3D_WORLD_TOUR=1` と `ALLOY3D_FRAME_PROFILE`、集計は `tools/frame_report.py`。
+- 過去の測定物はローカルの `build/equipment/`、`build/shop-lod/`、`build/hlod/`、`build/gpu-lod/` など。Gitには含めず、別環境では文書の手順で再測定する。
+
+## 実測から決めたこと
+
+### Phase 1〜4：読み込みと通常の描画経路
+
+- **1〜2：** GLB直読み、A3M v1、任意の自動キャッシュは同じ描画に合流する。重複形状削減で森林の葉のA3M容量が44.4%、地形が41.0%減った。容量の削減をそのまま読み込みやGPUの短縮と解釈しない。[A3M仕様](a3m-ja.md)・[実施計画](model-optimization-plan-ja.md)
+- **3：** 目標表示頻度と実表示時刻を分離。草の差分更新に加え、0.5秒ごとの資源集計でMetal資源情報を再利用し、谷のCPU更新p99を8.802→1.839msに短縮した比較がある。長時間走行では表示時刻を取得できない区間があった。接続画面は当時60Hzで、120Hzの実表示維持は未確認。[描画品質と計測](render-quality-ja.md)
+- **4：** 静的頂点112→40B（接線付き56B）、パーツごとの16/32bit索引、不透明専用シェーダー、条件付き裏面除外、描画パス内の設定再利用を導入。骨格・モーフ付きなどは従来の頂点形式。自動一括化は明示指定。A3Mの頂点共有・三角形順最適化・頂点配置は別々の任意設定。共有や順序変更で画素差が出たため既定にしない。[モデルの計画](model-roadmap-ja.md)・[配置と共有](model-instances-ja.md)
+
+### Phase 5：大規模描画
+
+以下の数値は特定の入力に対する比較で、ライブラリ全体の速度保証ではない。GPUの開始から終了までの時間には並行実行の影響がある。複数パスの時間を単純加算せず、平均完了間隔、操作の遅延、画面への実表示と区別する。
+
+| 項目 | 結果と扱い |
+| --- | --- |
+| 5.0 計測 | 固定経路、街の固定視点、合成負荷、任意のMetalパス計測を整備。転送単独、点光源の各面、コピー・計算パスの個別時間は未対応。 |
+| 5.1a 差分更新 | 通常経路で4,096件以上を64件単位で比較。ワールド行列と条件が合うMetalページを再利用。視点に依存しない永続GPU配置バッファは低可視率で容量が増えるため試験限定。 |
+| 5.1b〜c 間接描画 | CPUが件数を決める間接描画だけでは明確な改善なし。GPU選別は木箱10万個の10%表示で平均完了間隔1.835→0.747ms、50%では2.973→2.992ms。入力順を守る可視ID生成は有効だが、標準化しない。 |
+| 5.2a 樹木 | 谷の既定は145mの距離切替。投影サイズ、ディザ、独立した影LODは任意。GPUの即時2段階LODは合成負荷で広葉樹5万本表示の平均完了間隔5.030→3.721ms、針葉樹5.602→5.708ms。風・影などを含む実景に未導入。 |
+| 5.2b 谷 | 個別軽量モデル、250m、125m、62.5mの遠景を比較。細分化は命令登録が増え、125mのGPU差は測定変動内。既存の250mを維持。街に同じ値を流用しない。 |
+| 5.2b 街 | 1440×900、2x MSAA、影2048角、最大3枚並行。85地点、60Hz補間で3,595枚。遠景区間で通常命令555→510、CPU命令登録0.1983→0.1829ms。経路全体のGPU中央値0.1094→0.1095ms。1棟だけではGPUの改善を確認できない。 |
+| 5.3 影 | `CachedWorldSpace` は任意指定。静止時は完成した方向光の影を再利用する。`--split-shadows` は1モデル分の動的設備を別描画する内部試験。開扉中の影命令545→9、CPU命令登録0.2085→0.0945msだが、GPU中央値は横ばい、p95は0.1530→0.2347ms、深度16→32MiB。全面コピーを伴う方式は既定にしない。[影の仕様](shadows-ja.md) |
+
+`--world-shadows` と再利用版は同じワールド座標方式で比較する。従来の `Standard` とは演算順で画素差があり得る。街の通常・半開固定各85地点では自動LODと同じ段階の固定版、補間3,595枚では毎回更新と影再利用・分離版の画素検査値が一致した。元の単一GLBと各LODが完全一致したという意味ではない。
+
+## コードの案内とその先
+
+| 領域 | 主な入口 |
+| --- | --- |
+| モデルと読み込み | `functions/src/model.mm`、`functions/src/a3m.mm`、`functions/src/a3m_scene.mm`、`tools/convert.mm` |
+| 描画・影・資源寿命 | `functions/src/draw3d.mm`、`functions/internal/alloy3d/metal/draw3d.h`、`shaders/simple3d.metal`、`shaders/shader_def.h` |
+| GPU選別 | `functions/src/instance_culling.h`、`shaders/instance_cull.metal`、`samples/instance_bench/main.mm`。現在の可視IDは入力配列の添字で、区画をまたぐ永続IDではない。 |
+| 谷の常駐・計測 | `samples/open_world/world.h`、`tools/open_world_replay.h`、`tools/open_world_probe.mm`、`functions/internal/alloy3d/metal/pass_timings.h` |
+| 街の設備 | `samples/river_town/equipment_state.h`、`equipment_binding.h`。各扉の姿勢をまとめて適用。0.9秒のクリップ終端はループするため全開検査は0.899秒。灯火は光源と発光材を両方扱う。 |
+| 回帰試験 | `tests/CMakeLists.txt`、`tests/render_harness.h`、`tests/town_building.cpp`、`tests/town_equipment.cpp`、`tests/streaming_regression.cpp`、`tests/shadow_regression.mm` |
+
+次の順序は、性能の支配要因と制作側の進捗に応じて見直す。
+
+1. 雑貨店の非同期読み込みを検証後、制作側の部材がそろえば `shop_house_02`（`baker`、`lane`）、`shop_house_03`（`herbs`）、`warehouse_01`（`wharf`、`east_store`）へ拡大する。大量配置の合成試験は本体側で生成し、実景と区別する。
+2. 街区HLODは静的な外観だけを集約する。入室可能な建物を基本とし、橋・路地・開口を残す。扉・灯火・水面・可動荷物を焼き込まない。集約対象の配置IDを記録し、個別表示と同時に描かない。[場面の設計](large-scene-samples-ja.md)・[資産の分担](river-town-assets-ja.md)
+3. 実景でのGPU選別、区画単位の永続配置更新、テクスチャ常駐管理を測定する。影の分離は負荷条件が変わったときに再評価する。
+4. Phase 6の室内外の可視判定・Hi-Zは未実施。Apple GPUでの深度保存・追加パスの費用を含め、通常・逆深度、MSAA、開口、急旋回、遮蔽物の消失を検証する。不確かな場合は描画する。
