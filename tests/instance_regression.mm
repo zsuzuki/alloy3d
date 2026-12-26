@@ -120,7 +120,50 @@ static void TestInstances(Harness &h, const std::filesystem::path &root)
     Check(reference == batch, "mixed submissions/input lifetime changed draw order");
     [model release];
   }
-  auto textured     = h.Load(root / "textured_parts.glb");
+  // Compare interleaved state changes with isolated passes. The placements
+  // occupy disjoint cells, so their union must be identical in a single pass.
+  auto plain      = h.Load(root / "normals.glb");
+  auto textured   = h.Load(root / "textured_parts.glb");
+  auto cells      = Placements(9);
+  auto submitCell = [&](size_t i)
+  {
+    auto model = i == 3 || i == 6 ? textured : plain;
+    auto p     = cells[i];
+    p.scale *= .5f;
+    if (i == 4 || i == 5)
+      p.scale.x *= -1;
+    if (i == 1 || i == 5)
+      p.coverage = {0, .5f};
+    if (i % 3 == 1)
+    {
+      [h.draw setModelCoverage:p.coverage];
+      Individual(h.draw, model, {&p, 1});
+      [h.draw setModelCoverage:(simd_float2{0, 1})];
+    }
+    else
+      [h.draw drawModelInstances:model instances:{&p, 1}];
+  };
+  Pixels isolated;
+  for (size_t i = 0; i < cells.size(); ++i)
+  {
+    auto cell = h.Run(camera, [&] { submitCell(i); });
+    Visible(cell);
+    isolated.resize(cell.size());
+    for (size_t j = 0; j < cell.size(); ++j)
+      if (cell[j])
+      {
+        Check(!isolated[j], "state test placements overlap");
+        isolated[j] = cell[j];
+      }
+  }
+  auto combined = h.Run(camera,
+                        [&]
+                        {
+                          for (size_t i = 0; i < cells.size(); ++i)
+                            submitCell(i);
+                        });
+  Check(isolated == combined, "bindings leaked between consecutive draws");
+  [plain release];
   auto texturedCopy = [textured newInstance];
   Check(textured.parts[0].texture != nil &&
             textured.parts[0].texture == texturedCopy.parts[0].texture,

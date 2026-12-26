@@ -22,6 +22,7 @@
 #include <arm_neon.h>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <memory>
 #include <simd/simd.h>
 #include <utility>
@@ -207,7 +208,7 @@ void  SetWindUniforms(MaterialUniforms &material, const DrawModel3D &draw)
                         draw.wind.time * draw.wind.frequency};
   material.windShape = {draw.wind.baseHeight,
                         1.f / (draw.wind.tipHeight - draw.wind.baseHeight),
-                        WindPhase(draw.position),
+                        draw.wind.strength > 0 ? WindPhase(draw.position) : 0.f,
                         0};
 }
 alloy3d::Bounds3D WindBounds(alloy3d::Bounds3D bounds, const alloy3d::ModelWind3D &wind)
@@ -2316,7 +2317,6 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
 
     if (!drawModelList_.empty())
     {
-      [renderEncoder setCullMode:MTLCullModeNone];
       [self prepareInstances:mdlview];
       // One view-space list per pass, shared by regular and instanced draws.
       if (!background)
@@ -2377,13 +2377,57 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
       sunlight.control = {tile.enabled && sunlightTexture_ && matchingSun ? 1.f : 0.f,tile.edgeFade,0,0};
       [renderEncoder setFragmentBytes:&sunlight length:sizeof(sunlight) atIndex:7];
       [renderEncoder setFragmentTexture:sunlightTexture_ ? sunlightTexture_ : whiteTexture_ atIndex:7];
+      // Encoder bindings survive draws and pipeline changes, but never carry
+      // this cache across passes. Winding, depth and culling were set above.
+      id<MTLRenderPipelineState> boundPipeline = nil;
+      MTLCullMode boundCull = MTLCullModeNone;
+      bool boundBlend = false, cameraBufferBound = false;
+      uint32_t boundAnisotropy = 0;
+      ModelPart *boundPart = nil;
+      id<MTLTexture> boundTextures[9] = {};
+      auto bindTexture = [&](NSUInteger slot, id<MTLTexture> texture)
+      {
+        if (!texture)
+          texture = whiteTexture_;
+        if (boundTextures[slot] != texture)
+        {
+          [renderEncoder setFragmentTexture:texture atIndex:slot];
+          boundTextures[slot] = texture;
+        }
+      };
+      auto bindPipeline = [&](id<MTLRenderPipelineState> pipeline, MTLCullMode cull)
+      {
+        if (boundPipeline != pipeline)
+        {
+          [renderEncoder setRenderPipelineState:pipeline];
+          boundPipeline = pipeline;
+        }
+        if (boundCull != cull)
+        {
+          [renderEncoder setCullMode:cull];
+          boundCull = cull;
+        }
+      };
+      MaterialUniforms boundMaterial{};
+      bool hasMaterial = false;
+      auto bindMaterial = [&](const MaterialUniforms &material)
+      {
+        if (hasMaterial && std::memcmp(&boundMaterial, &material, sizeof(material)) == 0)
+          return;
+        [renderEncoder setVertexBytes:&material length:sizeof(material) atIndex:BufferIndexMaterial];
+        [renderEncoder setFragmentBytes:&material length:sizeof(material) atIndex:BufferIndexMaterial];
+        boundMaterial = material;
+        hasMaterial = true;
+      };
       auto drawPart = [&](const DrawModel3D &dmodel, ModelPart *part, bool blend)
       {
-        [renderEncoder setFragmentSamplerState:[self modelSampler:dmodel.maxAnisotropy] atIndex:0];
+        if (boundAnisotropy != dmodel.maxAnisotropy)
+        {
+          [renderEncoder setFragmentSamplerState:[self modelSampler:dmodel.maxAnisotropy] atIndex:0];
+          boundAnisotropy = dmodel.maxAnisotropy;
+        }
         const bool instanced = dmodel.instanceCount != 0;
-        [renderEncoder setFrontFacingWinding:MTLWindingCounterClockwise];
         const auto cullMode = ModelCullMode(part, dmodel.placementParity());
-        [renderEncoder setCullMode:cullMode];
         const bool coverage =
             part.alphaMode == 1 && dmodel.alphaToCoverage && sampleCount_ > 1 && !blend;
         // A discard-free fragment lets Metal remove hidden surfaces before shading.
@@ -2416,10 +2460,14 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
                                                                                   : int(blend)]
                                            : (instanced ? pipelineStateModelInstances_[mode]
                                                         : pipelineStateModel_[mode]);
-        [renderEncoder setRenderPipelineState:pipeline];
+        bindPipeline(pipeline, cullMode);
         if (shader)
           [renderEncoder setFragmentBytes:&parameters length:sizeof(parameters) atIndex:6];
-        [renderEncoder setDepthStencilState:depthStates[blend]];
+        if (boundBlend != blend)
+        {
+          [renderEncoder setDepthStencilState:depthStates[blend]];
+          boundBlend = blend;
+        }
         MaterialUniforms material{
             {float(part.alphaMode), part.alphaCutoff, float(part.doubleSided), float(part.unlit)},
             {dmodel.highlight.strength,
@@ -2449,22 +2497,22 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
         material.sunlightReceiver = {float(dmodel.sunlightReceiver),
                                      float(dmodel.visibility.planarReceiver && !blend), 0, 0};
         SetWindUniforms(material, dmodel);
-        [renderEncoder setVertexBytes:&material
-                               length:sizeof(material)
-                              atIndex:BufferIndexMaterial];
-        [renderEncoder setFragmentBytes:&material
-                                 length:sizeof(material)
-                                atIndex:BufferIndexMaterial];
+        bindMaterial(material);
         if (instanced)
         {
-          [renderEncoder setVertexBuffer:uniformBuff offset:0 atIndex:1];
-          [renderEncoder setFragmentBuffer:uniformBuff offset:0 atIndex:1];
+          if (!cameraBufferBound)
+          {
+            [renderEncoder setVertexBuffer:uniformBuff offset:0 atIndex:1];
+            [renderEncoder setFragmentBuffer:uniformBuff offset:0 atIndex:1];
+            cameraBufferBound = true;
+          }
           [renderEncoder setVertexBuffer:instanceBuffers_[pageIndex_].buffer()
                                   offset:dmodel.instanceOffset * sizeof(ModelInstanceUniforms)
                                  atIndex:BufferIndexInstances];
         }
         else
         {
+          cameraBufferBound = false;
           Uniforms modelUniform = *uniform;
           modelUniform.worldTransform =
               simd_mul(mdlview, BuildModelMatrix(dmodel.position, dmodel.rotation, dmodel.scale));
@@ -2474,19 +2522,17 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
           [renderEncoder setVertexBytes:&modelUniform length:sizeof(modelUniform) atIndex:1];
           [renderEncoder setFragmentBytes:&modelUniform length:sizeof(modelUniform) atIndex:1];
         }
-        [renderEncoder setVertexBuffer:[part vertexBufferForPage:pageIndex_] offset:0 atIndex:0];
-        [part bindJointMatrices:renderEncoder page:pageIndex_];
-        [renderEncoder setFragmentTexture:part.texture != nil ? part.texture : whiteTexture_
-                                  atIndex:TextureIndexColor];
-        [renderEncoder setFragmentTexture:part.normalTexture ? part.normalTexture : whiteTexture_
-                                  atIndex:2];
-        [renderEncoder
-            setFragmentTexture:part.roughnessTexture ? part.roughnessTexture : whiteTexture_
-                       atIndex:3];
-        [renderEncoder
-            setFragmentTexture:part.occlusionTexture ? part.occlusionTexture : whiteTexture_
-                       atIndex:4];
-        [renderEncoder setFragmentTexture:part.emissiveTexture ? part.emissiveTexture : whiteTexture_ atIndex:8];
+        if (boundPart != part)
+        {
+          [renderEncoder setVertexBuffer:[part vertexBufferForPage:pageIndex_] offset:0 atIndex:0];
+          [part bindJointMatrices:renderEncoder page:pageIndex_];
+          bindTexture(TextureIndexColor, part.texture);
+          bindTexture(2, part.normalTexture);
+          bindTexture(3, part.roughnessTexture);
+          bindTexture(4, part.occlusionTexture);
+          bindTexture(8, part.emissiveTexture);
+          boundPart = part;
+        }
         auto issue = [&] {
           [renderEncoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
                                     indexCount:part.indexCount
@@ -2501,10 +2547,8 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
         if (!blend && !mirror && !background && outline.w > 0)
         {
           material.outline = outline;
-          [renderEncoder setRenderPipelineState:outlinePipeline_[instanced]];
-          [renderEncoder setCullMode:MTLCullModeNone];
-          [renderEncoder setVertexBytes:&material length:sizeof(material) atIndex:BufferIndexMaterial];
-          [renderEncoder setFragmentBytes:&material length:sizeof(material) atIndex:BufferIndexMaterial];
+          bindPipeline(outlinePipeline_[instanced], MTLCullModeNone);
+          bindMaterial(material);
           issue();
         }
         if (!part.unlit && uniform->punctualCount && !lightStats_.used)
