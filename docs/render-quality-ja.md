@@ -43,6 +43,20 @@ build/alloy3d_open_world.app/Contents/MacOS/alloy3d_open_world
 
 表示通知とGPU完了通知は順序を問わずフレーム番号で結合する。終了時に最後の数件が欠ける場合がある。表示通知を待つために描画を止めることはない。
 
+### CSVを集計する
+
+```sh
+python3 tools/frame_report.py build/tour-60.csv build/tour-120.csv
+python3 tools/frame_report.py --skip 120 --json build/tour-120.csv
+```
+
+標準では先頭60フレームを除外する。表示fpsは有効な表示間隔の平均の逆数で、通知がない場合は推定しない。
+`skipped` は時刻0の通知数、`unknown` は描画完了後に通知を記録できなかった件数。
+`interval_ms` は描画先が取得できなかった回も含め、その他の処理時間は描画とGPU完了を確認できた回だけを集計する。
+p95・p99は昇順で件数×割合を切り上げた順位。各列の予算超過回数は1000/120、1000/60ミリ秒との厳密な比較なので、
+16.667msのわずかなずれも数える。コマ落ちの回数ではない。表示の大きな遅れを探す目安として、
+120Hzでは12.5ms超、60Hzでは25ms超の表示間隔も別に出す。旧CSVでは表示実績がないためコールバック間隔を代用しない。
+
 ## MSAA
 
 起動時の `ApplicationLoop::GetRenderOptions()` でサンプル数を指定します。

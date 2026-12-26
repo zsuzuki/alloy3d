@@ -328,6 +328,7 @@ foreach(SUITE material shadow)
   set_tests_properties(shader_${SUITE} PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77)
 endforeach()
 
+add_test(NAME frame_report COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/frame_report.py")
 add_executable(alloy3d_frame_profile_regression frame_profile_regression.cpp)
 target_include_directories(alloy3d_frame_profile_regression PRIVATE ../application/src)
 add_test(NAME frame_profile_regression COMMAND alloy3d_frame_profile_regression
