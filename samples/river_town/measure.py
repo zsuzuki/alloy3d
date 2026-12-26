@@ -36,6 +36,10 @@ def report(writer, route, mode, runs):
     if mode == 'stream':
         lag = [sum(r['requested_levels'] != r['building_levels'] for r in run) for run in runs]
         writer.writerow([route, mode, 'lag_frames', *distribution(lag)])
+    if route == 'visit':
+        for area in ('entrance', 'bank'):
+            waits = [sum(r['area'] == area and r['passage'] == 'wait' for r in run) for run in runs]
+            writer.writerow([route, mode, area + '_wait_frames', *distribution(waits)])
     for field in ('init_ms', 'first_frame_ms'):
         record(field, first, field)
     for field in ('update_ms', 'submit_ms', 'encode_ms', 'gpu_ms', 'commit_interval_ms',
@@ -55,7 +59,11 @@ def main():
     parser.add_argument('build', type=Path, help='Release build directory')
     parser.add_argument('town', type=Path, help='River Town build directory with all four LOD sets')
     parser.add_argument('out', type=Path, help='new directory for raw measurements and summary.csv')
+    parser.add_argument('--visit', action='store_true', help='compare two laps through all six buildings')
     args = parser.parse_args()
+    routes = {'visit': ['--visit']} if args.visit else ROUTES
+    orders = ([('preload', 'stream'), ('stream', 'preload')] if args.visit else
+              [('detail', 'preload', 'stream'), ('preload', 'stream', 'detail')])
     cmd = [args.build / 'alloy3d_town_bench', args.build / 'shaders/shaders.metallib',
            args.town / 'assets/town.json', '--building-lod', args.town / 'building-lod',
            '--hz', '60', '--load-stats']
@@ -65,10 +73,10 @@ def main():
     with (args.out / 'summary.csv').open('x', newline='') as summary:
         writer = csv.writer(summary)
         writer.writerow(['route', 'mode', 'metric', 'count', 'median', 'p95', 'p99', 'max'])
-        for route, flags in ROUTES.items():
-            paths = {mode: [] for mode in MODES}
+        for route, flags in routes.items():
+            paths = {mode: [] for mode in orders[0]}
             # Run each order and its reverse. Parse after timing, outside the measured processes.
-            for order in [('detail', 'preload', 'stream'), ('preload', 'stream', 'detail')]:
+            for order in orders:
                 for mode in (*order, *reversed(order)):
                     path = args.out / f'{route}-{mode}-{len(paths[mode])+1}.csv'
                     paths[mode].append(path)
@@ -83,7 +91,13 @@ def main():
                 for path in files:
                     with path.open(newline='') as f:
                         rows = list(csv.DictReader(f))
-                    times = [(r['time_s'], r['door_s']) for r in rows]
+                    # Waits repeat a camera sample. Keep their cost in the
+                    # distributions, compare route progress on advances only.
+                    times = [(r['time_s'], r['door_s']) for r in rows if r.get('passage') != 'wait']
+                    if args.visit and (sum(r['area'] == 'exit' for r in rows) != 12 or
+                                       any(r['passage'] == 'blocked' for r in rows) or
+                                       rows[-1]['area'] != 'bank' or rows[-1]['passage'] != 'advance'):
+                        raise ValueError(f'incomplete visits: {path}')
                     if cameras is None:
                         cameras = times
                     if len(rows) <= WARMUP or cameras != times or any(

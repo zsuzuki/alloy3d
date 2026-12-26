@@ -100,14 +100,20 @@ struct ShopStop
   std::string_view id;
   simd_float3      origin;
   float            yaw;
+  float            counterX; // Warehouse visits follow the central aisle instead.
+  bool             leaveHalfOpen;
 };
-inline constexpr std::array<ShopStop, 3> Shops{{
-    {"spindle", {5, 0, -11}, 0},
-    {"baker", {-4, 0, -11}, 0},
-    {"lane", {27, 0, -4}, -std::numbers::pi_v<float> / 2},
+inline constexpr size_t                  ThreeShopCount = 3;
+inline constexpr std::array<ShopStop, 6> Shops{{
+    {"spindle", {5, 0, -11}, 0, -2.08f, false},
+    {"baker", {-4, 0, -11}, 0, -1.82f, true},
+    {"lane", {27, 0, -4}, -std::numbers::pi_v<float> / 2, -1.82f, false},
+    {"herbs", {15.5f, 0, -11}, 0, -2.236f, false},
+    {"wharf", {5, 0, 11}, std::numbers::pi_v<float>, 0, true},
+    {"east_store", {22, 0, 11}, std::numbers::pi_v<float>, 0, false},
 }};
 
-inline std::vector<WalkPoint> ShopWalk(float duration, unsigned hz)
+inline std::vector<WalkPoint> ShopWalk(float duration, unsigned hz, bool allBuildings)
 {
   if (!std::isfinite(duration) || std::abs(duration - .9f) > 1e-5f || hz > 120)
     throw std::invalid_argument("expected v1 shop door and walk frequency");
@@ -160,28 +166,30 @@ inline std::vector<WalkPoint> ShopWalk(float duration, unsigned hz)
         const float c = std::cos(stop.yaw), s = std::sin(stop.yaw);
         return stop.origin + simd_float3{c * x + s * z, y, c * z - s * x};
       };
-      const float counter = index == 0 ? -2.08f : -1.82f;
+      const float counter = stop.counterX;
       const auto  outside = local(0, 1.8f, 6.32f), front = local(0, 1.5f, 1);
-      const auto  aisle = local(-.2f, 1.8f, 3.62f), goods = local(counter, 1.35f, -.82f);
+      const auto  aisle       = local(counter ? -.2f : 0.f, 1.8f, 3.62f);
+      const auto  destination = local(counter, 1.8f, counter ? 2.19f : -2.f);
+      const auto  goods       = counter ? local(counter, 1.35f, -.82f) : local(2.8f, 1.3f, -3.5f);
       move(outside, front);
       if (visit == 1)
         move(outside, front, VisitArea::Street, 0, half);
-      if (visit == 1 || index == 1)
+      if (visit == 1 || stop.leaveHalfOpen)
         move(outside, front, VisitArea::Entrance, half, open);
       else
         move(outside, front, VisitArea::Entrance);
       move(aisle, goods, VisitArea::Inside);
-      move(local(counter, 1.8f, 2.19f), goods, VisitArea::Inside);
+      move(destination, goods, VisitArea::Inside);
       move(aisle, goods, VisitArea::Inside);
       move(outside, front, VisitArea::Exit);
-      if (visit == 2 || index == 1)
+      if (visit == 2 || stop.leaveHalfOpen)
         move(outside, front, VisitArea::Street, open, half);
       if (visit == 2)
         move(outside, front, VisitArea::Street, half, 0);
     };
 
-    // Cross the bridge, visit both orientations of the bakery and the shop
-    // between them. Retrace the street to retire both sets of interiors.
+    // Cross the bridge and follow the storefronts. Retrace the street to
+    // retire all interiors between laps.
     if (visit == 1)
       move(bank, view);
     move(simd_float3{-20, 1.755f, 0}, view);
@@ -200,10 +208,49 @@ inline std::vector<WalkPoint> ShopWalk(float duration, unsigned hz)
     }};
     for (const auto &corner : street)
       move(corner.eye, corner.target);
+    constexpr Corner west{{13.8f, 1.787f, -3.98f}, {15.5f, 1.5f, -10}};
+    constexpr Corner east{{19, 1.755f, -4.68f}, {25, 1.5f, -4}};
+    if (allBuildings)
+    {
+      move(west.eye, west.target);
+      enter(3); // herbs
+      move(east.eye, east.target);
+    }
     enter(2);
+    if (allBuildings)
+    {
+      move(east.eye, east.target);
+      move(simd_float3{15.5f, 1.8f, -4.68f}, west.target);
+      move(west.eye, west.target);
+    }
     for (auto it = street.rbegin(); it != street.rend(); ++it)
       move(it->eye, it->target);
     move(simd_float3{5, 1.8f, -4.68f}, simd_float3{5, 1.5f, -10});
+    if (allBuildings)
+    {
+      // Cross to the warehouses and skirt the market before returning.
+      constexpr std::array<Corner, 2> crossing{{
+          {{4, 1.755f, -2.68f}, {5, 2, 8}},
+          {{4.6f, 1.779f, 1}, {5, 2, 9}},
+      }};
+      constexpr std::array<Corner, 3> quay{{
+          {{16.2f, 1.755f, 4.68f}, {22, 2, 7}},
+          {{18.3f, 1.787f, 3.98f}, {22, 2, 8}},
+          {{19.3f, 1.787f, 3.98f}, {22, 2, 9}},
+      }};
+      for (const auto &c : crossing)
+        move(c.eye, c.target);
+      enter(4); // wharf
+      for (const auto &c : quay)
+        move(c.eye, c.target);
+      enter(5); // east_store
+      for (auto it = quay.rbegin(); it != quay.rend(); ++it)
+        move(it->eye, it->target);
+      move(simd_float3{5, 1.8f, 4.68f}, simd_float3{5, 1.5f, 10});
+      for (auto it = crossing.rbegin(); it != crossing.rend(); ++it)
+        move(it->eye, it->target);
+      move(simd_float3{5, 1.8f, -4.68f}, simd_float3{5, 1.5f, -10});
+    }
     move(simd_float3{-4, 1.8f, -4.68f}, simd_float3{-4, 1.5f, -10});
     move(simd_float3{-4, 1.755f, 0}, view);
     move(simd_float3{-20, 1.755f, 0}, view);

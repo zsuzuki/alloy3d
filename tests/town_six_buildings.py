@@ -27,10 +27,10 @@ levels = {a: json.loads((d / 'building-lod.json').read_text())['levels'] for a, 
 sizes = {a: json.loads((d / 'sizes.json').read_text())['displays'] for a, d in folders.items()}
 
 
-def replay(*args, warehouse=folders['warehouse_01'], error=None):
+def replay(*args, overrides=None, error=None):
     cmd = [exe, shaders, root / 'assets/town.json', '--building-lod', folders['shop_house_01']]
     for asset in extra:
-        cmd.extend(['--add-lod', asset, warehouse if asset == 'warehouse_01' else folders[asset]])
+        cmd.extend(['--add-lod', asset, (overrides or {}).get(asset, folders[asset])])
     result = subprocess.run([*cmd, '--verify', *args], capture_output=True, text=True)
     if result.returncode == 77:
         sys.exit(77)
@@ -52,7 +52,7 @@ def check_stream(rows, expected):
         active = row['building_levels']
         assert len(active) == 6 and set(active) <= set('012')
         assert row['requested_levels'] == expected[int(row['sample'])]['building_levels']
-        assert row['level'] == active[ids.index('spindle')]
+        assert row['level'] == active[ids.index(row.get('visit_shop', 'spindle'))]
         assert int(row['building_triangles']) == sum(
             sizes[a][f'lod{k}']['triangles'] for a, k in zip(assets, active))
         assert int(row['loaded']) - int(row['evicted']) == int(row['resident'])
@@ -69,6 +69,9 @@ def compare(rows, refs):
         for key in ('sample', 'time_s', 'building_levels', 'building_triangles', 'door_s',
                     'lamp', 'draws', 'pixel_hash'):
             assert row[key] == ref[key], (row['frame'], key, row[key], ref[key])
+        if 'visit' in row:
+            for key in ('visit', 'area', 'visit_shop', 'door_target_open', 'shop_doors', 'shop_lamps'):
+                assert row[key] == ref[key], (row['frame'], key)
         if row['reused'] == '0':
             assert row['shadow_draws'] == ref['shadow_draws']
 
@@ -76,7 +79,8 @@ def compare(rows, refs):
 def compare_observed(rows, trace):
     # Re-render the exact active levels from intact files with uncached shadows.
     trace.write_text(''.join(f"{r['sample']} {r['building_levels']}\n" for r in rows))
-    compare(rows, replay('--world-shadows', '--lod-reference', trace))
+    flags = ['--visit'] if 'visit' in rows[0] else []
+    compare(rows, replay(*flags, '--world-shadows', '--lod-reference', trace))
 
 
 def settled(rows):
@@ -120,20 +124,95 @@ with tempfile.TemporaryDirectory() as tmp:
     trace = directory / 'trace.txt'
     trace.write_text('0 222\n')
     replay('--world-shadows', '--lod-reference', trace, error='invalid sample or building LOD')
-    # Only the warehouse interior is missing. Its two placements retain their
-    # exteriors, even when one needs detail before the other.
-    source = folders['warehouse_01']
-    for name in ['building-lod.json', 'sizes.json', 'equipment.glb', 'far.glb', 'shell.glb',
-                 'visible.glb', *[p.name for p in source.glob('*.png')]]:
-        shutil.copyfile(source / name, directory / name)
-    failed = replay('--stream', '--settle', warehouse=directory)
-    check_stream(failed, reference)
-    compare_observed(failed, trace)
-    final = settled(failed)
-    assert any(r['failed'] == '1' for r in final) and final[-1]['failed'] == '0'
-    for r in final:
-        for asset, requested, active in zip(assets, r['requested_levels'], r['building_levels']):
-            if asset == 'warehouse_01':
-                assert active != '0'
-            else:
-                assert active == requested
+
+
+# CSV equipment columns retain the original three-shop prefix. Placement order
+# in building_levels comes from town.json and is intentionally different.
+stops = ['spindle', 'baker', 'lane', 'herbs', 'wharf', 'east_store']
+order = ['baker', 'spindle', 'herbs', 'lane', 'wharf', 'east_store'] * 2
+
+
+def check_visits(rows, denied=()):
+    expected = [s for s in order if s not in denied]
+    for area in ('entrance', 'exit'):
+        assert [r['visit_shop'] for r in rows
+                if r['area'] == area and r['passage'] == 'advance'] == expected
+    blocked = [r for r in rows if r['passage'] == 'blocked']
+    assert [r['visit_shop'] for r in blocked] == [s for s in order if s in denied]
+    assert all(r['area'] == 'entrance' and r['failed'] == '1' for r in blocked)
+    for i, r in enumerate(rows):
+        stop = r['visit_shop']
+        k = stops.index(stop)
+        doors = r['shop_doors'].split('|')
+        assert doors[k] == r['door_s'] and r['shop_lamps'][k] == r['lamp']
+        assert r['level'] == r['building_levels'][ids.index(stop)]
+        if i:
+            prev = rows[i-1]
+            for j in range(len(stops)):
+                if j != k:
+                    assert doors[j] == prev['shop_doors'].split('|')[j]
+                    assert r['shop_lamps'][j] == prev['shop_lamps'][j]
+        if r['passage'] == 'wait':
+            assert rows[i+1]['sample'] == r['sample'] and r['area'] in ('entrance', 'bank')
+            if r['area'] == 'entrance':
+                assert r['level'] != '0' and r['requested_level'] == '0'
+        if r['area'] in ('inside', 'exit') or (r['area'] == 'entrance' and r['passage'] == 'advance'):
+            assert stop not in denied and r['level'] == '0'
+            assert r['door_s'] == '0.899' and r['lamp'] == r['door_target_open'] == '1'
+
+    banks = [r for r in rows if r['area'] == 'bank' and r['passage'] == 'advance']
+    assert [(r['shop_doors'], r['shop_lamps']) for r in banks] == [
+        ('0.899|0.45|0.899|0.899|0.45|0.899', '111111'), ('0|0|0|0|0|0', '000000')]
+    assert all(r['building_levels'] == '222222' and r['resident'] == '8' and
+               r['pending'] == '0' and r['released'] == r['evicted'] and
+               r['live_buffers'] == rows[0]['live_buffers'] and
+               r['resident_bytes'] == rows[0]['resident_bytes'] for r in banks)
+    assert int(banks[1]['released']) > int(banks[0]['released']) > 0
+    assert rows[0]['pixel_hash'] == banks[-1]['pixel_hash']
+    for stop in stops:
+        arrival = next(r for r in rows if r['visit'] == '2' and r['visit_shop'] == stop)
+        half = stop in ('baker', 'wharf')
+        assert arrival['door_s'] == ('0.45' if half else '0.899')
+        assert arrival['door_target_open'] == ('0' if half else '1') and arrival['lamp'] == '1'
+
+
+visits = replay('--visit', '--world-shadows')
+assert len(visits) == 157
+with tempfile.TemporaryDirectory() as tmp:
+    directory = Path(tmp)
+    trace = directory / 'trace.txt'
+    for mode in [(), ('--settle',)]:
+        rows = replay('--visit', '--stream', *mode)
+        check_stream(rows, visits)
+        assert all(r['failed'] == '0' for r in rows)
+        if mode:
+            compare(settled(rows), visits)
+        else:
+            check_visits(rows)
+            compare_observed(rows, trace)
+
+    # Remove the interior only in a private copy. A shared warehouse failure
+    # blocks both entrances but must not block a neighbouring store.
+    for asset, denied in [('warehouse_01', {'wharf', 'east_store'}), ('shop_house_03', {'herbs'})]:
+        broken = directory / asset
+        broken.mkdir()
+        source = folders[asset]
+        for name in ['building-lod.json', 'sizes.json', 'equipment.glb', 'far.glb', 'shell.glb',
+                     'visible.glb', *[p.name for p in source.glob('*.png')]]:
+            shutil.copyfile(source / name, broken / name)
+        overrides = {asset: broken}
+        failed = replay('--visit', '--stream', '--settle', overrides=overrides)
+        compare_observed(failed, trace)
+        check_visits(settled(failed), denied)
+        if asset == 'warehouse_01':
+            failed = replay('--stream', '--settle', overrides=overrides)
+            check_stream(failed, reference)
+            compare_observed(failed, trace)
+            final = settled(failed)
+            assert any(r['failed'] == '1' for r in final) and final[-1]['failed'] == '0'
+            for r in final:
+                for name, requested, active in zip(assets, r['requested_levels'], r['building_levels']):
+                    if name == asset:
+                        assert active != '0'
+                    else:
+                        assert active == requested

@@ -106,10 +106,13 @@ BuildingRun ParseBuilding(int argc, char **argv)
         "stream requires automatic LOD without simulated delay");
   Check(!run.settle || (run.verify && run.stream), "settle requires --stream --verify");
   Check(!run.visit || (run.level < 0 && !run.holdHalf && (!run.settle || !run.additions.empty())),
-        "visit requires automatic LOD and door motion, settle only on the three-shop walk");
+        "visit requires automatic LOD and door motion, settle only on multi-building visits");
   Check(!run.visit || run.additions.empty() ||
-            (run.additions.size() == 1 && run.additions.contains("shop_house_02")),
-        "shop visits require exactly the two bakeries in addition to spindle");
+            (run.additions.contains("shop_house_02") &&
+             (run.additions.size() == 1 ||
+              (run.additions.size() == 3 && run.additions.contains("shop_house_03") &&
+               run.additions.contains("warehouse_01")))),
+        "expected the three-shop or six-building visit route");
   Check(run.additions.empty() || (!run.split && !run.partDelay),
         "additional buildings cannot use split shadows or simulated delay");
   Check(
@@ -446,13 +449,18 @@ struct Building
         assemble(level, [&](const std::string &name) { return asset.models.at(name); });
   }
 
+  bool &mainLamp() const
+  {
+    return state.lamps.at(state.asset == "warehouse_01" ? "store_lamp" : "shop_lamp");
+  }
+
   bool applyDoor(float time, bool visit, float duration, size_t &lights)
   {
     // An unkeyed point observes the state left by the previous visit.
     if (time < 0 || time == doorTime)
       return false;
     auto      &door    = state.doors.at("Door_01");
-    auto      &lamp    = state.lamps.at("shop_lamp");
+    auto      &lamp    = mainLamp();
     const bool closing = visit && time < doorTime;
     door               = river_town::Door{closing};
     door.request(!closing && time > 0);
@@ -676,6 +684,52 @@ std::vector<LodSample> LodReference(const Path &file, size_t points, size_t buil
   return samples;
 }
 
+// Compare the actual v1 equipment poses and emitters with the placement state.
+using DoorAxes = std::map<std::string, simd_float3>;
+simd_float3 DoorAxis(MetalModel *m, const std::string &door)
+{
+  simd_float4x4 pose;
+  auto          name = [NSString stringWithUTF8String:(door + "_Leaf").c_str()];
+  NSInteger     node = [m rigIndexForName:name];
+  Check(node >= 0 && [m rigTransformAtIndex:node transform:&pose], "missing test door");
+  return simd_normalize(pose.columns[0].xyz);
+}
+
+DoorAxes ClosedAxes(MetalModel *m, const river_town::BuildingState &building)
+{
+  DoorAxes closed;
+  for (const auto &[key, door] : building.doors)
+    closed[key] = DoorAxis(m, key);
+  return closed;
+}
+
+size_t VerifyEquipment(MetalModel *m, const river_town::BuildingState &building,
+                       const DoorAxes &closed)
+{
+  for (const auto &[key, door] : building.doors)
+  {
+    const float angle = door.fraction() * std::numbers::pi_v<float> / 2;
+    Check(std::abs(simd_dot(closed.at(key), DoorAxis(m, key)) - std::cos(angle)) < .002f,
+          "door position differs from requested state");
+  }
+  size_t lights = 0;
+  for (const auto &link : [m lightSwitches])
+  {
+    bool on = building.lamps.at(link.name);
+    lights += on;
+    Check([m lightMultipliers][link.lightIndex] == float(on), "incorrect lamp multiplier");
+    bool found = false;
+    for (ModelPart *part in m.parts)
+      if ([part materialName] == link.emitter)
+      {
+        found = true;
+        Check((simd_length(part.emissive) > 0) == on, "incorrect lamp emission");
+      }
+    Check(found, "missing lamp emitter");
+  }
+  return lights;
+}
+
 void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionary *town,
                     std::vector<Placement> &base, const BuildingRun &run)
 {
@@ -686,7 +740,10 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
   BuildingBlock                        block(h, town, base, run, state);
   const bool                           multiple = block.buildings.size() > 1;
   const bool                           tour     = run.visit && multiple;
+  const bool                           allBuildings = tour && run.additions.size() == 3;
+  const size_t                         stopCount    = allBuildings ? Shops.size() : ThreeShopCount;
   std::array<Building *, Shops.size()> stops{};
+  std::array<DoorAxes, Shops.size()>   closed;
   stops[0]         = &block.buildings[block.spindle];
   auto          ms = [](auto dt) { return std::chrono::duration<double, std::milli>(dt).count(); };
   const double  initMs     = ms(Clock::now() - begin);
@@ -711,8 +768,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
   VisitMarkers           markers;
   if (tour)
   {
-    Check(block.buildings.size() == Shops.size(), "expected three v1 shops");
-    for (size_t k = 0; k < Shops.size(); ++k)
+    Check(block.buildings.size() == stopCount, "unexpected v1 visit count");
+    for (size_t k = 0; k < stopCount; ++k)
     {
       const auto &stop    = Shops[k];
       auto       &initial = state.at(std::string(stop.id));
@@ -723,10 +780,13 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
                 std::abs(it->placement.transform.rotation.y - stop.yaw) < .0001f,
             "unexpected shop placement on visit route");
       auto model = it->equipment.get();
-      Check(!initial.doors.at("Door_01").targetOpen() && !initial.lamps.at("shop_lamp") &&
-                [model setAnimationName:walk[@"clip"]] &&
+      Check(std::ranges::none_of(initial.doors,
+                                 [](const auto &d) { return d.second.targetOpen(); }) &&
+                !it->mainLamp() && [model setAnimationName:walk[@"clip"]] &&
                 std::abs([model currentAnimationDuration] - duration) < 1e-5f,
             "incompatible shop door or initial state");
+      if (run.verify)
+        closed[k] = ClosedAxes(model, initial);
       stops[k] = &*it;
     }
   }
@@ -758,7 +818,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
                         Vector(f[@"target"]),
                         run.holdHalf ? duration * .5f : time});
     }
-  auto                   path = tour        ? ShopWalk(duration, run.hz)
+  auto                   path = tour        ? ShopWalk(duration, run.hz, allBuildings)
                                 : run.visit ? VisitWalk(points, markers, duration, run.hz)
                                             : Resample(points, run.hz);
   std::vector<LodSample> reference;
@@ -847,11 +907,11 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     if (tour)
     {
       std::cout << ',' << s.point << ',' << Shops[point.shop].id;
-      for (size_t k = 0; k < Shops.size(); ++k)
+      for (size_t k = 0; k < stopCount; ++k)
         std::cout << (k ? '|' : ',') << s.doors[k];
       std::cout << ',';
-      for (bool on : s.lamps)
-        std::cout << on;
+      for (size_t k = 0; k < stopCount; ++k)
+        std::cout << s.lamps[k];
     }
     if (run.partDelay)
       std::cout << ',' << s.requested << ',' << s.readyParts;
@@ -949,7 +1009,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       const bool  moved = building.applyDoor(p.doorTime, run.visit, duration, block.lights);
       const auto &door  = shop.doors.at("Door_01");
       s.doorTime        = building.doorTime;
-      s.lamp            = shop.lamps.at("shop_lamp");
+      s.lamp            = building.mainLamp();
       s.targetOpen      = door.targetOpen();
       s.passage         = Passage::Advance;
       if (run.visit && reference.empty())
@@ -958,10 +1018,12 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
         s.passage       = block.passage(building, p.area, open, s.resources);
       }
       if (tour)
-        for (size_t k = 0; k < stops.size(); ++k)
+        for (size_t k = 0; k < stopCount; ++k)
         {
           s.doors[k] = stops[k]->doorTime;
-          s.lamps[k] = stops[k]->state.lamps.at("shop_lamp");
+          s.lamps[k] = stops[k]->mainLamp();
+          if (run.verify)
+            VerifyEquipment(stops[k]->equipment.get(), stops[k]->state, closed[k]);
         }
       const auto updated = Clock::now();
       block.submit(h, base);
@@ -1297,24 +1359,17 @@ void ReplayEquipment(Harness &h, alloy3d::DirectionalShadow3D shadow, const Path
     return changed;
   };
 
-  auto axis = [&](const std::string &id, const std::string &door)
-  {
-    auto          m = model(id);
-    simd_float4x4 pose;
-    auto          name = [NSString stringWithUTF8String:(door + "_Leaf").c_str()];
-    NSInteger     node = [m rigIndexForName:name];
-    Check(node >= 0 && [m rigTransformAtIndex:node transform:&pose], "missing test door");
-    return simd_normalize(pose.columns[0].xyz);
-  };
-  std::map<std::pair<std::string, std::string>, simd_float3> closed;
+  std::map<std::string, DoorAxes> closed;
+  size_t                          doorCount = 0;
   for (const auto &[id, building] : state)
-    for (const auto &[key, door] : building.doors)
-      closed[{id, key}] = axis(id, key);
-
+  {
+    closed[id] = ClosedAxes(model(id), building);
+    doorCount += closed[id].size();
+  }
   size_t lampCount = 0;
   for (const auto &[id, building] : state)
     lampCount += building.lamps.size();
-  Check(state.size() == 6 && closed.size() == 18 && lampCount == 10,
+  Check(state.size() == 6 && doorCount == 18 && lampCount == 10,
         "expected the six buildings and all v1 equipment");
   shadow.mode = alloy3d::DirectionalShadowMode3D::CachedWorldSpace;
   [h.draw setDirectionalShadow:shadow];
@@ -1326,29 +1381,7 @@ void ReplayEquipment(Harness &h, alloy3d::DirectionalShadow3D shadow, const Path
     Check(changed == expectedChanges && sync() == 0, "unexpected equipment update");
     size_t lights = 0;
     for (const auto &[id, building] : state)
-    {
-      for (const auto &[key, door] : building.doors)
-      {
-        const float angle = door.fraction() * std::numbers::pi_v<float> / 2;
-        Check(std::abs(simd_dot(closed.at({id, key}), axis(id, key)) - std::cos(angle)) < .002f,
-              "door position differs from requested state");
-      }
-      auto m = model(id);
-      for (const auto &link : [m lightSwitches])
-      {
-        bool on = building.lamps.at(link.name);
-        lights += on;
-        Check([m lightMultipliers][link.lightIndex] == float(on), "incorrect lamp multiplier");
-        bool found = false;
-        for (ModelPart *part in m.parts)
-          if ([part materialName] == link.emitter)
-          {
-            found = true;
-            Check((simd_length(part.emissive) > 0) == on, "incorrect lamp emission");
-          }
-        Check(found, "missing lamp emitter");
-      }
-    }
+      lights += VerifyEquipment(model(id), building, closed.at(id));
     auto camera = Camera(views[view]);
     auto draw   = [&]
     {

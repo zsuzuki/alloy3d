@@ -30,7 +30,7 @@ struct WalkPoint
   float       doorTime;
   VisitArea   area  = VisitArea::Street;
   unsigned    visit = 0;
-  size_t      shop  = 0; // Index into Shops for the three-store walk only.
+  size_t      shop  = 0; // Index into Shops on multi-building visits.
 };
 
 // Repeatable far-range camera path for the v1 block. Approach the first
