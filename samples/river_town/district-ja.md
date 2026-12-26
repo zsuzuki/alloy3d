@@ -85,6 +85,17 @@ python3 -B samples/river_town/district.py "$b" "$t" "$out/paced" --pace
 
 ### 切替の前後を画像で調べる
 
+[district_images.py](district_images.py) は走行を終えた非同期CSVから、要求と表示が違う全フレームを選ぶ。ほかに最初と最後、扉が動きを止めた直後と方向が変わる直前の姿勢を残す。先読み・全件提出・影の毎回更新で2回再生し、表示した段階と要求した段階で画素検査値を比較する。
+
+```sh
+python3 -B samples/river_town/district_images.py "$b" "$t" "$out/paced/1-stream.csv" "$out/quality"
+python3 -B samples/river_town/district_images.py "$b" "$t" "$out/dense/2-stream.csv" "$out/quality-dense" --hz 120
+```
+
+実時間走行の周波数はCSVから判断する。全速走行には元の `--hz` を指定する（既定3）。カメラの経路時刻、扉、点灯、表示側の描画命令数などの不一致はエラー。`comparison.csv` の `frame` は元のフレーム番号、`index` は抽出後の連番、`lod_diff` と `pixel_diff` は各差の有無。表示段階を変えた結果の画素差は件数で示す。以下の `--lod-reference` には出力された `building_levels.txt` と `requested_levels.txt` も使える。
+
+画素検査値による判定を[RGBの全画素比較](#読み込みの遅れが画面に出る場面)と照合した。実時間の112枚中48枚、3Hz補間の181枚中99枚のどちらも、差が出たフレーム番号まで一致した。記録の全フレームを画像にして比較する処理は行わない。
+
 実時間走行のCSVから、例えば街へ近づく最初の8秒間の表示段階を毎秒1枚抜き出す。先読み版で同じカメラとLODを再現して、指定した順に `0.bgra` から保存する。解像度は2560×1600、1枚16,384,000 B。
 
 ```sh

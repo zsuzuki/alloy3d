@@ -3,6 +3,22 @@ import sys
 
 sys.path.insert(0, sys.argv[1])
 from district import VISITS, summarize
+from district_images import select_frames
+
+
+def check_frame_selection():
+    # Open, reverse to half-open, then observe the same door on a later visit.
+    poses = ('0', '.2', '.899', '.6', '.45', '.45', '.45', '.45', '.45')
+    timeline = [dict(frame=i, sample=i - int(i >= 7), shop_doors=t, visit_shop='baker',
+                     door_target_open=int(0 < i <= 2), building_levels='1',
+                     requested_levels='0' if i in (1, 6, 7) else '1')
+                for i, t in enumerate(poses)]
+    selected = select_frames(iter(timeline))
+    assert [r['frame'] for r in selected] == [0, 1, 2, 4, 6, 7, 8]
+    assert selected[4]['sample'] == selected[5]['sample']
+
+
+check_frame_selection()
 
 
 def route():
