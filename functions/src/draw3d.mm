@@ -2460,6 +2460,19 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
       id<MTLRenderPipelineState> boundPipeline = nil;
       MTLCullMode boundCull = MTLCullModeNone;
       bool boundBlend = false, cameraBufferBound = false;
+      // Scalar parts refer to stable entries in drawModelList_ for this pass.
+      // Culling/sorting can visit a different entry without changing Metal bindings.
+      const DrawModel3D *cachedPlacement = nullptr, *boundScalar = nullptr;
+      simd_float4x4 placementMatrix{};
+      auto placement = [&](const DrawModel3D &draw) -> const simd_float4x4 &
+      {
+        if (cachedPlacement != &draw)
+        {
+          placementMatrix = BuildModelMatrix(draw.position, draw.rotation, draw.scale);
+          cachedPlacement = &draw;
+        }
+        return placementMatrix;
+      };
       uint32_t boundAnisotropy = 0;
       ModelPart *boundPart = nil;
       id<MTLTexture> boundTextures[9] = {};
@@ -2583,17 +2596,18 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
             [renderEncoder setVertexBuffer:uniformBuff offset:0 atIndex:1];
             [renderEncoder setFragmentBuffer:uniformBuff offset:0 atIndex:1];
             cameraBufferBound = true;
+            boundScalar = nullptr;
           }
           [renderEncoder setVertexBuffer:instanceBuffers_[pageIndex_].buffer()
                                   offset:dmodel.instanceOffset * sizeof(ModelInstanceUniforms)
                                  atIndex:BufferIndexInstances];
         }
-        else
+        else if (boundScalar != &dmodel)
         {
           cameraBufferBound = false;
+          boundScalar = &dmodel;
           Uniforms modelUniform = *uniform;
-          modelUniform.worldTransform =
-              simd_mul(mdlview, BuildModelMatrix(dmodel.position, dmodel.rotation, dmodel.scale));
+          modelUniform.worldTransform = simd_mul(mdlview, placement(dmodel));
           modelUniform.worldNormalTransform =
               alloy3d::metal::NormalMatrix(modelUniform.worldTransform);
           modelUniform.modelColor = dmodel.color;
@@ -2688,16 +2702,14 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
                 continue;
               }
             }
-            else if (!frustum.intersects(
-                         bounds, BuildModelMatrix(dmodel.position, dmodel.rotation, dmodel.scale)))
+            else if (!frustum.intersects(bounds, placement(dmodel)))
               continue;
           }
           if (!blend)
             drawPart(dmodel, part, false);
           else
           {
-            auto modelView =
-                simd_mul(mdlview, BuildModelMatrix(dmodel.position, dmodel.rotation, dmodel.scale));
+            auto modelView = simd_mul(mdlview, placement(dmodel));
             auto  clip  = simd_mul(uniform->perspectiveTransform,
                                    simd_mul(modelView, simd_make_float4(part.sortCenter, 1)));
             float depth = clip.w != 0 ? clip.z / clip.w : 0;
