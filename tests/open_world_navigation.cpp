@@ -8,6 +8,45 @@ static void Check(bool pass, const char *message)
   if (!pass)
     throw std::runtime_error(message);
 }
+static void CheckGrass(const open_world::World<int> &world, simd_float3 eye)
+{
+  open_world::GrassWindow window, reference;
+  const simd_int2         origin{int(eye.x / 3), int(eye.z / 3)};
+  bool                    block  = false;
+  auto                    sample = [&](float x, float z) -> std::optional<float>
+  {
+    if (block || !world.landscape.GrassAllowed(x, z) || !world.ClearObjects(x, z, 1.2f, true))
+      return std::nullopt;
+    return world.landscape.Ground(x, z);
+  };
+  size_t peak  = 0;
+  auto   check = [&](simd_int2 cell, size_t expected, bool invalidate = false)
+  {
+    Check(window.Update(cell, invalidate, sample) == expected, "grass resampled the wrong area");
+    reference.Update(cell, true, sample);
+    const auto &a = window.Plants(), &b = reference.Plants();
+    Check(a.size() == b.size(), "grass count changed");
+    peak = std::max(peak, a.size());
+    for (size_t i = 0; i < a.size(); ++i)
+      Check(simd_equal(a[i].position, b[i].position) && simd_equal(a[i].rotation, b[i].rotation) &&
+                simd_equal(a[i].scale, b[i].scale),
+            "grass order or placement changed");
+  };
+  check(origin, 2209);
+  check(origin, 0);
+  check(origin + simd_int2{1, 0}, 47);
+  check(origin + simd_int2{0, -1}, 93);
+  check(origin + simd_int2{-3, 2}, 2209 - 44 * 44);
+  check(simd_int2{0, 0}, 2209);
+  check(simd_int2{0, 1}, 47);
+  check(origin, 2209);
+  block = true;
+  check(origin, 2209, true);
+  Check(window.Plants().empty() && peak > 0, "grass invalidation not exercised");
+  block = false;
+  check(origin, 2209, true);
+}
+
 int main(int argc, char **argv)
 {
   try
@@ -71,6 +110,7 @@ int main(int argc, char **argv)
       world.Update(p, .1f);
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    CheckGrass(world, p);
     const auto &b = world.landscape.bridges.front();
     Check(!world.ClearObjects(b.x - 240, b.z + 22), "village house collision missing");
     Check(world.ClearObjects(b.x - 240, b.z), "village main road is blocked");

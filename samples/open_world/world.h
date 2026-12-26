@@ -1,5 +1,7 @@
 #pragma once
+#include "grass.h"
 #include "landscape.h"
+#include <bitset>
 #include <alloy3d/model_instance.h>
 #include <alloy3d/streaming_cache.h>
 #include <alloy3d/visibility.h>
@@ -39,6 +41,7 @@ public:
   struct Chunk
   {
     Ptr terrain;
+    bool hasBuildings = false;
     // 16 spatial buckets; avoid individual work for invisible parts of a cell.
     std::array<std::vector<Placement>, 16> buckets;
     size_t                                 Bytes() const
@@ -70,8 +73,9 @@ private:
   std::array<Ptr, Count>                                      far_;
   std::array<Ptr, Assets>                                     shared_;
   Ptr                                                         grass_, river_, structures_, paths_;
-  std::vector<alloy3d::ModelInstance>                         grassInstances_, visibleGrass_;
-  simd_int2                                                   grassCell_{-10000, -10000};
+  std::vector<alloy3d::ModelInstance>                         visibleGrass_;
+  GrassWindow                                                 grassWindow_;
+  std::bitset<Count>                                          buildingChunks_;
   std::unique_ptr<Stream>                                     stream_;
   std::array<std::vector<alloy3d::ModelInstance>, Assets * 3> batches_;
   simd_float3                                                 eye_{};
@@ -103,6 +107,7 @@ private:
       i.scale = {scale, scale, scale};
       int bx  = std::clamp(int((i.position.x - bounds.min.x) / (Cell / 4)), 0, 3);
       int bz  = std::clamp(int((i.position.z - bounds.min.z) / (Cell / 4)), 0, 3);
+      result->hasBuildings |= p.kind == 2 || p.kind == 3;
       result->buckets[bz * 4 + bx].push_back(p);
     }
     result->terrain = load_(root_ / (std::to_string(key) + ".glb"));
@@ -164,30 +169,34 @@ public:
                 desired_.end(),
                 [&](unsigned a, unsigned b) { return Distance(a, eye) < Distance(b, eye); });
     }
+    const auto before = stream_->Stats();
     stream_->Update(desired_, 1);
-    simd_int2 cell{int(eye.x / 3), int(eye.z / 3)};
-    if (simd_any(cell != grassCell_))
+    const auto after      = stream_->Stats();
+    bool       invalidate = false;
+    if (before.loaded != after.loaded || before.evicted != after.evicted)
     {
-      grassCell_ = cell;
-      grassInstances_.clear();
-      for (int z = cell.y - 23; z <= cell.y + 23; ++z)
-        for (int x = cell.x - 23; x <= cell.x + 23; ++x)
+      // A building arriving while stationary can invalidate a previous positive test.
+      // The patch plus the collision bucket margin fits inside a 140 m radius.
+      std::bitset<Count> current;
+      for (const auto &[key, chunk] : stream_->Residents())
+        current[key] = chunk->hasBuildings;
+      auto changes = current ^ buildingChunks_;
+      for (unsigned key = 0; key < Count; ++key)
+        if (changes[key] && Distance(key, eye) <= 140)
         {
-          uint32_t hash = uint32_t(x) * 73856093u ^ uint32_t(z) * 19349663u;
-          hash ^= hash >> 13;
-          hash *= 1274126177u;
-          const float px = x * 3.f + float(hash & 255) / 255 * 2,
-                      pz = z * 3.f + float((hash >> 8) & 255) / 255 * 2;
-          if (!landscape.GrassAllowed(px, pz) || !ClearObjects(px, pz, 1.2f, true))
-            continue;
-          alloy3d::ModelInstance plant;
-          plant.position   = {px, landscape.Ground(px, pz) - .04f, pz};
-          plant.rotation.y = float((hash >> 16) & 255) / 255 * 6.2831853f;
-          float scale      = .7f + float((hash >> 24) & 255) / 255 * .6f;
-          plant.scale      = {scale, scale, scale};
-          grassInstances_.push_back(plant);
+          invalidate = true;
+          break;
         }
+      buildingChunks_ = current;
     }
+    grassWindow_.Update(simd_int2{int(eye.x / 3), int(eye.z / 3)},
+                        invalidate,
+                        [&](float x, float z) -> std::optional<float>
+                        {
+                          if (!landscape.GrassAllowed(x, z) || !ClearObjects(x, z, 1.2f, true))
+                            return std::nullopt;
+                          return landscape.Ground(x, z);
+                        });
   }
   template <class Submit> void Draw(const alloy3d::CameraData &camera, Submit submit)
   {
@@ -251,7 +260,7 @@ public:
     submit(structures_, std::span(&identity, 1), alloy3d::ModelVisibility3D{true, true}, Solid);
     submit(river_, std::span(&identity, 1), alloy3d::ModelVisibility3D{true, false}, Water);
     visibleGrass_.clear();
-    for (auto plant : grassInstances_)
+    for (auto plant : grassWindow_.Plants())
     {
       const float d = simd_length(plant.position - eye_);
       if (d > 65 || !frustum.intersects({plant.position - simd_float3{2, 1, 2},
@@ -330,7 +339,7 @@ public:
   const auto &Failures() const { return stream_->Failures(); }
   size_t      PlacementBytes() const
   {
-    size_t size = landscape.Bytes() + grassInstances_.capacity() * sizeof(alloy3d::ModelInstance);
+    size_t size = landscape.Bytes() + grassWindow_.Bytes();
     for (const auto &[key, c] : stream_->Residents())
       size += c->Bytes();
     return size;
