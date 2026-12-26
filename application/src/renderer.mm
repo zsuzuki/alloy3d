@@ -460,6 +460,11 @@ public:
     [draw3d_ setFrustumCulling:enabled];
     return true;
   }
+  bool SetOpaqueBatching3D(bool enabled) override
+  {
+    [draw3d_ setOpaqueBatching:enabled];
+    return true;
+  }
   bool SetTransparentBatching3D(bool enabled) override
   {
     [draw3d_ setTransparentBatching:enabled];

@@ -244,6 +244,9 @@ public:
   virtual void DrawModel3D(ModelPtr model, simd_float3 position, simd_float3 rotation,
                            simd_float3 scale,
                            simd_float4 color = simd_float4{1.0f, 1.0f, 1.0f, 1.0f}) = 0;
+  // Opt in for subsequent DrawModel3D calls. Only adjacent, compatible opaque
+  // draws of the same single-part model are combined. No sorting.
+  virtual bool SetOpaqueBatching3D(bool enabled) { return false; }
 };
 
 //

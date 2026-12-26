@@ -100,6 +100,7 @@ struct DrawModel3D
   uint32_t                          maxAnisotropy   = 1;
   bool                              alphaToCoverage = false;
   bool                              fullInstanceCoverage = false;
+  bool                              autoBatch = false;
   // Unknown for mixed, singular or dynamically assembled transparent runs.
   int                               instanceParity = 0;
   int placementParity() const { return instanceCount ? instanceParity : ScaleParity(scale); }
@@ -133,7 +134,8 @@ struct DrawModel3D
         parameters(other.parameters), highlight(other.highlight),
         textureTransform(other.textureTransform), maxAnisotropy(other.maxAnisotropy),
         alphaToCoverage(other.alphaToCoverage), fullInstanceCoverage(other.fullInstanceCoverage),
-        instanceParity(other.instanceParity), normalStrength(other.normalStrength),
+        autoBatch(other.autoBatch), instanceParity(other.instanceParity),
+        normalStrength(other.normalStrength),
         materialDetail(other.materialDetail), transmission(other.transmission),
         coverage(other.coverage), wind(other.wind), visibility(other.visibility),
         softDistance(other.softDistance), sunlightReceiver(other.sunlightReceiver), screenSpace(other.screenSpace),
@@ -162,6 +164,42 @@ struct DrawModel3D
     screenSpace      = source.screenSpace;
     sunlightReceiver = source.sunlightReceiver;
   }
+  // Called only for adjacent scalar submissions. Never reorder parts, merge
+  // explicit instance lists, or collect outlines into a separate draw.
+  bool appendOpaque(const DrawModel3D &next, std::vector<alloy3d::ModelInstance> &placements,
+                    size_t limit)
+  {
+    if (!autoBatch || model != next.model || visibility.background != next.visibility.background ||
+        !sameStyle(next))
+      return false;
+    const auto placement = [](const DrawModel3D &d) -> alloy3d::ModelInstance
+    { return {d.position, d.rotation, d.scale, d.color, d.coverage}; };
+    const auto full = [](simd_float2 c) { return c.x == 0 && c.y == 1; };
+    if (!instanceCount)
+    {
+      if (model.parts.count != 1 || model.parts.firstObject.alphaMode != 0 ||
+          placements.size() + 2 > limit)
+        return false;
+      const auto offset = placements.size();
+      placements.insert(placements.end(), {placement(*this), placement(next)});
+      instanceOffset = offset;
+      instanceCount = 2;
+      instanceParity = ScaleParity(scale);
+      fullInstanceCoverage = full(coverage);
+    }
+    else
+    {
+      if (placements.size() >= limit)
+        return false;
+      placements.push_back(placement(next));
+      ++instanceCount;
+    }
+    if (instanceParity != ScaleParity(next.scale))
+      instanceParity = 0;
+    fullInstanceCoverage &= full(next.coverage);
+    return true;
+  }
+
   bool sameStyle(const DrawModel3D &other) const
   {
     return sunlightReceiver == other.sunlightReceiver && screenSpace.refraction == other.screenSpace.refraction &&
@@ -344,6 +382,8 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   id<MTLRenderPipelineState>                          outlinePipeline_[2];
   id<MTLRenderPipelineState>                          pipelineStateModelInstances_[ModelModeCount];
   bool                                                transparentBatching_;
+  bool                                                opaqueBatching_;
+  size_t                                              instanceLimit_;
   bool                                                frustumCulling_;
   bool                                                shadowCulling_;
   simd_float2                                         modelCoverage_;
@@ -827,6 +867,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   modelCoverage_ = {0, 1};
   shaderOwner_   = std::make_shared<const int>(0);
   device_        = view.device;
+  instanceLimit_ = device_.maxBufferLength / sizeof(ModelInstanceUniforms);
   colorFormat_   = format;
   depthFormat_   = view.depthStencilPixelFormat;
   sampleCount_   = view.sampleCount;
@@ -1687,6 +1728,11 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   frustumCulling_ = enabled;
 }
 
+- (void)setOpaqueBatching:(bool)enabled
+{
+  opaqueBatching_ = enabled;
+}
+
 - (void)setTransparentBatching:(bool)enabled
 {
   transparentBatching_ = enabled;
@@ -2112,6 +2158,15 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   drawModelList_.back().screenSpace      = screenSpace_;
   drawModelList_.back().sunlightReceiver = modelSunlightReceiver_;
   drawModelList_.back().coverage         = modelCoverage_;
+  if (opaqueBatching_ && !modelShader_ && color.w >= 1)
+  {
+    auto &next = drawModelList_.back();
+    next.autoBatch = true;
+    const auto count = drawModelList_.size();
+    if (count > 1 &&
+        drawModelList_[count - 2].appendOpaque(next, modelInstances_, instanceLimit_))
+      drawModelList_.pop_back();
+  }
 }
 
 - (void)drawModelInstances:(MetalModel *)model
@@ -2130,8 +2185,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
     if (!simd_all(i.coverage >= 0) || !simd_all(i.coverage <= 1) || i.coverage.x > i.coverage.y)
       throw std::invalid_argument("Alloy3D instance coverage requires 0 <= start <= end <= 1");
   }
-  const NSUInteger limit = device_.maxBufferLength / sizeof(ModelInstanceUniforms);
-  if (instances.size() > limit || modelInstances_.size() > limit - instances.size())
+  if (instances.size() > instanceLimit_ || modelInstances_.size() > instanceLimit_ - instances.size())
     throw std::length_error("Alloy3D instances exceed device capacity");
 
   // Blended parts must be sorted together with other models/parts. Only batches

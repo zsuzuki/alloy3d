@@ -51,6 +51,22 @@ int main(int argc, char **argv)
                                                    instances:std::span(&instance, 1)];
                                 }),
                   "instanced wind differs from scalar");
+            if (std::string_view(name) == "single_sided")
+            {
+              auto pair = [&]
+              {
+                instance.position.x = -.45f;
+                submit();
+                instance.position.x = .45f;
+                submit();
+                instance.position.x = 0;
+              };
+              auto reference = h.Run(camera, pair);
+              [h.draw setOpaqueBatching:true];
+              Check(reference == h.Run(camera, pair), "automatic batch lost placement wind phase");
+              Check([h.draw modelDrawCallCount] == (custom ? 2 : 1), "custom shader batch boundary");
+              [h.draw setOpaqueBatching:false];
+            }
             [h.draw setTransparentBatching:true];
             Check(bent == h.Run(camera, submit), "wind changed with batching");
             [h.draw setFrustumCulling:true];

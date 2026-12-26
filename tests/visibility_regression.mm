@@ -87,6 +87,16 @@ int main(int argc, char **argv)
             [h.draw setShadowCulling:true];
             Check(reference == h.Run(camera, submit), "light-frustum culling changed pixels");
             Check([h.draw shadowDrawCallCount] <= shadows, "shadow culling increased draw count");
+            if (!instanced)
+            {
+              [h.draw setOpaqueBatching:true];
+              Check(reference == h.Run(camera, submit),
+                    "automatic batches changed culled geometry or shadows");
+              if (std::string_view(name) == "opaque_alpha")
+                Check([h.draw modelDrawCallCount] == 1 && [h.draw shadowDrawCallCount] == 1,
+                      "opaque color and shadow batches did not merge");
+              [h.draw setOpaqueBatching:false];
+            }
             [h.draw setShadowCulling:false];
           }
           [model release];

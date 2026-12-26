@@ -291,6 +291,93 @@ static void TestSharing(Harness &h, const std::filesystem::path &rig)
   [b release];
 }
 
+static void TestOpaqueBatching(Harness &h, const std::filesystem::path &root)
+{
+  alloy3d::CameraData camera;
+  auto                model = h.Load(root / "normals.glb");
+  auto                other = [model newInstance];
+  auto                list  = Placements(9);
+  list[2].scale.x *= -1;
+  list[3].coverage = {0, .5f};
+  auto one         = [&](MetalModel *m, size_t i)
+  {
+    const auto &p = list[i];
+    [h.draw setModelCoverage:p.coverage];
+    Individual(h.draw, m, {&p, 1});
+    [h.draw setModelCoverage:(simd_float2{0, 1})];
+  };
+  auto all = [&]
+  {
+    for (size_t i = 0; i < list.size(); ++i)
+      one(model, i);
+  };
+  auto compare = [&](auto submit, size_t before, size_t after)
+  {
+    auto reference = h.Run(camera, submit);
+    Visible(reference);
+    Check([h.draw modelDrawCallCount] == before, "unexpected individual draw count");
+    [h.draw setOpaqueBatching:true];
+    auto result = h.Run(camera, submit);
+    [h.draw setOpaqueBatching:false];
+    Check(reference == result, "automatic batching changed pixels");
+    Check([h.draw modelDrawCallCount] == after, "incorrect automatic batch boundaries");
+  };
+  compare(all, 9, 1);
+  [h.draw setFrustumCulling:true];
+  list.back().position.x += 10;
+  compare(all, 8, 1);
+  list.back().position.x -= 10;
+  [h.draw setFrustumCulling:false];
+  // A shared mesh is not a shared pose. Do not join across a different model,
+  // a sampling change, an explicit instance list or a faded placement.
+  compare(
+      [&]
+      {
+        one(model, 0);
+        one(model, 1);
+        one(other, 2);
+        one(model, 3);
+        [h.draw setModelTextureSampling:{8}];
+        one(model, 4);
+        one(model, 5);
+        [h.draw setModelTextureSampling:{1}];
+        [h.draw drawModelInstances:model instances:{&list[6], 1}];
+        one(model, 7);
+        list[8].color.w = .5f;
+        one(model, 8);
+      },
+      9,
+      7);
+  list[8].color.w = 1;
+  // Equal-depth overlap is sensitive to reordering.
+  list[1].position = list[0].position;
+  list[1].rotation = list[0].rotation;
+  compare(all, 9, 1);
+  for (auto name : {"opaque_parts.glb", "transparent_parts.glb"})
+  {
+    auto parts = h.Load(root / name);
+    compare([&] { Individual(h.draw, parts, list); }, 18, 18);
+    [parts release];
+  }
+  [h.draw setOpaqueBatching:true];
+  auto mixed = h.Run(camera,
+                     [&]
+                     {
+                       one(model, 0);
+                       one(model, 1);
+                       [h.draw setOpaqueBatching:false];
+                       one(model, 2);
+                       [h.draw setOpaqueBatching:true];
+                       one(model, 3);
+                       one(model, 4);
+                     });
+  Visible(mixed);
+  Check([h.draw modelDrawCallCount] == 3, "batching changed earlier submissions");
+  [h.draw setOpaqueBatching:false];
+  [other release];
+  [model release];
+}
+
 static void Benchmark(Harness &h, const std::filesystem::path &root)
 {
   auto                model = h.Load(root / "normals.glb");
@@ -298,8 +385,9 @@ static void Benchmark(Harness &h, const std::filesystem::path &root)
   for (int count : {1000, 10000})
   {
     auto list = Placements(count);
-    for (bool batch : {false, true})
+    for (std::string_view mode : {"individual", "automatic", "instanced"})
     {
+      [h.draw setOpaqueBatching:mode == "automatic"];
       std::vector<double> submit, encode, gpu;
       for (int run = 0; run < 60; ++run)
       {
@@ -308,7 +396,7 @@ static void Benchmark(Harness &h, const std::filesystem::path &root)
           h.Run(camera,
                 [&]
                 {
-                  if (batch)
+                  if (mode == "instanced")
                     [h.draw drawModelInstances:model instances:list];
                   else
                     Individual(h.draw, model, list);
@@ -321,13 +409,15 @@ static void Benchmark(Harness &h, const std::filesystem::path &root)
           }
         }
       }
+      Check([h.draw modelDrawCallCount] == (mode == "individual" ? count : 1),
+            "incorrect benchmark draw count");
       auto median = [](auto v)
       {
         std::sort(v.begin(), v.end());
         return v[v.size() / 2];
       };
       std::printf("%s count=%d calls=%lu submit_ms=%.4f encode_ms=%.4f gpu_ms=%.4f\n",
-                  batch ? "instanced" : "individual",
+                  mode.data(),
                   count,
                   (unsigned long)[h.draw modelDrawCallCount],
                   median(submit),
@@ -353,6 +443,7 @@ int main(int argc, char **argv)
         Harness h(device, argv[1]);
         TestNormals(h, argv[2]);
         TestInstances(h, argv[2]);
+        TestOpaqueBatching(h, argv[2]);
         TestSharing(h, argv[3]);
         if (argc > 4 && std::strcmp(argv[4], "--benchmark") == 0)
           Benchmark(h, argv[2]);
