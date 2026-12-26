@@ -185,12 +185,15 @@ def check_visits(rows, denied=()):
 
 visits = replay('--visit', '--world-shadows')
 assert len(visits) == 157
+limited_visits = replay('--visit', '--world-shadows', '--distance-limit')
+assert [r['pixel_hash'] for r in limited_visits] == [r['pixel_hash'] for r in visits]
 with tempfile.TemporaryDirectory() as tmp:
     directory = Path(tmp)
     trace = directory / 'trace.txt'
-    for mode in [(), ('--prioritize',), ('--prioritize', '--adaptive'), ('--settle',)]:
+    for mode in [(), ('--prioritize',), ('--prioritize', '--adaptive'), ('--settle',),
+                 ('--prioritize', '--adaptive', '--distance-limit')]:
         rows = replay('--visit', '--stream', *mode)
-        check_stream(rows, visits)
+        check_stream(rows, limited_visits if '--distance-limit' in mode else visits)
         assert all(r['failed'] == '0' for r in rows)
         if '--settle' in mode:
             compare(settled(rows), visits)
@@ -212,6 +215,10 @@ with tempfile.TemporaryDirectory() as tmp:
         compare_observed(failed, trace)
         check_visits(settled(failed), denied)
         failed = replay('--visit', '--stream', '--prioritize', '--adaptive', overrides=overrides)
+        compare_observed(failed, trace)
+        check_visits(failed, denied)
+        failed = replay('--visit', '--stream', '--prioritize', '--adaptive', '--distance-limit',
+                        overrides=overrides)
         compare_observed(failed, trace)
         check_visits(failed, denied)
         if asset == 'warehouse_01':
@@ -357,9 +364,42 @@ def check_grid(rows, side, separate):
 replay('--grid', '3', error='expected grid side')
 replay('--prioritize', error='priority requires')
 replay('--adaptive', error='adaptive integration requires')
+replay('--level', '0', '--distance-limit', error='distance limit requires automatic LOD')
+with tempfile.TemporaryDirectory() as tmp:
+    bad = Path(tmp)
+    source = folders['shop_house_01']
+    shutil.copyfile(source / 'building-lod.json', bad / 'building-lod.json')
+    metadata = json.loads((source / 'sizes.json').read_text())
+    metadata['displays']['lod0']['bounds_m'][1][0] += 5
+    (bad / 'sizes.json').write_text(json.dumps(metadata))
+    replay('--stream', '--distance-limit', overrides={'shop_house_01': bad},
+           error='inconsistent distance bounds')
 replay('--separate-assets', error='separate assets require a grid')
 replay('--grid', '2', '--visit', error='grid requires')
 replay('--grid', '2', '--stream', '--hz', '120', '--pace', error='paced grid requires')
+
+# Sudden turns can expose a previously offscreen building. Compare the two
+# fully ready scenes, then use the actual streamed levels as the reference.
+with tempfile.TemporaryDirectory() as tmp:
+    turn = Path(tmp) / 'turn'
+    shutil.copytree(folders['shop_house_01'], turn)
+    walk = json.loads((turn / 'walk.json').read_text())
+    frames = []
+    for x in (-33.5, -14, 0, 14, 35):
+        for dx, dz in [(1, 0), (0, 1), (-1, 0), (0, -1), (1, 0), (-1, 0), (1, 0)]:
+            frames.append(dict(time_s=len(frames)/60, eye=[x, 1.755, 0],
+                               target=[x+dx, 1.755, dz], door_time_s=0))
+    walk['frames'] = frames
+    (turn / 'walk.json').write_text(json.dumps(walk))
+    overrides = {'shop_house_01': turn}
+    original = replay('--world-shadows', overrides=overrides)
+    limited = replay('--world-shadows', '--distance-limit', overrides=overrides)
+    assert [r['pixel_hash'] for r in original] == [r['pixel_hash'] for r in limited]
+    rows = replay('--stream', '--adaptive', '--prioritize', '--distance-limit', overrides=overrides)
+    check_stream(rows, limited)
+    assert all(r['failed'] == '0' for r in rows)
+    compare_observed(rows, Path(tmp) / 'trace.txt', overrides)
+
 with tempfile.TemporaryDirectory() as tmp:
     trace = Path(tmp) / 'grid.txt'
     for side in (2, 8):
@@ -377,15 +417,33 @@ with tempfile.TemporaryDirectory() as tmp:
         for a, b in zip(base, grouped):
             assert a['building_levels'] == b['building_levels']
             assert a['building_triangles'] == b['building_triangles']
+        limited = replay(*route, '--hlod', '--distance-limit', '--world-shadows')
+        check_grid(limited, side, False)
+        if side == 8:
+            # At 5 s all eight bakeries in the first column have the same
+            # view depth. Only the one ahead should request its interior.
+            levels = limited[10]['building_levels']
+            assert grouped[10]['building_levels'].count('0') == 8
+            assert levels.count('0') == 1 and levels[32*6 + ids.index('baker')] == '0'
+            assert levels[ids.index('baker')] == '2'
+            assert int(limited[10]['shadow_draws']) < int(grouped[10]['shadow_draws'])
+            assert [r['pixel_hash'] for r in limited] == [r['pixel_hash'] for r in grouped]
+            # At 4.7 s the adjacent blocks are close to the screen edge.
+            # This transition is absent from the 21 original waypoints.
+            dense = replay(*route, '--hlod', '--hz', '10')
+            capped = replay(*route, '--hlod', '--hz', '10', '--distance-limit')
+            assert len(dense) == 101 and dense[47]['time_s'] == '4.7'
+            assert [r['pixel_hash'] for r in dense] == [r['pixel_hash'] for r in capped]
         for separate in (False, True):
             inputs = (*route, '--separate-assets') if separate else route
             # Replaying the observed levels with one shared prototype also
             # checks the image against independently loaded per-cell models.
-            for policy in [(), ('--prioritize',), ('--adaptive',), ('--prioritize', '--adaptive')]:
+            for policy in [(), ('--prioritize',), ('--adaptive',), ('--prioritize', '--adaptive'),
+                           ('--prioritize', '--adaptive', '--distance-limit')]:
                 rows = replay(*inputs, '--stream', '--hlod', *policy)
                 assert ('integration_limit' in rows[0]) == ('--adaptive' in policy)
                 check_grid(rows, side, separate)
-                check_stream(rows, grouped)
+                check_stream(rows, limited if '--distance-limit' in policy else grouped)
                 compare_observed(rows, trace, route=route)
             if side == 2:
                 for flags, expected in [((), base), (('--hlod',), grouped),

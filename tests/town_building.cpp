@@ -223,6 +223,41 @@ void CheckBlock()
   Check(shell.use_count() == 1 && cache.Stats().evicted == 3, "retained unrequested shell");
 }
 
+void CheckDistanceLimit()
+{
+  const alloy3d::Bounds3D box{{-4, 0, -6}, {4, 10, 6}};
+  Check(DistanceSquared(simd_float3{0, 2, 1}, box) == 0 &&
+            DistanceSquared(simd_float3{7, 14, 6}, box) == 25,
+        "distance must use the nearest point in three dimensions");
+  Lod  lod;
+  auto check = [&](float distance, unsigned expected, float height = 2.f)
+  {
+    lod.request(height, false, distance * distance);
+    Check(lod.requested == expected, "incorrect distance hysteresis");
+  };
+  // The display is still far while these requests change.
+  check(160, 2, INFINITY);
+  check(45, 2);
+  check(44, 1);
+  check(17, 1);
+  check(16, 0);
+  check(22, 0);
+  check(22.01f, 1);
+  check(20, 1);
+  check(50, 1);
+  check(50.01f, 2);
+  check(49, 2);
+  check(1, 2, .1f); // A cap cannot force an upgrade.
+  check(1, 0);
+  lod.handoff(Lod::parts(2) | Lod::parts(0));
+  check(160, 2);
+  lod.handoff(Lod::parts(0));
+  Check(lod.active == 0 && lod.desired().all(), "lost detail waiting for far exterior");
+  check(3, 0);
+  lod.handoff(Lod::parts(0) | Lod::parts(2));
+  Check(lod.active == 0 && !lod.desired()[Lod::Far], "late far exterior replaced detail");
+}
+
 void CheckIntegrationBudget()
 {
   using namespace std::chrono_literals;
@@ -463,6 +498,7 @@ int main()
     CheckCache();
     CheckBlock();
     CheckPriority();
+    CheckDistanceLimit();
     CheckIntegrationBudget();
     CheckVisits();
     CheckShopWalk(false);

@@ -102,9 +102,10 @@ struct BuildingLod
 
   unsigned requested = 2, active = 2;
   // Hysteresis follows the camera even while a previous request is pending.
-  void request(float height, bool atEntrance)
+  void request(float height, bool preferDetail, float distanceSquared = 0)
   {
-    if (atEntrance || height >= 1.f)
+    const auto previous = requested;
+    if (preferDetail || height >= 1.f)
       requested = 0;
     else if (requested != 0 || height < .85f)
     {
@@ -115,6 +116,14 @@ struct BuildingLod
       else if (requested == 0)
         requested = 1;
     }
+    // The distance cap can only reduce detail. Use the previous request,
+    // not the worker-dependent displayed level, for both hysteresis bands.
+    const float middle = previous == 2 ? 44.f : 50.f;
+    const float detail = previous == 0 ? 22.f : 16.f;
+    if (distanceSquared > middle * middle)
+      requested = 2;
+    else if (requested == 0 && distanceSquared > detail * detail)
+      requested = 1;
   }
 
   // The next cache update drops obsolete parts after handoff. The renderer
@@ -129,6 +138,11 @@ struct BuildingLod
       active = requested;
   }
 };
+
+inline float DistanceSquared(simd_float3 point, const alloy3d::Bounds3D &bounds)
+{
+  return simd_distance_squared(point, simd_clamp(point, bounds.min, bounds.max));
+}
 
 // Only order missing parts. Offscreen buildings still cast shadows and keep
 // their current representation until the requested one is complete.
@@ -149,10 +163,8 @@ struct BuildingView
 
   LoadPriority priority(const alloy3d::Bounds3D &bounds, bool entrance) const
   {
-    auto distance = [&](simd_float3 p)
-    { return simd_distance_squared(p, simd_clamp(p, bounds.min, bounds.max)); };
-    const float next        = distance(predicted);
-    const bool  approaching = next < 9 * 9 && next < distance(eye);
+    const float next        = DistanceSquared(predicted, bounds);
+    const bool  approaching = next < 9 * 9 && next < DistanceSquared(eye, bounds);
     return {entrance ? 0u : (frustum.intersects(bounds) || approaching ? 1u : 2u), next};
   }
 };

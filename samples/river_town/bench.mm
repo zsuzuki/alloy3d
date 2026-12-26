@@ -33,6 +33,7 @@ struct BuildingRun
   unsigned                    grid     = 0;
   bool                        separate = false, pace = false;
   bool                        prioritize = false, adaptive = false;
+  bool                        distanceLimit = false;
   size_t                      cells() const { return grid ? grid * grid : 1; }
   Path                        folder, reference, capture;
   std::map<std::string, Path> additions;
@@ -69,6 +70,8 @@ BuildingRun ParseBuilding(int argc, char **argv)
       run.prioritize = true;
     else if (flag == "--adaptive" && !run.adaptive)
       run.adaptive = true;
+    else if (flag == "--distance-limit" && !run.distanceLimit)
+      run.distanceLimit = true;
     else if (flag == "--hlod" && !run.hlod)
       run.hlod = true;
     else if (flag == "--capture" && run.capture.empty() && i + 1 < argc)
@@ -138,6 +141,8 @@ BuildingRun ParseBuilding(int argc, char **argv)
   Check(!run.separate || run.grid, "separate assets require a grid");
   Check(!run.prioritize || run.stream, "priority requires --stream");
   Check(!run.adaptive || run.stream, "adaptive integration requires --stream");
+  Check(!run.distanceLimit || (run.level < 0 && run.reference.empty()),
+        "distance limit requires automatic LOD");
   Check(!run.pace || (run.grid && run.stream && run.hz && !run.verify),
         "paced grid requires --stream --hz without readback");
   Check(!run.hlod || fullBlock, "block HLOD requires all four v1 building assets");
@@ -357,6 +362,15 @@ struct BuildingAsset
                   members[0].begin(), members[0].end(), members[1].begin(), members[1].end()),
           "expected LOD 1 subset of LOD 0 and separate far exterior");
     auto &specs = source.specs;
+    // The projected-size path only used height. The distance cap needs
+    // the full LOD 0 extent, including the horizontal footprint.
+    auto checkDistanceBounds = [&](const alloy3d::Bounds3D &combined)
+    {
+      if (run.distanceLimit)
+        Check(simd_all(simd_abs(combined.min - bounds.min) < 1e-4f) &&
+                  simd_all(simd_abs(combined.max - bounds.max) < 1e-4f),
+              "inconsistent distance bounds");
+    };
     if (run.partDelay || run.stream)
     {
       Check(equipmentFile == Lod::files[Lod::Equipment], "unexpected building equipment");
@@ -398,6 +412,7 @@ struct BuildingAsset
           if (Lod::parts(0)[key])
             combined.include(part.bounds);
         }
+        checkDistanceBounds(combined);
         Check(std::abs(combined.min.y - bounds.min.y) < 1e-4f &&
                   std::abs(combined.max.y - bounds.max.y) < 1e-4f,
               "inconsistent LOD 0 bounds");
@@ -429,9 +444,12 @@ struct BuildingAsset
           }
         }
       if (bounds.isValid())
+      {
+        checkDistanceBounds(actual);
         Check(std::abs(actual.min.y - bounds.min.y) < 1e-4f &&
                   std::abs(actual.max.y - bounds.max.y) < 1e-4f,
               "building height disagrees with LOD 0");
+      }
       else
         bounds = actual;
     }
@@ -507,13 +525,10 @@ struct Building
         binding(equipment, definitions, state)
   {
     const auto &bounds = asset.bounds;
-    if (stream)
-    {
-      const auto &t      = placement.transform;
-      auto        matrix = simd_matrix4x4(simd_quaternion(t.rotation.y, simd_float3{0, 1, 0}));
-      matrix.columns[3]  = simd_make_float4(t.position, 1);
-      worldBounds        = bounds.transformed(matrix);
-    }
+    const auto &t      = placement.transform;
+    auto        matrix = simd_matrix4x4(simd_quaternion(t.rotation.y, simd_float3{0, 1, 0}));
+    matrix.columns[3]  = simd_make_float4(t.position, 1);
+    worldBounds        = bounds.transformed(matrix);
     centerY            = (bounds.min.y + bounds.max.y) * .5f;
     radius             = (bounds.max.y - bounds.min.y) * .5f;
     if (stream)
@@ -547,13 +562,16 @@ struct Building
     return true;
   }
 
-  float request(const alloy3d::CameraData &camera, simd_float3 eye, bool inPassage)
+  float request(const alloy3d::CameraData &camera, simd_float3 eye, bool inPassage,
+                bool distanceLimit)
   {
     auto center = placement.transform.position;
     center.y += centerY;
     const float height = alloy3d::ProjectedHeight3D(camera, center, radius);
     const auto  offset = eye - placement.transform.position;
-    lod.request(height, inPassage || std::hypot(offset.x, offset.z) < 9.f);
+    const float distanceSquared =
+        distanceLimit && !inPassage ? river_town::DistanceSquared(eye, worldBounds) : 0.f;
+    lod.request(height, inPassage || std::hypot(offset.x, offset.z) < 9.f, distanceSquared);
     return height;
   }
 };
@@ -1198,7 +1216,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       auto      &shop     = building.state;
       for (auto &b : block.buildings)
       {
-        const float height = b.request(camera, p.eye, &b == &building && NeedsInterior(p.area));
+        const float height =
+            b.request(camera, p.eye, &b == &building && NeedsInterior(p.area), run.distanceLimit);
         if (&b == &building)
           s.height = height;
       }
@@ -1764,7 +1783,8 @@ int main(int argc, char **argv)
             "--world-shadows | --cache-shadows] "
             "[--no-cull] [--frames N] [--capture new-directory] OR shaders town_a.json "
             "--cargo-replay OR shaders town.json --equipment-replay OR shaders town.json "
-            "--building-lod directory [--add-lod asset directory] [--level 0|1|2] [--hz N] "
+            "--building-lod directory [--add-lod asset directory] [--level 0|1|2 | "
+            "--distance-limit] [--hz N] "
             "[--verify] [--world-shadows | --split-shadows] "
             "[--hold-half | --bank | --visit | --grid 2|4|8 [--separate-assets] [--pace]] [--hlod] "
             "[--capture directory] "

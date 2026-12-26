@@ -15,6 +15,8 @@ MODES = {'detail': ['--level', '0'], 'preload': [], 'stream': ['--stream'],
          'adaptive-hlod': ['--stream', '--adaptive', '--hlod'],
          'both': ['--stream', '--prioritize', '--adaptive'],
          'both-hlod': ['--stream', '--prioritize', '--adaptive', '--hlod'],
+         'limited': ['--stream', '--prioritize', '--adaptive', '--distance-limit'],
+         'limited-hlod': ['--stream', '--prioritize', '--adaptive', '--distance-limit', '--hlod'],
          'preload-hlod': ['--hlod'], 'stream-hlod': ['--stream', '--hlod']}
 ROUTES = {'walk': [], 'bank': ['--bank']}
 WARMUP = 60
@@ -68,6 +70,12 @@ def report(writer, route, mode, runs, target=None):
     changes = [row for run in runs for prev, row in zip(run, run[1:])
                if row['building_levels'] != prev['building_levels']]
     first = [run[0] for run in runs]
+    if '--stream' in MODES[mode]:
+        writer.writerow([route, mode, 'loads_after_start', *distribution(
+            int(run[-1]['loaded']) - int(run[0]['loaded']) for run in runs)])
+        for level in '012':
+            writer.writerow([route, mode, f'requested_lod{level}', *distribution(
+                row['requested_levels'].count(level) for row in rows)])
     if target is not None:
         batches = []
         for run in runs:
@@ -163,13 +171,19 @@ def main():
                         help='compare shared and per-block assets on a synthetic grid')
     parser.add_argument('--schedule', action='store_true',
                         help='compare streaming policies with per-block assets on the grid')
+    parser.add_argument('--distance-limit', action='store_true',
+                        help='compare projected LOD with and without the distance cap on --grid or --visit')
     parser.add_argument('--pace', action='store_true',
-                        help='measure only real-time approach delay at 120 Hz with --schedule')
+                        help='measure only real-time grid approach delay at 120 Hz')
     args = parser.parse_args()
     if args.grid and args.visit:
         parser.error('the grid uses its own route')
-    if (args.schedule and not args.grid) or (args.pace and not args.schedule):
-        parser.error('use --grid with --schedule and optional --pace')
+    if args.distance_limit and (args.schedule or not (args.grid or args.visit)):
+        parser.error('use --distance-limit with --grid or --visit without --schedule')
+    if args.schedule and not args.grid:
+        parser.error('use --schedule with --grid')
+    if args.pace and not (args.grid and (args.schedule or args.distance_limit)):
+        parser.error('use --pace with --grid and either --schedule or --distance-limit')
     routes = {'visit': ['--visit']} if args.visit else ROUTES
     orders = ([('preload', 'stream'), ('stream', 'preload')] if args.visit else
               [('detail', 'preload', 'stream'), ('preload', 'stream', 'detail')])
@@ -181,14 +195,15 @@ def main():
         orders = [('preload', 'preload-hlod', 'stream', 'stream-hlod'),
                   ('stream-hlod', 'stream', 'preload-hlod', 'preload')]
     target = None
-    if args.schedule:
+    if args.grid and (args.schedule or args.distance_limit):
         name = f'grid{args.grid}-separate'
         routes = {name: routes[name]}
         town = json.loads((args.town / 'assets/town.json').read_text())
         ids = [p['id'] for p in town['placements'] if p['enterable']]
         target = blocks // 2 * 6 + ids.index('baker')
-        order = tuple(m + ('-hlod' if args.hlod else '')
-                      for m in ('stream', 'priority', 'adaptive', 'both'))
+    if args.schedule or args.distance_limit:
+        modes = ('both', 'limited') if args.distance_limit else ('stream', 'priority', 'adaptive', 'both')
+        order = tuple(m + ('-hlod' if args.hlod else '') for m in modes)
         orders = [order] if args.pace else [order, order[::-1]]
     hz = 120 if args.pace else 60
     cmd = [args.build / 'alloy3d_town_bench', args.build / 'shaders/shaders.metallib',
