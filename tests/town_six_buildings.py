@@ -48,13 +48,20 @@ def replay(*args, overrides=None, error=None, manifest=root / 'assets/town.json'
     return rows
 
 
-def check_stream(rows, expected, distant=None):
+def check_stream(rows, expected, distant=None, compact=False):
     # Never assume how many frames the worker needs, or that it displays
     # every intermediate level. The current display must be fully resident.
     blocks = int(rows[0].get('blocks', 1))
     sets = int(rows[0].get('asset_sets', 1))
     initial = 8 * sets if not distant else 4 * sets + (4 if distant == 'shared' else 0)
-    assert rows[0]['loaded'] == rows[0]['resident'] == str(initial)
+    assert rows[0]['loaded'] == str(initial)
+    if compact:
+        assert rows[0]['resident'] == '0'
+        assert rows[0]['evicted'] == rows[0]['released'] == str(initial)
+        assert rows[0]['resident_bytes'] == rows[0]['hlod_bytes']
+        assert int(rows[0]['live_buffers']) == 2 * blocks
+    else:
+        assert rows[0]['resident'] == str(initial)
     triangles = {(a, str(k)): sizes[a][f'lod{k}']['triangles'] for a in folders for k in range(3)}
     if distant:
         for a in folders:
@@ -380,6 +387,7 @@ replay('--distant', 'omit', error='distant equipment requires')
 replay('--grid', '2', '--hlod', '--distant', 'shared', error='distant equipment requires')
 replay('--prioritize', error='priority requires')
 replay('--prefetch-far', error='far prefetch requires')
+replay('--compact-hlod', error='compact HLOD requires')
 replay('--adaptive', error='adaptive integration requires')
 replay('--level', '0', '--distance-limit', error='distance limit requires automatic LOD')
 with tempfile.TemporaryDirectory() as tmp:
@@ -499,6 +507,22 @@ with tempfile.TemporaryDirectory() as tmp:
                     assert early[-1]['evicted'] == early[-1]['released']
                     for field in ('live_buffers', 'resident_bytes', 'resident'):
                         assert early[-1][field] == early[0][field]
+                    compact_flags = (*flags, '--separate-assets', '--compact-hlod')
+                    compact = replay(*compact_flags, '--prefetch-far', '--settle')
+                    check_grid(compact, side, True, True)
+                    check_stream(compact, expected, mode, compact=True)
+                    compare(settled(compact), expected)
+                    assert compact[0]['hlod_bytes'] == early[0]['hlod_bytes']
+                    assert int(compact[0]['resident_bytes']) < int(early[0]['resident_bytes'])
+                    assert compact[-1]['evicted'] == compact[-1]['released'] == compact[-1]['loaded']
+                    for field in ('live_buffers', 'resident_bytes', 'resident'):
+                        assert compact[-1][field] == compact[0][field]
+                    # Re-render partial transitions with individual sources always available.
+                    compare_observed(compact, trace, route=distant)
+                    live = replay(*compact_flags)
+                    check_stream(live, expected, mode, compact=True)
+                    check_grid(live, side, True, True)
+                    compare_observed(live, trace, route=distant)
         for separate in (False, True):
             inputs = (*route, '--separate-assets') if separate else route
             # Replaying the observed levels with one shared prototype also
@@ -544,6 +568,10 @@ with tempfile.TemporaryDirectory() as tmp:
         early = replay(*flags, '--prioritize', '--prefetch-far', overrides={baker: broken})
         compare(settled(early), settled(failed))
         assert any(r['failed'] == '1' and r['requested_levels'] == '3'*24 for r in early)
+        compact = replay(*flags, '--separate-assets', '--compact-hlod', overrides={baker: broken})
+        compare(settled(compact), settled(failed))
+        assert compact[-1]['resident'] == compact[-1]['pending'] == compact[-1]['failed'] == '0'
+        assert compact[-1]['resident_bytes'] == compact[0]['hlod_bytes']
         # A bad initial exterior must not be published as a valid HLOD input.
         shutil.copyfile(source / 'far.glb', broken / 'distant.glb')
         replay(*flags, overrides={baker: broken}, error='expected a single opaque distant exterior')

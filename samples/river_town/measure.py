@@ -24,6 +24,8 @@ for equipment in ('omit', 'shared', 'static'):
 for mode in ('limited-hlod', 'static', 'static-hlod'):
     MODES[mode + '-preload'] = [flag for flag in MODES[mode] if flag not in MODES['both']]
 MODES['static-prefetch'] = MODES['static-hlod'] + ['--prefetch-far']
+MODES['static-compact'] = MODES['static-hlod'] + ['--compact-hlod']
+MODES['static-compact-prefetch'] = MODES['static-prefetch'] + ['--compact-hlod']
 ROUTES = {'walk': [], 'bank': ['--bank']}
 WARMUP = 60
 
@@ -244,9 +246,13 @@ def main():
                         help='isolate rendering in --distant --static with all levels preloaded')
     parser.add_argument('--transition', action='store_true',
                         help='compare static HLOD with predictive far prefetch on a per-block grid')
+    parser.add_argument('--compact', action='store_true',
+                        help='include eviction of individual distant exteriors in --transition')
     parser.add_argument('--pace', action='store_true',
                         help='measure only real-time grid approach delay at 120 Hz')
     args = parser.parse_args()
+    if args.compact and not args.transition:
+        parser.error('use --compact with --transition')
     if args.transition:
         if not args.grid or args.preload or args.distant or args.static:
             parser.error('use --transition with --grid alone or with --pace')
@@ -287,6 +293,8 @@ def main():
         order = ('limited-hlod', 'omit-hlod', 'shared-hlod')
         if args.transition:
             order = ('static-hlod', 'static-prefetch')
+            if args.compact:
+                order += ('static-compact', 'static-compact-prefetch')
         elif args.preload:
             order = ('limited-hlod-preload', 'static-preload', 'static-hlod-preload')
             target = None

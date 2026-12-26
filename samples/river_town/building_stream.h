@@ -144,16 +144,20 @@ public:
   };
 
   BuildingStream(id<MTLDevice> device, const std::vector<Source> &sources, NSHashTable *buffers,
-                 Lod initial = {}, size_t sharedEquipment = 0, bool profile = false)
+                 size_t sharedEquipment = 0, bool profile = false)
       : cache_(loader(device, sources, profile ? &first_ : nullptr)), buffers_(buffers),
         requests_(sources.size()), sharedEquipment_(sharedEquipment), previous_(sources.size()),
         failures_(sources.size())
+  {
+  }
+
+  void prime(Lod initial, size_t first, size_t count)
   {
     // Prime each asset once, even if it has many placements.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     for (;;)
     {
-      for (size_t asset = 0; asset < sources.size(); ++asset)
+      for (size_t asset = first; asset < first + count; ++asset)
         include(asset, initial);
       update();
       if (!cache_.Failures().empty())

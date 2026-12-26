@@ -44,6 +44,7 @@ struct BuildingRun
   bool                        prioritize = false, adaptive = false;
   bool                        distanceLimit = false;
   bool                        prefetch      = false;
+  bool                        compact       = false;
   river_town::BuildingLod     initialLod() const
   {
     using Lod = river_town::BuildingLod;
@@ -89,6 +90,8 @@ BuildingRun ParseBuilding(int argc, char **argv)
       run.adaptive = true;
     else if (flag == "--prefetch-far" && !run.prefetch)
       run.prefetch = true;
+    else if (flag == "--compact-hlod" && !run.compact)
+      run.compact = true;
     else if (flag == "--distance-limit" && !run.distanceLimit)
       run.distanceLimit = true;
     else if (flag == "--distant" && i + 1 < argc && run.distant == DistantEquipment::Live)
@@ -174,6 +177,9 @@ BuildingRun ParseBuilding(int argc, char **argv)
   Check(!run.adaptive || run.stream, "adaptive integration requires --stream");
   Check(!run.prefetch || (run.prioritize && run.distant == DistantEquipment::Static),
         "far prefetch requires --prioritize and --distant static");
+  Check(!run.compact ||
+            (run.stream && run.separate && run.hlod && run.distant == DistantEquipment::Static),
+        "compact HLOD requires --stream --separate-assets --hlod --distant static");
   Check(run.distant == DistantEquipment::Live ||
             (run.grid && (run.hlod || run.distant == DistantEquipment::Static) &&
              (run.distanceLimit || !run.reference.empty())),
@@ -619,6 +625,8 @@ struct Building
     worldBounds        = bounds.transformed(matrix);
     centerY            = (bounds.min.y + bounds.max.y) * .5f;
     radius             = (bounds.max.y - bounds.min.y) * .5f;
+    if (run.compact)
+      return; // prepareBlocks loads and bakes one cell at a time.
     if (stream)
       assembleStreamed(*stream);
     else
@@ -715,6 +723,7 @@ struct BuildingBlock
   std::string members;
   size_t      hlodBytes = 0;
   bool                    staticExterior = false;
+  bool                    compact        = false;
 
   BuildingBlock(Harness &h, NSDictionary *town, const Building::Scene &base, const BuildingRun &run,
                 river_town::EquipmentState &state)
@@ -724,6 +733,7 @@ struct BuildingBlock
     const size_t                  types = 1 + run.additions.size();
     const size_t                  sets  = run.separate ? run.cells() : 1;
     staticExterior                      = run.distant == DistantEquipment::Static;
+    compact                             = run.compact;
     NSDictionary *distantSizes =
         staticExterior ? ReadObject(run.folder / "../building-distant/sizes.json") : nil;
     std::vector<Stream::Source>   sources(types * sets);
@@ -773,12 +783,15 @@ struct BuildingBlock
       const bool distant = run.distant != DistantEquipment::Live;
       const bool shared  = run.distant == DistantEquipment::Shared && run.stream;
       if (run.stream)
+      {
         stream = std::make_unique<Stream>(h.device,
                                           sources,
                                           buffers,
-                                          run.initialLod(),
                                           shared ? types : 0,
                                           run.loadStats && staticExterior);
+        if (!compact)
+          stream->prime(run.initialLod(), 0, sources.size());
+      }
       std::vector<MetalModel *> first(assets.size());
       std::vector<Model>        frozen(types);
       for (size_t i = 0; i < base.size(); ++i)
@@ -851,48 +864,63 @@ struct BuildingBlock
     std::vector<Placement> result;
     std::string            ids;
     for (size_t cell = 0; cell < run.cells(); ++cell)
-    {
-      const auto offset = river_town::GridOffset(cell, run.grid);
-      Model      model;
-      if (cell && !run.separate)
-        model = result.front().model;
-      else
+      @autoreleasepool
       {
-        std::vector<river_town::Exterior> inputs;
-        for (size_t i = 0; i < cellSize; ++i)
+        const auto offset = river_town::GridOffset(cell, run.grid);
+        Model      model;
+        if (cell && !run.separate)
+          model = result.front().model;
+        else
         {
-          const auto &b     = buildings[cell * cellSize + i];
-          const auto  level = staticExterior ? river_town::BuildingLod::distant : b.lod.active;
-          const auto &scene = b.scenes[level];
-          if (!cell)
+          auto placements = std::span(buildings).subspan(cell * cellSize, cellSize);
+          if (compact)
           {
-            auto id = river_town::Name(items[b.index][@"id"]);
-            if (std::ranges::none_of(river_town::Shops,
-                                     [&](const auto &stop) { return id == stop.id; }))
-              return;
-            if (!ids.empty())
-              ids += '|';
-            ids += id;
+            const size_t types = run.additions.size() + 1;
+            stream->prime(run.initialLod(), cell * types, types);
+            for (auto &b : placements)
+              b.assembleStreamed(*stream);
           }
-          // Do not move glass past another transparent submission in a depth tie.
-          const auto &modelEquipment =
-              level == river_town::BuildingLod::distant ? b.frozen : b.equipment;
-          if (!b.placement.shadow || scene.size() != (modelEquipment ? 2u : 1u) ||
-              (modelEquipment && scene.back().model != modelEquipment) ||
-              b.index != buildings.front().index + cell * cellSize + i)
-            return;
-          for (ModelPart *part in modelEquipment.get().parts)
-            if (part.alphaMode == 2)
+          std::vector<river_town::Exterior> inputs;
+          for (size_t i = 0; i < cellSize; ++i)
+          {
+            const auto &b     = placements[i];
+            const auto  level = staticExterior ? river_town::BuildingLod::distant : b.lod.active;
+            const auto &scene = b.scenes[level];
+            if (!cell)
+            {
+              auto id = river_town::Name(items[b.index][@"id"]);
+              if (std::ranges::none_of(river_town::Shops,
+                                       [&](const auto &stop) { return id == stop.id; }))
+                return;
+              if (!ids.empty())
+                ids += '|';
+              ids += id;
+            }
+            // Do not move glass past another transparent submission in a depth tie.
+            const auto &modelEquipment =
+                level == river_town::BuildingLod::distant ? b.frozen : b.equipment;
+            if (!b.placement.shadow || scene.size() != (modelEquipment ? 2u : 1u) ||
+                (modelEquipment && scene.back().model != modelEquipment) ||
+                b.index != buildings.front().index + cell * cellSize + i)
               return;
-          const auto &t = b.placement.transform;
-          inputs.push_back({scene.front().model.get(), t.position - offset, t.rotation.y});
+            for (ModelPart *part in modelEquipment.get().parts)
+              if (part.alphaMode == 2)
+                return;
+            const auto &t = b.placement.transform;
+            inputs.push_back({scene.front().model.get(), t.position - offset, t.rotation.y});
+          }
+          model = river_town::BuildBlock(inputs);
+          if (!model)
+            return;
+          if (compact)
+          {
+            for (auto &b : placements)
+              b.scenes[river_town::BuildingLod::distant].clear();
+            stream->update(); // No frame has used these source buffers yet.
+          }
         }
-        model = river_town::BuildBlock(inputs);
-        if (!model)
-          return;
+        result.push_back({model, Instance{offset}, true});
       }
-      result.push_back({model, Instance{offset}, true});
-    }
     hlods             = std::move(result);
     members           = std::move(ids);
     const auto before = stream ? stream->snapshot().bytes : residentBytes;
@@ -932,38 +960,96 @@ struct BuildingBlock
     // All submissions use one ordered Metal queue. Keep only superseded
     // patches until the last frame that submitted them has completed.
     retired[frame % 3].clear();
+    using Lod          = river_town::BuildingLod;
+    const auto whole   = compact ? groupedMask() : 0;
+    uint64_t   restore = 0;
+    auto       bit     = [&](const Building &b)
+    { return uint64_t{1} << ((&b - buildings.data()) / cellSize); };
     for (const auto &b : buildings)
     {
+      const bool hint =
+          prefetch && view && b.lod.requested == Lod::distant && view->prefetchFar(b.worldBounds);
+      if (whole && (whole & bit(b)))
+      {
+        if (b.lod.requested == Lod::distant && !hint)
+          continue;
+        restore |= bit(b);
+      }
       if (view && b.lod.requested != b.lod.active)
         stream->include(b.slot, b.lod, view->priority(b.worldBounds, &b == entrance));
       else
         stream->include(b.slot, b.lod);
       // Unranked hints share the same queue and budget. Never change the
       // displayed level or supersede a visible request for the same asset.
-      if (prefetch && view && b.lod.requested == river_town::BuildingLod::distant &&
-          view->prefetchFar(b.worldBounds))
-        stream->include(b.slot, river_town::BuildingLod{});
+      if (hint)
+        stream->include(b.slot, Lod{});
+    }
+    // Opening one placement also needs an individual fallback for every
+    // neighbour. Keep the baked block as the sole caster until all are ready.
+    auto cell = [&](size_t i) { return std::span(buildings).subspan(i * cellSize, cellSize); };
+    for (auto bits = restore; bits; bits &= bits - 1)
+    {
+      auto placements = cell(std::countr_zero(bits));
+      // All fallbacks are prerequisites of the most urgent switch in
+      // this cell. A purely speculative cell stays behind real requests.
+      river_town::LoadPriority priority{3, 0};
+      if (view)
+        for (const auto &b : placements)
+          if (b.lod.requested != Lod::distant)
+            priority = std::min(priority, view->priority(b.worldBounds, &b == entrance));
+      for (const auto &b : placements)
+        stream->include(b.slot, Lod{Lod::distant, Lod::distant, true}, priority);
     }
     stream->update(limit);
+    auto hold = whole;
+    for (auto bits = restore; bits; bits &= bits - 1)
+    {
+      const auto i = std::countr_zero(bits);
+      if (std::ranges::all_of(
+              cell(i), [&](const Building &b) { return stream->ready(b.slot).test(Lod::Distant); }))
+        hold &= ~(uint64_t{1} << i);
+    }
+    auto retire = [&](Building::Scene &scene)
+    {
+      if (frame && !scene.empty())
+        retired[(frame - 1) % 3].push_back(std::move(scene));
+      scene.clear();
+    };
     size_t rebuilt = 0;
     for (auto &b : buildings)
     {
+      if (hold && (hold & bit(b)))
+        continue;
       const auto prior = b.lod.active;
       b.lod.handoff(stream->ready(b.slot));
       if (prior != b.lod.active)
       {
-        if (prior == river_town::BuildingLod::distant)
+        if (prior == Lod::distant)
           b.restoreEquipment(*stream);
-        else if (b.lod.active == river_town::BuildingLod::distant)
+        else if (b.lod.active == Lod::distant)
         {
           b.binding.reset();
           b.equipment.reset();
         }
-        if (frame)
-          retired[(frame - 1) % 3].push_back(std::move(b.scenes[prior]));
-        b.scenes[prior].clear();
+        retire(b.scenes[prior]);
         b.assembleStreamed(*stream);
         ++rebuilt;
+      }
+    }
+    if (compact)
+    {
+      const auto next = groupedMask();
+      for (auto bits = whole ^ next; bits; bits &= bits - 1)
+      {
+        const auto i = std::countr_zero(bits);
+        for (auto &b : cell(i))
+          if (b.lod.active == Lod::distant)
+          {
+            if (next & (uint64_t{1} << i))
+              retire(b.scenes[Lod::distant]);
+            else
+              b.assembleStreamed(*stream);
+          }
       }
     }
     return rebuilt;
@@ -1968,7 +2054,7 @@ int main(int argc, char **argv)
             "--distance-limit] [--hz N] "
             "[--verify] [--world-shadows | --split-shadows] "
             "[--hold-half | --bank | --visit | --grid 2|4|8 [--separate-assets] [--pace] "
-            "[--distant omit|shared|static] [--prefetch-far]] [--hlod] "
+            "[--distant omit|shared|static] [--prefetch-far] [--compact-hlod]] [--hlod] "
             "[--capture directory] "
             "[--lod-reference file] [--part-delay N | --stream "
             "[--settle] [--prioritize] [--adaptive]] [--load-stats]");
