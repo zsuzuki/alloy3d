@@ -103,6 +103,10 @@ ALLOY3D_FRAME_PROFILE="$PWD/build/world-frames.csv" \
 build/alloy3d_open_world.app/Contents/MacOS/alloy3d_open_world
 ```
 
+`ALLOY3D_WORLD_CSV` の末尾には `frame`、`model_stats_ms`（モデル列挙と資源集計）、
+`process_stats_ms`（プロセスメモリ取得）を記録します。`ALLOY3D_FRAME_PROFILE` の
+同じフレーム番号の `game_ms` と比較できます。統計は0.5秒ごとで毎フレームではありません。
+
 `ALLOY3D_WORLD_ASSETS` でデータディレクトリを変更できます。
 フレーム時間のCSVは既存の診断機能を使用します。性能計測ではMetal ValidationをOFF、
 回帰テストではONとし、両者の結果を混同しないでください。

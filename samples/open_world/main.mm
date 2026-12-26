@@ -85,7 +85,8 @@ public:
     {
       csv_.open(path);
       csv_ << "seconds,x,z,resident,pending,failed,loaded,evicted,model_buffer_bytes,model_texture_"
-              "bytes,placement_bytes,renderer_bytes,footprint_bytes,peak_footprint_bytes\n";
+              "bytes,placement_bytes,renderer_bytes,footprint_bytes,peak_footprint_bytes,"
+              "frame,model_stats_ms,process_stats_ms\n";
     }
     if (const char *value = std::getenv("ALLOY3D_WORLD_FRAMES"))
       frameLimit_ = std::strtoul(value, nullptr, 10);
@@ -102,6 +103,7 @@ public:
   }
   void Update(alloy3d::ApplicationContext &ctx) override
   {
+    ++frames_;
     using Key = alloy3d::keyboard::KeyCode;
     alloy3d::keyboard::Fetch(
         [&](Key key, bool down)
@@ -194,19 +196,26 @@ public:
                       r.textBitmapCacheBytes + r.textTextureCacheBytes + r.postProcessBytes;
     if (statsTime_ >= .5f)
     {
-      statsTime_ = 0;
-      resources_ = ctx.GetModelResourceStats(world_->Models());
+      statsTime_                          = 0;
+      const auto modelStart               = Clock::now();
+      resources_                          = ctx.GetModelResourceStats(world_->Models());
+      const auto             processStart = Clock::now();
       task_vm_info_data_t    info{};
       mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
       if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS)
         footprint_ = info.phys_footprint;
       peak_ = std::max(peak_, footprint_);
       if (csv_)
+      {
+        const auto end = Clock::now();
         csv_ << elapsed_ << ',' << eye_.x << ',' << eye_.z << ',' << s.resident << ',' << s.pending
              << ',' << s.failed << ',' << s.loaded << ',' << s.evicted << ','
              << resources_.bufferBytes << ',' << resources_.textureBytes << ','
              << world_->PlacementBytes() << ',' << renderer << ',' << footprint_ << ',' << peak_
-             << '\n';
+             << ',' << frames_ << ','
+             << std::chrono::duration<double, std::milli>(processStart - modelStart).count() << ','
+             << std::chrono::duration<double, std::milli>(end - processStart).count() << '\n';
+      }
     }
     constexpr double MiB   = 1024 * 1024;
     float            scale = ctx.ContentScale();
@@ -280,7 +289,7 @@ public:
       ctx.DrawLine(tip, tip - forward * 5 + right * 4, color);
       ctx.DrawLine(tip, tip - forward * 5 - right * 4, color);
     }
-    if (frameLimit_ && ++frames_ >= frameLimit_)
+    if (frameLimit_ && frames_ >= frameLimit_)
       dispatch_async(dispatch_get_main_queue(), ^{
         [NSApp terminate:nil];
       });
