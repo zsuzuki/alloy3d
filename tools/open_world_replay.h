@@ -1,0 +1,192 @@
+#pragma once
+#include "../samples/open_world/world.h"
+#include "../tests/render_harness.h"
+#include <bit>
+#include <fstream>
+#include <iomanip>
+#include <thread>
+
+namespace open_world
+{
+// File names, unlike Metal handles, are stable across runs and asynchronous loads.
+struct ReplayAsset
+{
+  std::string name;
+  MetalModel *model;
+  ReplayAsset(Harness &h, const std::filesystem::path &path)
+      : name(path.filename().string()), model(h.Load(path))
+  {
+  }
+  ~ReplayAsset() { [model release]; }
+  ReplayAsset(const ReplayAsset &)            = delete;
+  ReplayAsset &operator=(const ReplayAsset &) = delete;
+};
+
+inline void Replay(Harness &h, const char *root, const char *prefix, unsigned frames, bool verify,
+                   const alloy3d::ModelShaderPtr &water, const alloy3d::ModelShaderPtr &grass)
+{
+  using Scene = World<ReplayAsset>;
+  using Clock = std::chrono::steady_clock;
+  auto ms     = [](auto duration)
+  { return std::chrono::duration<double, std::milli>(duration).count(); };
+  std::ofstream csv(std::string(prefix) + ".csv");
+  Check(bool(csv), "cannot create replay CSV");
+  csv << std::setprecision(9)
+      << "frame,seconds,x,y,z,yaw,resident,loaded,evicted,detail_cells,far_cells,placements,"
+         "instances,shadow_only,draws,shadow_draws,update_ms,settle_ms,gather_ms,submit_ms,"
+         "encode_ms,gpu_ms,placement_hash,pixel_hash\n";
+  Scene world(root,
+              [&](const auto &path)
+              {
+                @autoreleasepool
+                {
+                  return std::make_shared<ReplayAsset>(h, path);
+                }
+              });
+  struct Batch
+  {
+    const ReplayAsset                      *asset;
+    std::span<const alloy3d::ModelInstance> instances;
+    alloy3d::ModelVisibility3D              visibility;
+    Scene::Style                            style;
+  };
+  std::vector<Batch> batches;
+  struct Sample
+  {
+    float                     time, yaw;
+    simd_float3               eye;
+    Scene::Stream::Statistics stream;
+    Scene::FrameStats         scene;
+    size_t                    instances, shadowOnly, draws, shadows;
+    double                    update, settle, gather, submit, encode;
+    uint64_t                  placements;
+  } samples[3]{};
+  constexpr uint64_t seed = 14695981039346656037ULL;
+  auto mix     = [](uint64_t &hash, uint32_t value) { hash = (hash ^ value) * 1099511628211ULL; };
+  auto collect = [&](unsigned frame)
+  {
+    const auto  slot = frame % 3;
+    const auto &s    = samples[slot];
+    auto        cmd  = h.commands[slot];
+    [cmd waitUntilCompleted];
+    Check(cmd.status == MTLCommandBufferStatusCompleted, "replay GPU command failed");
+    csv << frame << ',' << s.time << ',' << s.eye.x << ',' << s.eye.y << ',' << s.eye.z << ','
+        << s.yaw << ',' << s.stream.resident << ',' << s.stream.loaded << ',' << s.stream.evicted
+        << ',' << s.scene.detailCells << ',' << s.scene.farCells << ',' << s.scene.placements << ','
+        << s.instances << ',' << s.shadowOnly << ',' << s.draws << ',' << s.shadows << ','
+        << s.update << ',' << s.settle << ',' << s.gather << ',' << s.submit << ',' << s.encode
+        << ',';
+    if (cmd.GPUStartTime > 0 && cmd.GPUEndTime > cmd.GPUStartTime)
+      csv << (cmd.GPUEndTime - cmd.GPUStartTime) * 1000;
+    csv << ',';
+    if (verify)
+    {
+      uint64_t pixels = seed;
+      for (auto pixel : h.Read(slot))
+        mix(pixels, pixel);
+      csv << s.placements << ',' << pixels;
+    }
+    else
+      csv << ',';
+    csv << '\n';
+  };
+  for (unsigned frame = 0; frame < frames; ++frame)
+    @autoreleasepool
+    {
+      if (frame >= 3)
+        collect(frame - 3);
+      const auto slot = frame % 3;
+      h.Begin(slot);
+      auto &s            = samples[slot];
+      s                  = {};
+      constexpr float dt = 1.f / 60;
+      s.time             = float(frame) / 60;
+      s.eye              = world.landscape.Tour(100 * s.time, s.yaw);
+      alloy3d::CameraData camera;
+      camera.buildPerspective(.95f, float(h.size) / h.colors[slot].height, .25f, 7500);
+      camera.buildModelView(s.eye,
+                            s.eye + simd_float3{std::sin(s.yaw), std::sin(-.06f), -std::cos(s.yaw)},
+                            {0, 1, 0});
+      alloy3d::DirectionalShadow3D shadow;
+      shadow.enabled    = true;
+      shadow.resolution = 1024;
+      shadow.bounds     = {s.eye - simd_float3{180, 45, 180}, s.eye + simd_float3{180, 65, 180}};
+      shadow.stabilize  = true;
+      [h.draw setDirectionalShadow:shadow];
+
+      const auto start = Clock::now();
+      world.Update(s.eye, dt);
+      const auto updated = Clock::now();
+      s.update           = ms(updated - start);
+      // Drain integrations without advancing scheduling, animation or the route.
+      if (world.Stats().pending)
+      {
+        do
+        {
+          Check(Clock::now() - updated < std::chrono::seconds(15), "replay streaming timed out");
+          std::this_thread::sleep_for(std::chrono::microseconds(100));
+          world.Update(s.eye, 0);
+        } while (world.Stats().pending);
+        s.settle = ms(Clock::now() - updated);
+      }
+      s.stream = world.Stats();
+      Check(!s.stream.failed && s.stream.resident, "replay asset loading failed");
+      const auto gather = Clock::now();
+      batches.clear();
+      world.Draw(camera,
+                 [&](const auto &asset, auto instances, auto visibility, auto style)
+                 { batches.push_back({asset.get(), instances, visibility, style}); });
+      const auto submit = Clock::now();
+      for (const auto &b : batches)
+      {
+        [h.draw setModelWind:Scene::Wind(b.style, s.time)];
+        [h.draw setModelShader:b.style == Scene::Water   ? water
+                               : b.style == Scene::Grass ? grass
+                                                         : nullptr
+                    parameters:(simd_float4{s.time, 0, 0, 0})];
+        [h.draw setModelHighlight:(alloy3d::ModelHighlight3D{b.style == Scene::Water ? .55f : 0.f,
+                                                             80})];
+        [h.draw setModelVisibility:b.visibility];
+        [h.draw drawModelInstances:b.asset->model instances:b.instances];
+      }
+      const auto encode = Clock::now();
+      h.Encode(slot, camera);
+      s.encode = ms(Clock::now() - encode);
+      [h.commands[slot] commit];
+      s.gather     = ms(submit - gather);
+      s.submit     = ms(encode - submit);
+      s.scene      = world.frame;
+      s.draws      = [h.draw modelDrawCallCount];
+      s.shadows    = [h.draw shadowDrawCallCount];
+      s.placements = seed;
+      for (const auto &b : batches)
+      {
+        s.instances += b.instances.size();
+        if (!b.visibility.visible && b.visibility.castShadow)
+          s.shadowOnly += b.instances.size();
+        if (!verify)
+          continue;
+        // Hash named, ordered inputs, never SIMD padding or pointer values.
+        for (unsigned char c : b.asset->name)
+          mix(s.placements, c);
+        mix(s.placements, b.style);
+        mix(s.placements, b.visibility.visible | (b.visibility.castShadow << 1));
+        mix(s.placements, b.instances.size());
+        for (const auto &i : b.instances)
+        {
+          for (auto v : {i.position, i.rotation, i.scale})
+            for (int k = 0; k < 3; ++k)
+              mix(s.placements, std::bit_cast<uint32_t>(float(v[k])));
+          for (int k = 0; k < 4; ++k)
+            mix(s.placements, std::bit_cast<uint32_t>(float(i.color[k])));
+          for (int k = 0; k < 2; ++k)
+            mix(s.placements, std::bit_cast<uint32_t>(float(i.coverage[k])));
+        }
+      }
+    }
+  for (unsigned frame = frames > 3 ? frames - 3 : 0; frame < frames; ++frame)
+    collect(frame);
+  csv.close();
+  Check(bool(csv), "cannot write replay CSV");
+}
+} // namespace open_world

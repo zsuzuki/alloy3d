@@ -127,6 +127,27 @@ build/tests/alloy3d_culling_probe build/shaders/shaders.metallib assets/samples/
 `model_loader_lifetime` はコールバックとレンダラーの寿命を越えたロード、および
 共有リソースの計上を実機で検証します。GPU不在の終了コード77は成功ではなくskipです。
 
+## フレーム番号で同じ経路を再生する
+
+`alloy3d_open_world_probe` の従来の引数は9地点×2周の読み込み・解放試験。`--replay N` を付けると、アプリと同じ `Landscape::Tour` を時刻 `frame / 60` 秒、距離 `100 * frame / 60` mで進む。フレームは0始まり、Nは1〜1,000,000。風、川面、影も固定入力。2560×1600、2x MSAA、HUD・画面表示なし、最大3フレーム並行。実時間で100m/s進むことや60fpsの表示を意味しない。
+
+```sh
+b=build/a3m-release
+cmake --build "$b" --target alloy3d_open_world_probe
+MTL_DEBUG_LAYER=0 "$b/tests/alloy3d_open_world_probe" "$b/shaders/shaders.metallib" \
+  "$b/open-world-assets" build/replay-time --replay 420
+# 正しさの確認は別に実行。出力は各接頭辞に .csv を付けたファイル
+"$b/tests/alloy3d_open_world_probe" "$b/shaders/shaders.metallib" \
+  "$b/open-world-assets" build/replay-check --replay 420 --verify
+```
+
+- `update_ms` は区画の要求と草の更新など最初のWorld更新。未完了の区画は時間を進めずに取り込み、待機と追加更新は `settle_ms` に分離する。初期の共有資産ロード、カメラ構築、スロット待ち、CSV出力は含めない。移動中に本当に発生する遅れは引き続きアプリで調べる。
+- `gather_ms` は区画・小領域の判定と配置候補の収集、`submit_ms` は材質設定と内部キューへの要求登録（配置コピー込み）、`encode_ms` は行列生成、Metalバッファ書き込みを含む命令登録。GPUへの転送だけを独立に測った値ではない。`gpu_ms` はコマンドバッファ全体、取得できなければ空欄。
+- `placements` は樹木・家・岩の提出候補。`instances` は地形・草などを含む提出総数、`shadow_only` はそのうち影だけの候補。いずれも描画側の個別判定前。`draws` と `shadow_draws` は判定後の命令数。
+- `--verify` はモデル名、順序、表示区分、配置属性と、全フレームのBGRA画素をそれぞれ64bitの検査値にする。比較用であり速度計測には使わない。`open_world_replay` は同じ環境で2回起動し、区画が増える場面を含め時刻・位置・件数・検査値を照合する。GPUがなければ77でスキップ。
+
+Apple M3 Ultra、Releaseで420フレーム×2回の検査値が全件一致。通常計測3回でも位置と件数が一致した。各回の先頭60件を除く1,080件で、更新・候補収集・要求登録・命令登録の中央値は順に0.0148・0.0231・0.0099・0.1786ms。GPU中央値0.617ms（各回0.617・0.623・0.613ms）、p95 0.822ms、p99 0.955ms。通常・影命令数の中央値は220・21。アプリの実走行との速度差を改善率として扱わない。
+
 ## Metalの設定を再利用した後のCPU時間
 
 [モデル描画設定の再利用](model-instances-ja.md#metalの設定を再利用する範囲)の前（`7ff3761`）と後（`1031e94`）を、下記と同じ条件で別途比較。サンプルの明示的なインスタンス描画を維持し、個別描画の自動一括化は初期値の無効のまま。旧・新・新・旧の各420フレームから先頭60件を除外した。

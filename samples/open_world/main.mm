@@ -168,15 +168,8 @@ public:
                  [&](auto model, auto placements, auto visibility, auto style)
                  {
                    using World      = open_world::World<alloy3d::Model>;
-                   const bool grass = style == World::Grass, tree = style == World::Vegetation;
-                   ctx.SetModelWind3D({grass  ? .12f
-                                       : tree ? .15f
-                                              : 0.f,
-                                       elapsed_,
-                                       {1, .4f},
-                                       grass ? 0.f : 3.f,
-                                       grass ? .8f : 14.f,
-                                       1.3f});
+                   const bool grass = style == World::Grass;
+                   ctx.SetModelWind3D(World::Wind(style, elapsed_));
                    ctx.SetModelShader(style == World::Water ? riverShader_
                                       : grass               ? grassShader_
                                                             : nullptr,

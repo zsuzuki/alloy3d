@@ -3,6 +3,7 @@
 #include "landscape.h"
 #include <bitset>
 #include <alloy3d/model_instance.h>
+#include <alloy3d/model_wind.h>
 #include <alloy3d/streaming_cache.h>
 #include <alloy3d/visibility.h>
 #include <array>
@@ -60,6 +61,16 @@ public:
     Grass,
     Water
   };
+  static alloy3d::ModelWind3D Wind(Style style, float time)
+  {
+    const bool grass = style == Grass;
+    return {grass ? .12f : style == Vegetation ? .15f : 0.f,
+            time,
+            {1, .4f},
+            grass ? 0.f : 3.f,
+            grass ? .8f : 14.f,
+            1.3f};
+  }
   static constexpr unsigned Kinds = 5, Assets = Kinds * 2;
   Landscape                 landscape;
   struct FrameStats
@@ -198,13 +209,14 @@ public:
                           return landscape.Ground(x, z);
                         });
   }
+  // Submitted spans stay valid until the next Draw/Update or world destruction.
   template <class Submit> void Draw(const alloy3d::CameraData &camera, Submit submit)
   {
     frame = {};
     for (auto &batch : batches_)
       batch.clear();
     const alloy3d::Frustum3D     frustum(camera);
-    const alloy3d::ModelInstance identity;
+    static constexpr alloy3d::ModelInstance identity{};
     for (unsigned key = 0; key < Count; ++key)
     {
       auto       chunk    = stream_->Find(key);
