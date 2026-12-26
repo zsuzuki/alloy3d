@@ -1,3 +1,7 @@
+add_executable(alloy3d_a3m_probe ../tools/a3m_probe.mm)
+target_include_directories(alloy3d_a3m_probe PRIVATE ../functions/src ../third_party/cgltf)
+target_link_libraries(alloy3d_a3m_probe PRIVATE Alloy3D::functions)
+
 add_executable(alloy3d_a3m_regression a3m_regression.mm)
 target_include_directories(alloy3d_a3m_regression PRIVATE ../functions/internal ../functions/src ../third_party/cgltf)
 target_link_libraries(alloy3d_a3m_regression PRIVATE Alloy3D::application)

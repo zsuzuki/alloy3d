@@ -24,6 +24,7 @@ option(ALLOY3D_BUILD_RAIN_STREET "Build the Rain Street reference scene (require
 option(ALLOY3D_INSTALL "Enable install rules for Alloy3D library targets and headers" ON)
 option(ALLOY3D_BUILD_CONVERTER "Build the GLB to A3M converter" ${ALLOY3D_BUILD_VIEWER})
 option(ALLOY3D_BUILD_TESTS "Build Metal regression tests and render benchmark" OFF)
+option(ALLOY3D_BUILD_MODEL_BENCH "Build the model load and rendering benchmark" ${ALLOY3D_BUILD_TESTS})
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -92,6 +93,13 @@ add_subdirectory(functions)
 
 add_library(Alloy3D::functions ALIAS functions)
 add_library(Alloy3D::application ALIAS application)
+
+if(ALLOY3D_BUILD_MODEL_BENCH)
+  add_executable(alloy3d_model_bench samples/model_bench/main.mm)
+  target_include_directories(alloy3d_model_bench PRIVATE functions/internal tests)
+  target_link_libraries(alloy3d_model_bench PRIVATE Alloy3D::application)
+  add_dependencies(alloy3d_model_bench shaders)
+endif()
 
 if(ALLOY3D_BUILD_CONVERTER)
   add_executable(alloy3d-convert tools/convert.mm)
