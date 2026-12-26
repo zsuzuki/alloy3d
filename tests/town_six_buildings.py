@@ -47,15 +47,17 @@ def replay(*args, overrides=None, error=None, manifest=root / 'assets/town.json'
 def check_stream(rows, expected):
     # Never assume how many frames the worker needs, or that it displays
     # every intermediate level. The current display must be fully resident.
-    assert rows[0]['loaded'] == rows[0]['resident'] == '8'
+    blocks = int(rows[0].get('blocks', 1))
+    sets = int(rows[0].get('asset_sets', 1))
+    assert rows[0]['loaded'] == rows[0]['resident'] == str(8 * sets)
     assert list(dict.fromkeys(int(r['sample']) for r in rows)) == list(range(len(expected)))
     for i, row in enumerate(rows):
         active = row['building_levels']
-        assert len(active) == 6 and set(active) <= set('012')
+        assert len(active) == 6 * blocks and set(active) <= set('012')
         assert row['requested_levels'] == expected[int(row['sample'])]['building_levels']
         assert row['level'] == active[ids.index(row.get('visit_shop', 'spindle'))]
         assert int(row['building_triangles']) == sum(
-            sizes[a][f'lod{k}']['triangles'] for a, k in zip(assets, active))
+            sizes[a][f'lod{k}']['triangles'] for a, k in zip(assets * blocks, active))
         assert int(row['loaded']) - int(row['evicted']) == int(row['resident'])
         assert int(row['released']) <= int(row['evicted']) and int(row['pending']) <= 4
         if i:
@@ -77,13 +79,13 @@ def compare(rows, refs):
             assert row['shadow_draws'] == ref['shadow_draws']
 
 
-def compare_observed(rows, trace, overrides=None):
+def compare_observed(rows, trace, overrides=None, route=()):
     # Re-render the exact active levels from intact files with uncached shadows.
     trace.write_text(''.join(f"{r['sample']} {r['building_levels']}\n" for r in rows))
     flags = ['--visit'] if 'visit' in rows[0] else []
     if 'hlod' in rows[0]:
         flags.append('--hlod')
-    compare(rows, replay(*flags, '--world-shadows', '--lod-reference', trace, overrides=overrides))
+    compare(rows, replay(*route, *flags, '--world-shadows', '--lod-reference', trace, overrides=overrides))
 
 
 def settled(rows):
@@ -329,3 +331,60 @@ with tempfile.TemporaryDirectory() as tmp:
     fallback = replay('--bank', '--hlod', manifest=manifest)
     assert all(r['hlod'] == r['hlod_parts'] == r['hlod_bytes'] == '0' for r in fallback)
     compare(fallback, replay('--bank', '--world-shadows', manifest=manifest))
+
+
+# Repeated cells have independent LOD and equipment, even when the mesh
+# prototype is shared. Verify the highest mask bit and a mixed near/far view.
+def check_grid(rows, side, separate):
+    blocks = side * side
+    for r in rows:
+        assert int(r['blocks']) == blocks and int(r['asset_sets']) == (blocks if separate else 1)
+        levels = r['building_levels']
+        assert len(levels) == blocks * 6 and r.get('failed', '0') == '0'
+        mask = sum(1 << i for i in range(blocks) if levels[6*i:6*i+6] == '222222')
+        if 'hlod' in r:
+            assert int(r['hlod_mask']) == mask
+            assert int(r['hlod']) == bin(mask).count('1') and r['hlod_parts'] == '13'
+        else:
+            assert r['hlod_mask'] == '0'
+
+
+replay('--grid', '3', error='expected grid side')
+replay('--separate-assets', error='separate assets require a grid')
+replay('--grid', '2', '--visit', error='grid requires')
+replay('--grid', '2', '--stream', '--hz', '120', '--pace', error='paced grid requires')
+with tempfile.TemporaryDirectory() as tmp:
+    trace = Path(tmp) / 'grid.txt'
+    for side in (2, 8):
+        route = ('--grid', str(side))
+        base = replay(*route, '--world-shadows')
+        grouped = replay(*route, '--hlod', '--world-shadows')
+        assert len(base) == len(grouped) == 21
+        for rows in (base, grouped):
+            check_grid(rows, side, False)
+            assert rows[0]['pixel_hash'] == rows[-1]['pixel_hash']
+        assert int(grouped[0]['hlod_mask']) == (1 << (side*side)) - 1
+        assert any(0 < int(r['hlod']) < side*side for r in grouped)
+        assert int(base[0]['shadow_draws']) - int(grouped[0]['shadow_draws']) == 31 * side*side
+        assert int(grouped[0]['draws']) < int(base[0]['draws'])
+        for a, b in zip(base, grouped):
+            assert a['building_levels'] == b['building_levels']
+            assert a['building_triangles'] == b['building_triangles']
+        for separate in (False, True):
+            inputs = (*route, '--separate-assets') if separate else route
+            rows = replay(*inputs, '--stream', '--hlod')
+            check_grid(rows, side, separate)
+            check_stream(rows, grouped)
+            # Replaying the observed levels with one shared prototype also
+            # checks the image against independently loaded per-cell models.
+            compare_observed(rows, trace, route=route)
+            if side == 2:
+                for flags, expected in [((), base), (('--hlod',), grouped)]:
+                    rows = replay(*inputs, *flags, '--stream', '--settle')
+                    check_grid(rows, side, separate)
+                    check_stream(rows, expected)
+                    compare(settled(rows), expected)
+                    assert rows[-1]['pending'] == '0'
+                    assert int(rows[-1]['released']) == int(rows[-1]['evicted']) > 0
+                    for field in ('live_buffers', 'resident_bytes', 'resident'):
+                        assert rows[-1][field] == rows[0][field]

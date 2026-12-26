@@ -19,6 +19,33 @@ def distribution(values):
     return n, median(values), values[math.ceil(.95*n)-1], values[math.ceil(.99*n)-1], values[-1]
 
 
+def far_mask(levels):
+    return sum(1 << i for i in range(len(levels)//6) if levels[6*i:6*i+6] == '222222')
+
+
+def detail_wait(run):
+    # Time from the first mismatching submission to the first complete one.
+    # If a request is withdrawn first, report it separately as unfulfilled.
+    starts = {}
+    elapsed = longest = 0.0
+    missed = 0
+    for row in run:
+        elapsed += float(row['commit_interval_ms'] or 0)
+        wanted, active = row['requested_levels'], row['building_levels']
+        for i in list(starts):
+            if wanted[i] != '0' or active[i] == '0':
+                since = starts.pop(i)
+                if wanted[i] == '0':
+                    longest = max(longest, elapsed - since)
+                else:
+                    missed += 1
+        if wanted != active:
+            for i, level in enumerate(wanted):
+                if level == '0' and active[i] != '0':
+                    starts.setdefault(i, elapsed)
+    return longest, missed + len(starts)
+
+
 def report(writer, route, mode, runs):
     rows = [row for run in runs for row in run[WARMUP:]]
     changes = [row for run in runs for prev, row in zip(run, run[1:])
@@ -39,12 +66,38 @@ def report(writer, route, mode, runs):
         writer.writerow([route, mode, 'lag_frames', *distribution(lag)])
     if '--hlod' in MODES[mode]:
         record('hlod_bytes', first, 'hlod_bytes')
-        counts = [sum(r['hlod'] == '1' for r in run) for run in runs]
+        counts = [sum(int(r['hlod']) > 0 for r in run) for run in runs]
         writer.writerow([route, mode, 'hlod_frames', *distribution(counts)])
-    # Compare entry/exit cost against the same all-far boundary without HLOD.
+        if 'blocks' in first[0]:
+            record('hlod_blocks', rows, 'hlod')
+    # Measure the same block boundaries with or without HLOD.
     boundary = [r for run in runs for prev, r in zip(run, run[1:])
-                if (prev['building_levels'] == '222222') != (r['building_levels'] == '222222')]
+                if far_mask(prev['building_levels']) != far_mask(r['building_levels'])]
     record('boundary_interval_ms', boundary, 'commit_interval_ms')
+    if 'blocks' in first[0]:
+        far = [r for r in rows if float(r['time_s']) < 3]
+        for field in ('draws', 'encode_ms', 'gpu_ms', 'commit_interval_ms'):
+            record('far_' + field, far, field)
+        record('first_shadow_draws', first, 'shadow_draws')
+        record('switch_gpu_ms', changes, 'gpu_ms')
+        for budget in (120, 60):
+            writer.writerow([route, mode, f'over_{budget}_budget_frames', *distribution(
+                sum(float(r['commit_interval_ms']) > 1000/budget for r in run[WARMUP:])
+                for run in runs)])
+        if '--stream' in MODES[mode]:
+            longest, missed = zip(*(detail_wait(run) for run in runs))
+            writer.writerow([route, mode, 'longest_detail_wait_ms', *distribution(longest)])
+            writer.writerow([route, mode, 'missed_detail_requests', *distribution(missed)])
+            for field in ('pending', 'loaded', 'released', 'discarded'):
+                record(field, rows, field)
+            # Delayed switches can lower draw counts. Track late placements separately.
+            lag = [sum(a != b for a, b in zip(r['requested_levels'], r['building_levels']))
+                   for r in rows]
+            writer.writerow([route, mode, 'lag_buildings', *distribution(lag)])
+            writer.writerow([route, mode, 'detail_lag_frames', *distribution(
+                sum(any(a == '0' and b != '0' for a, b in
+                        zip(r['requested_levels'], r['building_levels'])) for r in run)
+                for run in runs)])
     if route == 'visit':
         for area in ('entrance', 'bank'):
             waits = [sum(r['area'] == area and r['passage'] == 'wait' for r in run) for run in runs]
@@ -70,11 +123,19 @@ def main():
     parser.add_argument('out', type=Path, help='new directory for raw measurements and summary.csv')
     parser.add_argument('--visit', action='store_true', help='compare two laps through all six buildings')
     parser.add_argument('--hlod', action='store_true', help='compare individual and grouped far exteriors')
+    parser.add_argument('--grid', type=int, choices=(2, 4, 8),
+                        help='compare shared and per-block assets on a synthetic grid')
     args = parser.parse_args()
+    if args.grid and args.visit:
+        parser.error('the grid uses its own route')
     routes = {'visit': ['--visit']} if args.visit else ROUTES
     orders = ([('preload', 'stream'), ('stream', 'preload')] if args.visit else
               [('detail', 'preload', 'stream'), ('preload', 'stream', 'detail')])
-    if args.hlod:
+    blocks = args.grid**2 if args.grid else 1
+    if args.grid:
+        routes = {f'grid{args.grid}-shared': ['--grid', str(args.grid)],
+                  f'grid{args.grid}-separate': ['--grid', str(args.grid), '--separate-assets']}
+    if args.hlod or args.grid:
         orders = [('preload', 'preload-hlod', 'stream', 'stream-hlod'),
                   ('stream-hlod', 'stream', 'preload-hlod', 'preload')]
     cmd = [args.build / 'alloy3d_town_bench', args.build / 'shaders/shaders.metallib',
@@ -115,11 +176,18 @@ def main():
                         cameras = times
                     if len(rows) <= WARMUP or cameras != times or any(
                             r['pixel_hash'] or r.get('failed', '0') != '0' or
-                            len(r['building_levels']) != 6 for r in rows):
+                            len(r['building_levels']) != 6*blocks for r in rows):
                         raise ValueError(f'invalid timing run: {path}')
+                    if args.grid and (len(rows) != 601 or any(
+                            int(r['blocks']) != blocks or
+                            int(r['asset_sets']) != (blocks if '--separate-assets' in flags else 1) or
+                            (float(r['time_s']) < 3 and r['building_levels'] != '222222'*blocks)
+                            for r in rows)):
+                        raise ValueError(f'invalid grid: {path}')
                     if '--hlod' in MODES[mode] and any(
                             not int(r['hlod_parts']) or
-                            int(r['hlod']) != (r['building_levels'] == '222222') for r in rows):
+                            int(r.get('hlod_mask', r['hlod'])) != far_mask(r['building_levels'])
+                            for r in rows):
                         raise ValueError(f'inactive or mistimed HLOD: {path}')
                     if route == 'bank' and mode != 'detail' and any(
                             r['building_levels'] != '222222' for r in rows):

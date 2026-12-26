@@ -4,12 +4,15 @@
 #include "building_stream.h"
 #include "building_visit.h"
 #include "block_hlod.h"
+#include "building_grid.h"
+#include <bit>
 #include <atomic>
 #include <charconv>
 #include <iostream>
 #include <fstream>
 #include <map>
 #include <numbers>
+#include <thread>
 
 namespace
 {
@@ -26,6 +29,9 @@ struct Placement
 
 struct BuildingRun
 {
+  unsigned                    grid     = 0;
+  bool                        separate = false, pace = false;
+  size_t                      cells() const { return grid ? grid * grid : 1; }
   Path                        folder, reference, capture;
   std::map<std::string, Path> additions;
   int                         level     = -1;
@@ -53,6 +59,10 @@ BuildingRun ParseBuilding(int argc, char **argv)
       Check(!asset.empty() && !root.empty() && run.additions.emplace(asset, root).second,
             "expected unique additional asset and directory");
     }
+    else if (flag == "--separate-assets" && !run.separate)
+      run.separate = true;
+    else if (flag == "--pace" && !run.pace)
+      run.pace = true;
     else if (flag == "--hlod" && !run.hlod)
       run.hlod = true;
     else if (flag == "--capture" && run.capture.empty() && i + 1 < argc)
@@ -82,13 +92,20 @@ BuildingRun ParseBuilding(int argc, char **argv)
       run.split = true;
     else if (flag == "--world-shadows" && !run.redraw && !run.split)
       run.redraw = true;
-    else if ((flag == "--level" || flag == "--hz" || flag == "--part-delay") && i + 1 < argc)
+    else if ((flag == "--grid" || flag == "--level" || flag == "--hz" || flag == "--part-delay") &&
+             i + 1 < argc)
     {
       unsigned    value = 0;
       const char *start = argv[++i], *end = start + std::strlen(start);
       auto        parsed = std::from_chars(start, end, value);
       Check(parsed.ec == std::errc{} && parsed.ptr == end, "invalid building option value");
-      if (flag == "--level")
+      if (flag == "--grid")
+      {
+        Check(!run.grid && (value == 2 || value == 4 || value == 8),
+              "expected grid side 2, 4 or 8");
+        run.grid = value;
+      }
+      else if (flag == "--level")
       {
         Check(run.level < 0 && value <= 2, "expected level 0..2");
         run.level = int(value);
@@ -110,6 +127,11 @@ BuildingRun ParseBuilding(int argc, char **argv)
   const bool fullBlock = run.additions.size() == 3 && run.additions.contains("shop_house_02") &&
                          run.additions.contains("shop_house_03") &&
                          run.additions.contains("warehouse_01");
+  Check(!run.grid || (fullBlock && !run.visit && !run.bank && !run.holdHalf && run.level < 0),
+        "grid requires all four assets and its own automatic walk");
+  Check(!run.separate || run.grid, "separate assets require a grid");
+  Check(!run.pace || (run.grid && run.stream && run.hz && !run.verify),
+        "paced grid requires --stream --hz without readback");
   Check(!run.hlod || fullBlock, "block HLOD requires all four v1 building assets");
   Check(run.capture.empty() || (run.verify && !run.hz && !run.settle && !run.stream),
         "building captures require --verify and unresampled preload");
@@ -184,9 +206,9 @@ std::vector<Placement> LoadScene(Harness &h, NSArray *placements, const Path &ro
     Path file([p[@"file"] UTF8String]);
     Check(file == file.filename() && file.extension() == ".glb", "expected local GLB filename");
     Model asset;
-    if (opt.building.folder.empty() ||
-        (![p[@"id"] isEqual:@"spindle"] &&
-         !opt.building.additions.contains(river_town::Name(p[@"asset"]))))
+    if (!opt.building.grid && (opt.building.folder.empty() ||
+                               (![p[@"id"] isEqual:@"spindle"] &&
+                                !opt.building.additions.contains(river_town::Name(p[@"asset"])))))
     {
       auto &shared = assets[file];
       if (!shared)
@@ -221,6 +243,31 @@ NSDictionary *ReadTown(const Path &manifest)
   return town;
 }
 
+// Keep the production placement order within every copy, but give each
+// placement independent equipment state. No river, terrain or props are tiled.
+NSDictionary *GridTown(NSDictionary *town, const BuildingRun &run)
+{
+  auto templates = [NSMutableArray array];
+  for (NSDictionary *p in town[@"placements"])
+    if ([p[@"enterable"] boolValue])
+      [templates addObject:p];
+  Check(templates.count == river_town::Shops.size(), "expected the six v1 buildings");
+  auto placements = [NSMutableArray array];
+  for (size_t cell = 0; cell < run.cells(); ++cell)
+    for (NSDictionary *source in templates)
+    {
+      auto p = [NSMutableDictionary dictionaryWithDictionary:source];
+      if (cell)
+        p[@"id"] = [NSString stringWithFormat:@"%zu.%@", cell, source[@"id"]];
+      auto v         = Vector(source[@"position"]) + river_town::GridOffset(cell, run.grid);
+      p[@"position"] = @[ @(v.x), @(v.y), @(v.z) ];
+      [placements addObject:p];
+    }
+  auto result           = [NSMutableDictionary dictionaryWithDictionary:town];
+  result[@"placements"] = placements;
+  return result;
+}
+
 void Submit(Harness &h, std::span<const Placement> scene)
 {
   for (const auto &p : scene)
@@ -235,12 +282,12 @@ void Submit(Harness &h, std::span<const Placement> scene)
   }
 }
 
-alloy3d::CameraData MakeCamera(simd_float3 eye, simd_float3 target)
+alloy3d::CameraData MakeCamera(simd_float3 eye, simd_float3 target, float farPlane = 350)
 {
   Check(simd_length_squared(simd_cross(target - eye, simd_float3{0, 1, 0})) > 1e-8f,
         "invalid view");
   alloy3d::CameraData camera;
-  camera.buildPerspective(.95f, 1.6f, .05f, 350);
+  camera.buildPerspective(.95f, 1.6f, .05f, farPlane);
   camera.buildModelView(eye, target, {0, 1, 0});
   return camera;
 }
@@ -538,7 +585,8 @@ struct BuildingBlock
   std::array<std::vector<Building::Scene>, 3> retired;
   size_t                                      spindle = SIZE_MAX, residentBytes = 0, lights = 0;
 
-  Placement   hlod{};
+  static constexpr size_t cellSize = river_town::Shops.size();
+  std::vector<Placement>  hlods;
   std::string members;
   size_t      hlodBytes = 0;
 
@@ -547,18 +595,27 @@ struct BuildingBlock
   {
     NSArray                      *items = town[@"placements"];
     std::set<void *>              resident;
-    std::vector<Stream::Source>   sources(1 + run.additions.size());
+    const size_t                  types = 1 + run.additions.size();
+    const size_t                  sets  = run.separate ? run.cells() : 1;
+    std::vector<Stream::Source>   sources(types * sets);
     std::map<std::string, size_t> slots;
-    auto                          add = [&](const std::string &expected, const Path &root)
+    assets.reserve(sources.size());
+    // Independent sets deliberately load the same files through distinct
+    // cache keys. Texture sharing and the single worker are unchanged.
+    for (size_t set = 0; set < sets; ++set)
     {
-      const auto  slot  = assets.size();
-      const auto &asset = assets.emplace_back(
-          h, items, run, root, expected, sources[slot], resident, residentBytes);
-      Check(slots.emplace(asset.id, slot).second, "duplicate building asset");
-    };
-    add({}, run.folder);
-    for (const auto &[id, root] : run.additions)
-      add(id, root);
+      auto add = [&](const std::string &expected, const Path &root)
+      {
+        const auto  slot  = assets.size();
+        const auto &asset = assets.emplace_back(
+            h, items, run, root, expected, sources[slot], resident, residentBytes);
+        if (!set)
+          Check(slots.emplace(asset.id, slot).second, "duplicate building asset");
+      };
+      add({}, run.folder);
+      for (const auto &[id, root] : run.additions)
+        add(id, root);
+    }
     auto buffers = run.verify && run.stream ? [NSHashTable weakObjectsHashTable] : nil;
     @autoreleasepool
     {
@@ -571,7 +628,7 @@ struct BuildingBlock
           continue;
         const auto    id          = river_town::Name(items[i][@"id"]);
         auto         &initial     = state.at(id);
-        const auto    slot        = slots.at(initial.asset);
+        const auto    slot = slots.at(initial.asset) + (run.separate ? i / cellSize * types : 0);
         NSDictionary *definitions = town[@"equipment"][items[i][@"asset"]];
         auto         &building    = buildings.emplace_back(assets[slot],
                                                            base[i],
@@ -589,7 +646,9 @@ struct BuildingBlock
                 "expected original spindle placement");
           spindle = buildings.size() - 1;
         }
-        else
+        // The grid repeats spindle too. Restore the prototype's authored
+        // switches before probing the isolation of any later instance.
+        if (id != "spindle" || run.grid)
         {
           building.binding.sync(initial);
           if (run.verify && first[slot])
@@ -604,48 +663,82 @@ struct BuildingBlock
     if (run.hlod)
       @autoreleasepool
       {
-        prepareBlock(items, resident);
+        prepareBlocks(items, resident, run);
       }
   }
 
-  void prepareBlock(NSArray *items, std::set<void *> &resident)
+  void prepareBlocks(NSArray *items, std::set<void *> &resident, const BuildingRun &run)
   {
-    if (buildings.size() != river_town::Shops.size())
+    if (buildings.size() != cellSize * run.cells())
       return;
-    std::vector<river_town::Exterior> inputs;
-    std::string                       ids;
-    for (const auto &b : buildings)
+    std::vector<Placement> result;
+    std::string            ids;
+    for (size_t cell = 0; cell < run.cells(); ++cell)
     {
-      auto        id    = river_town::Name(items[b.index][@"id"]);
-      const auto &scene = b.scenes[2];
-      if (!b.placement.shadow || scene.size() != 2 || scene.back().model != b.equipment ||
-          std::ranges::none_of(river_town::Shops, [&](const auto &stop) { return id == stop.id; }))
-        return;
-      // Do not move glass past another transparent submission in a depth tie.
-      if (b.index != buildings.front().index + inputs.size())
-        return;
-      for (ModelPart *part in b.equipment.get().parts)
-        if (part.alphaMode == 2)
+      const auto offset = river_town::GridOffset(cell, run.grid);
+      Model      model;
+      if (cell && !run.separate)
+        model = result.front().model;
+      else
+      {
+        std::vector<river_town::Exterior> inputs;
+        for (size_t i = 0; i < cellSize; ++i)
+        {
+          const auto &b     = buildings[cell * cellSize + i];
+          const auto &scene = b.scenes[2];
+          if (!cell)
+          {
+            auto id = river_town::Name(items[b.index][@"id"]);
+            if (std::ranges::none_of(river_town::Shops,
+                                     [&](const auto &stop) { return id == stop.id; }))
+              return;
+            if (!ids.empty())
+              ids += '|';
+            ids += id;
+          }
+          // Do not move glass past another transparent submission in a depth tie.
+          if (!b.placement.shadow || scene.size() != 2 || scene.back().model != b.equipment ||
+              b.index != buildings.front().index + cell * cellSize + i)
+            return;
+          for (ModelPart *part in b.equipment.get().parts)
+            if (part.alphaMode == 2)
+              return;
+          const auto &t = b.placement.transform;
+          inputs.push_back({scene.front().model.get(), t.position - offset, t.rotation.y});
+        }
+        model = river_town::BuildBlock(inputs);
+        if (!model)
           return;
-      const auto &t = b.placement.transform;
-      inputs.push_back({scene.front().model.get(), t.position, t.rotation.y});
-      if (!ids.empty())
-        ids += '|';
-      ids += id;
+      }
+      result.push_back({model, Instance{offset}, true});
     }
-    hlod = {river_town::BuildBlock(inputs), {}, true};
-    if (!hlod.model)
-      return;
+    hlods             = std::move(result);
     members           = std::move(ids);
     const auto before = stream ? stream->snapshot().bytes : residentBytes;
-    if (stream)
-      stream->trackPermanent(hlod.model.get());
-    else
-      for (ModelPart *part in hlod.model.get().parts)
-        for (auto resource : [part resourceFootprints])
-          if (resident.insert(resource.identity).second)
-            residentBytes += resource.bytes;
+    for (size_t i = 0; i < (run.separate ? hlods.size() : 1); ++i)
+    {
+      auto model = hlods[i].model.get();
+      if (stream)
+        stream->trackPermanent(model);
+      else
+        for (ModelPart *part in model.parts)
+          for (auto resource : [part resourceFootprints])
+            if (resident.insert(resource.identity).second)
+              residentBytes += resource.bytes;
+    }
     hlodBytes = (stream ? stream->snapshot().bytes : residentBytes) - before;
+  }
+
+  uint64_t groupedMask() const
+  {
+    uint64_t mask = 0;
+    for (size_t i = 0; i < hlods.size(); ++i)
+    {
+      auto cell = std::span(buildings).subspan(i * cellSize, cellSize);
+      if (std::ranges::all_of(cell, [](const Building &b) { return b.lod.active == 2; }))
+        mask |= uint64_t{1} << i;
+    }
+    return mask;
   }
 
   size_t update(size_t frame)
@@ -696,7 +789,7 @@ struct BuildingBlock
     return river_town::CheckPassage(area, shop.lod.active, open, failed, retired);
   }
 
-  void submit(Harness &h, std::span<const Placement> base, bool grouped) const
+  void submit(Harness &h, std::span<const Placement> base, uint64_t grouped) const
   {
     for (const auto &b : buildings)
     {
@@ -711,10 +804,12 @@ struct BuildingBlock
     {
       Submit(h, base.subspan(start, b.index - start));
       const auto &scene = b.scenes[b.lod.active];
-      if (grouped)
+      const auto  index = size_t(&b - buildings.data());
+      const auto  cell  = index / cellSize;
+      if (grouped && (grouped & (uint64_t{1} << cell)))
       {
-        if (&b == &buildings.front())
-          Submit(h, {&hlod, 1});
+        if (index % cellSize == 0)
+          Submit(h, {&hlods[cell], 1});
         Submit(h, {&scene.back(), 1}); // Keep this placement's equipment.
       }
       else
@@ -808,7 +903,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
   BuildingBlock                        block(h, town, base, run, state);
   if (!run.capture.empty())
     Check(std::filesystem::create_directory(run.capture), "snapshot directory already exists");
-  if (run.hlod && !block.hlod.model)
+  if (run.hlod && block.hlods.empty())
     std::cerr << "incompatible HLOD inputs, using individual buildings\n";
   const bool                           multiple = block.buildings.size() > 1;
   const bool                           tour     = run.visit && multiple;
@@ -831,7 +926,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
             [frames isKindOfClass:[NSArray class]],
         "invalid spindle walk");
   auto m = stops[0]->equipment.get();
-  Check([m setAnimationName:walk[@"clip"]], "missing walk clip");
+  if (!run.grid)
+    Check([m setAnimationName:walk[@"clip"]], "missing walk clip");
   // A tour may visit another shop first. Apply spindle's initial switches
   // before submitting any frame, including when streaming the equipment.
   stops[0]->binding.sync(spindle);
@@ -862,6 +958,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       stops[k] = &*it;
     }
   }
+  else if (run.grid)
+    points = GridWalk();
   else if (run.bank)
     points = BankWalk();
   else
@@ -911,7 +1009,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     size_t                          readyParts, point;
     std::string                     levels, requests;
     size_t                          buildingTriangles;
-    bool                            grouped;
+    uint64_t                        grouped;
     size_t                          rebuilt;
     BuildingStream::Snapshot        resources;
     size_t                          triangles, levelBytes;
@@ -946,6 +1044,10 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
   }
   if (run.hlod)
     std::cout << ",hlod,hlod_parts,hlod_bytes,hlod_members";
+  if (run.grid)
+    std::cout << ",blocks,asset_sets,hlod_mask";
+  if (run.pace)
+    std::cout << ",pace_hz";
   if (run.loadStats || run.stream)
     std::cout << ",init_ms,first_frame_ms,commit_interval_ms";
   std::cout << '\n';
@@ -1017,8 +1119,14 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
         std::cout << ',' << s.requests;
     }
     if (run.hlod)
-      std::cout << ',' << s.grouped << ',' << block.hlod.model.get().parts.count << ','
+      std::cout << ',' << std::popcount(s.grouped) << ','
+                << (block.hlods.empty() ? 0 : block.hlods.front().model.get().parts.count) << ','
                 << block.hlodBytes << ',' << block.members;
+    if (run.grid)
+      std::cout << ',' << run.cells() << ',' << (run.separate ? run.cells() : 1) << ','
+                << s.grouped;
+    if (run.pace)
+      std::cout << ',' << run.hz;
     if (run.loadStats || run.stream)
     {
       if (i == 0)
@@ -1030,6 +1138,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
   };
   size_t       point = 0, framesDrawn = 0;
   auto         waitingSince = Clock::now();
+  const auto   routeStart   = waitingSince;
   const size_t length       = reference.empty() ? path.size() : reference.size();
   for (; point < length; ++framesDrawn)
     @autoreleasepool
@@ -1042,8 +1151,11 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       s.point              = reference.empty() ? point : reference[point].point;
       const auto &p        = path[s.point];
       const auto &previous = samples[(i + 2) % 3];
+      // For latency diagnostics only. No display sync or dropped samples.
+      if (run.pace)
+        std::this_thread::sleep_until(routeStart + std::chrono::duration<double>(p.time));
       h.Begin(slot);
-      auto       camera   = MakeCamera(p.eye, p.target);
+      auto       camera   = MakeCamera(p.eye, p.target, run.grid ? 650 : 350);
       const auto start    = Clock::now();
       auto      &building = *stops[p.shop];
       auto      &lod      = building.lod;
@@ -1090,9 +1202,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       }
       // Follow the displayed levels, including asynchronous waits. This
       // changes the shadow casters only on an existing LOD transition.
-      s.grouped =
-          block.hlod.model &&
-          std::ranges::all_of(block.buildings, [](const Building &b) { return b.lod.active == 2; });
+      s.grouped    = block.groupedMask();
       s.level      = lod.active;
       s.triangles  = building.triangles[s.level];
       s.levelBytes = building.levelBytes[s.level];
@@ -1560,6 +1670,8 @@ void Run(id<MTLDevice> device, const char *shader, const Path &manifest, const O
                                   {-.5f, -1, .3f}, {1, .96f, .86f}, .44f, .8f})];
   [h.draw setFrustumCulling:opt.cull];
   [h.draw setShadowCulling:true];
+  if (opt.building.grid)
+    town = GridTown(town, opt.building);
   auto scene = LoadScene(h, town[@"placements"], manifest.parent_path(), opt);
   if (opt.shadows || opt.replay || opt.equipment || !opt.building.folder.empty())
   {
@@ -1568,6 +1680,8 @@ void Run(id<MTLDevice> device, const char *shader, const Path &manifest, const O
     shadow.enabled    = true;
     shadow.resolution = 2048;
     shadow.bounds     = {{-65, -5, -65}, {65, 32, 65}};
+    if (opt.building.grid)
+      shadow.bounds = {{-32, -5, -180}, {384, 32, 180}};
     if (!opt.building.folder.empty())
       return ReplayBuilding(h, shadow, town, scene, opt.building);
     if (opt.equipment)
@@ -1608,7 +1722,8 @@ int main(int argc, char **argv)
             "--cargo-replay OR shaders town.json --equipment-replay OR shaders town.json "
             "--building-lod directory [--add-lod asset directory] [--level 0|1|2] [--hz N] "
             "[--verify] [--world-shadows | --split-shadows] "
-            "[--hold-half | --bank | --visit] [--hlod] [--capture directory] "
+            "[--hold-half | --bank | --visit | --grid 2|4|8 [--separate-assets] [--pace]] [--hlod] "
+            "[--capture directory] "
             "[--lod-reference file] [--part-delay N | --stream "
             "[--settle]] [--load-stats]");
       Options opt;

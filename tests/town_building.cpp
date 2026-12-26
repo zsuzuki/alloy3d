@@ -1,4 +1,5 @@
 #include "building_visit.h"
+#include "building_grid.h"
 #include <atomic>
 #include <chrono>
 #include <iostream>
@@ -318,10 +319,39 @@ void CheckShopWalk(bool allBuildings)
   }
 }
 
+void CheckGrid()
+{
+  for (unsigned side : {2u, 4u, 8u})
+  {
+    const auto count = side * side;
+    Check(simd_equal(GridOffset(count / 2, side), simd_float3{0, 0, 20}) &&
+              simd_equal(GridOffset(count / 2 - side, side), simd_float3{0, 0, -20}),
+          "central rows must stay fixed");
+    for (unsigned i = 0; i < count; ++i)
+    {
+      auto offset = GridOffset(i, side);
+      Check(offset.x >= 0 && offset.x <= 336 && std::abs(offset.z) <= 140,
+            "cell outside synthetic shadow bounds");
+      for (unsigned j = 0; j < i; ++j)
+        Check(simd_distance(offset, GridOffset(j, side)) >= 40, "overlapping grid origins");
+    }
+  }
+  for (unsigned hz : {0u, 60u, 120u})
+  {
+    const auto path = Resample(GridWalk(), hz);
+    Check(path.size() == (hz ? 10 * hz + 1 : 21) && simd_equal(path.front().eye, path.back().eye),
+          "incomplete grid path");
+    for (const auto &p : path)
+      Check(p.eye.x <= -10 && p.eye.x < p.target.x && p.doorTime == 0,
+            "unexpected grid camera or door movement");
+  }
+}
+
 int main()
 {
   try
   {
+    CheckGrid();
     CheckTransitions();
     CheckCache();
     CheckBlock();
