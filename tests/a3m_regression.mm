@@ -1,4 +1,5 @@
 #include "a3m.h"
+#include "vertex_cache.h"
 #include "render_harness.h"
 #include <zlib.h>
 #include <algorithm>
@@ -18,6 +19,59 @@ struct Scratch
     fs::remove_all(path, ec);
   }
 };
+
+static void TestOrder(const fs::path &src, const fs::path &dir)
+{
+  auto dst = dir / "order.a3m";
+  Check(Convert(src, dst, {.optimizeVertexCache = true}), "cache order conversion");
+  Document original(src, false), cooked(dst);
+  Check(original.get() && cooked.get(), "cache order data missing");
+  auto faces = [](const std::vector<uint32_t> &indices)
+  {
+    std::vector<std::array<uint32_t, 3>> result;
+    for (size_t i = 0; i < indices.size(); i += 3)
+      result.push_back({indices[i], indices[i + 1], indices[i + 2]});
+    std::sort(result.begin(), result.end());
+    return result;
+  };
+  for (size_t m = 0; m < 2; ++m)
+    for (size_t i = 0; i < (m ? 1 : 3); ++i)
+    {
+      Geometry a, b;
+      Check(original.geometry(original.get()->meshes[m].primitives[i], nullptr, a) &&
+                cooked.geometry(cooked.get()->meshes[m].primitives[i], nullptr, b),
+            "order primitive missing");
+      Check(a.first == b.first && a.vertices.size() == b.vertices.size(), "vertex range changed");
+      for (size_t j = 0; j < a.vertices.size(); ++j)
+        Check(simd_equal(a.vertices[j].position, b.vertices[j].position) &&
+                  simd_equal(a.vertices[j].normal, b.vertices[j].normal),
+              "reordering changed positions or generated normals");
+      if (m || i)
+        Check(a.indices == b.indices, "reordered masked, blended or morphed primitive");
+      else
+      {
+        Check(faces(a.indices) == faces(b.indices), "changed triangle corners or multiplicity");
+        Check(VertexMisses(b.indices, b.vertices.size(), 16) <
+                  VertexMisses(a.indices, a.vertices.size(), 16),
+              "failed to improve grid locality");
+        auto repeat = a.indices;
+        Check(OptimizeVertexCache(repeat, a.vertices.size()) && repeat == b.indices,
+              "non-deterministic cache order");
+        // A 24-wide strip misses at 16 but reuses the entire row at 64.
+        // Do not accept a 16-entry improvement that sacrifices that reuse.
+        std::vector<uint32_t> narrow;
+        for (uint32_t y = 0; y < 23; ++y)
+          for (uint32_t x = 0; x < 23; ++x)
+          {
+            const auto j = y * 24 + x;
+            narrow.insert(narrow.end(), {j, j + 1, j + 24, j + 24, j + 1, j + 25});
+          }
+        const auto saved = narrow;
+        Check(!OptimizeVertexCache(narrow, 24 * 24) && narrow == saved,
+              "regressed larger cache locality");
+      }
+    }
+}
 
 static void TestFiles(const fs::path &root, const fs::path &dir)
 {
@@ -244,6 +298,7 @@ int main(int argc, char **argv)
       const fs::path root(argv[2]);
       TestPolicy(root, scratch.path);
       TestFiles(root, scratch.path);
+      TestOrder(fs::path(argv[4]) / "order.glb", scratch.path);
       const auto external = fs::path(argv[4]) / "external-buffer.glb";
       auto       skip     = scratch.path / "external-geometry";
       setenv("ALLOY3D_MODEL_CACHE_DIR", skip.c_str(), 1);

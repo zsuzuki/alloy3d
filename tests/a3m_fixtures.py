@@ -77,3 +77,31 @@ doc = dict(asset=dict(version='2.0'), scene=0, scenes=[dict(nodes=[0, 1])],
            bufferViews=views, accessors=accessors,
            meshes=[dict(primitives=[base]), dict(primitives=[dict(base, targets=[dict(POSITION=0)])])])
 write(folder / 'repeated.glb', doc, binary)
+
+# The same index stream must be reordered only for the static opaque primitive.
+side = 64  # Two rows cannot fit even in the 64-entry estimate.
+positions = b''.join(struct.pack('<3f', x / side, y / side, 0)
+                     for y in range(side) for x in range(side))
+faces = []
+for y in range(side - 1):
+    for x in range(side - 1):
+        i = y * side + x
+        faces.extend([(i, i+1, i+side), (i+side, i+1, i+side+1)])
+# Include an isolated component, repeated face and a degenerate triangle.
+end = side**2
+positions += struct.pack('<9f', -1, -1, 0, 0, -1, 0, -1, 0, 0)
+faces.extend([(end, end+1, end+2), faces[0], (1, 1, 2)])
+indices = b''.join(struct.pack('<3H', *face) for face in faces)
+binary = positions + indices
+base = dict(attributes=dict(POSITION=0), indices=1)
+doc = dict(asset=dict(version='2.0'), scene=0, scenes=[dict(nodes=[0, 1])],
+           nodes=[dict(mesh=0), dict(mesh=1)], buffers=[dict(byteLength=len(binary))],
+           bufferViews=[dict(buffer=0, byteLength=len(positions)),
+                        dict(buffer=0, byteOffset=len(positions), byteLength=len(indices))],
+           accessors=[dict(bufferView=0, componentType=5126, count=end+3, type='VEC3',
+                           min=[-1, -1, 0], max=[1, 1, 0]),
+                      dict(bufferView=1, componentType=5123, count=3*len(faces), type='SCALAR')],
+           materials=[dict(alphaMode=mode) for mode in ('OPAQUE', 'MASK', 'BLEND')],
+           meshes=[dict(primitives=[dict(base, material=i) for i in range(3)]),
+                   dict(primitives=[dict(base, targets=[dict(POSITION=0)])])])
+write(folder / 'order.glb', doc, binary)

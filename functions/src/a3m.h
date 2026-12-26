@@ -38,6 +38,7 @@ std::vector<uint8_t> CompactScene(const cgltf_data &data);
 struct ConvertOptions
 {
   bool shareVertices = false;
+  bool optimizeVertexCache = false;
 };
 bool Convert(const std::filesystem::path &input, const std::filesystem::path &output,
              ConvertOptions options = {});

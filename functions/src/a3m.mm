@@ -1,5 +1,6 @@
 #define CGLTF_IMPLEMENTATION
 #include "a3m.h"
+#include "vertex_cache.h"
 #import <Foundation/Foundation.h>
 #include <functional>
 #include <string_view>
@@ -520,6 +521,12 @@ bool Pack(const cgltf_data &data, bool standalone, const Digest &digest, Buffer 
       memcpy(out.data() + start, info, sizeof(info));
       dst = vertices + count * Stride(false);
     }
+    // Reorder only explicitly selected static OPAQUE lists, never the source
+    // stream used for normal generation, the GLB loader or the runtime cache.
+    if (options.optimizeVertexCache && !skin && !p.targets_count &&
+        (!p.material || p.material->alpha_mode == cgltf_alpha_mode_opaque) &&
+        (p.indices || count < n))
+      OptimizeVertexCache(g.indices, count);
     for (auto index : g.indices)
       put(&index, Width(count));
     out.resize(dst - out.data());
