@@ -9,15 +9,18 @@
 #include <alloy3d/shadow_camera.h>
 #include <bit>
 #include <atomic>
+#include <cerrno>
 #include <charconv>
 #include <iostream>
 #include <fstream>
 #include <map>
 #include <numbers>
 #include <optional>
+#include <sys/event.h>
 #include <sys/resource.h>
 #include <thread>
 #include <time.h>
+#include <unistd.h>
 
 namespace
 {
@@ -27,10 +30,51 @@ using Model = std::shared_ptr<MetalModel>;
 constexpr alloy3d::DirectionalLight3D TownSun{{-.5f, -1, .3f}, {1, .96f, .86f}, .44f, .8f};
 
 // Metal command-buffer timestamps use host Mach time, which excludes sleep.
-double HostSeconds()
+double HostSeconds() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
+
+// Only for --pace. Coalescing ordinary sleeps can consume several ms of a
+// frame. Block on one timer per deadline, without polling or spinning.
+class ReplayTimer
 {
-  return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
-}
+  int queue_;
+
+public:
+  explicit ReplayTimer(bool enabled) : queue_(enabled ? kqueue() : -1) {}
+  ReplayTimer(const ReplayTimer &)            = delete;
+  ReplayTimer &operator=(const ReplayTimer &) = delete;
+  ~ReplayTimer()
+  {
+    if (queue_ >= 0)
+      close(queue_);
+  }
+
+  void waitUntil(Clock::time_point deadline)
+  {
+    while (queue_ >= 0)
+    {
+      const auto remaining =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - Clock::now()).count();
+      if (remaining <= 0)
+        return;
+      struct kevent timer{}, event{};
+      EV_SET(&timer,
+             1,
+             EVFILT_TIMER,
+             EV_ADD | EV_ONESHOT,
+             NOTE_NSECONDS | NOTE_CRITICAL,
+             remaining,
+             nullptr);
+      const int result = kevent(queue_, &timer, 1, &event, 1, nullptr);
+      if (result == 1 && !(event.flags & EV_ERROR))
+        return;
+      if (result < 0 && errno == EINTR)
+        continue;
+      close(queue_);
+      queue_ = -1;
+    }
+    std::this_thread::sleep_until(deadline);
+  }
+};
 
 struct Placement
 {
@@ -1707,9 +1751,10 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     }
     std::cout << '\n';
   };
-  size_t     point = 0, framesDrawn = 0;
-  auto       waitingSince = Clock::now();
-  const auto routeStart   = waitingSince;
+  ReplayTimer timer(run.pace);
+  size_t      point = 0, framesDrawn = 0;
+  auto        waitingSince = Clock::now();
+  const auto  routeStart   = waitingSince;
   if (run.timeline)
     origin = HostSeconds();
   const size_t length = reference.empty() ? path.size() : reference.size();
@@ -1730,7 +1775,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       {
         const auto scheduled = routeStart + std::chrono::duration_cast<Clock::duration>(
                                                 std::chrono::duration<double>(p.time));
-        std::this_thread::sleep_until(scheduled);
+        timer.waitUntil(scheduled);
         frameStart = std::max(frameStart, scheduled);
       }
       const auto cpuStart = run.district ? Clock::now() : Clock::time_point{};
