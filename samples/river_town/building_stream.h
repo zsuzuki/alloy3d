@@ -14,6 +14,15 @@ namespace river_town
 // The owner thread binds the equipment and submits the active models.
 class BuildingStream
 {
+public:
+  struct Spec
+  {
+    alloy3d::Bounds3D bounds;
+    size_t            parts, triangles;
+  };
+  using Specs = std::array<Spec, BuildingLod::Count>;
+
+private:
   using Lod   = BuildingLod;
   using Cache = alloy3d::StreamingCache<MetalModel>;
   using Path  = std::filesystem::path;
@@ -23,23 +32,47 @@ class BuildingStream
   std::vector<std::weak_ptr<MetalModel>> live_;
   size_t                                 bytes_ = 0;
 
-  static Cache::Loader loader(id<MTLDevice> device, Path root)
+  // Only examine a private, newly loaded model. The cache must never publish
+  // an incomplete model, even if the general GLB loader can draw a fallback.
+  static const char *validate(MetalModel *model, uint32_t key, const Spec &spec)
+  {
+    if (!model.loaded)
+      return "invalid building GLB";
+    if (model.textureLoadFailed)
+      return "missing or invalid building texture";
+    if (key != Lod::Equipment &&
+        (![model lights].empty() || ![model lightSwitches].empty() || [model animationCount]))
+      return "unexpected equipment in static building component";
+    size_t triangles = 0;
+    for (ModelPart *mesh in model.parts)
+      triangles += mesh.indexCount / 3;
+    alloy3d::Bounds3D box;
+    if (model.parts.count != spec.parts || triangles != spec.triangles || ![model getBounds:&box] ||
+        !box.isValid() || simd_any(simd_abs(box.min - spec.bounds.min) > 1e-4f) ||
+        simd_any(simd_abs(box.max - spec.bounds.max) > 1e-4f))
+      return "building geometry disagrees with sizes.json";
+    return nullptr;
+  }
+
+  static Cache::Loader loader(id<MTLDevice> device, Path root, const Specs &specs)
   {
     auto owner = std::shared_ptr<void>((void *)[device retain], [](void *p) { [(id)p release]; });
-    return [owner, root = std::move(root)](uint32_t key) -> Cache::Ptr
+    return [owner, root = std::move(root), specs](uint32_t key) -> Cache::Ptr
     {
       const auto path = root / Lod::files.at(key);
       if (!std::filesystem::is_regular_file(path))
         throw std::runtime_error("missing building GLB: " + path.string());
-      Cache::Ptr model;
+      Cache::Ptr  model;
+      const char *error;
       @autoreleasepool
       {
         model.reset([[MetalModel alloc] initWithFile:[NSString stringWithUTF8String:path.c_str()]
                                               device:(id<MTLDevice>)owner.get()],
                     [](MetalModel *m) { [m release]; });
+        error = validate(model.get(), key, specs.at(key));
       }
-      if (!model.get().loaded)
-        throw std::runtime_error("invalid building GLB: " + path.string());
+      if (error)
+        throw std::runtime_error(std::string(error) + ": " + path.string());
       return model;
     };
   }
@@ -51,8 +84,8 @@ public:
     size_t            released = 0, bytes = 0, buffers = 0;
   };
 
-  BuildingStream(id<MTLDevice> device, const Path &root, NSHashTable *buffers)
-      : cache_(loader(device, root)), buffers_(buffers)
+  BuildingStream(id<MTLDevice> device, const Path &root, const Specs &specs, NSHashTable *buffers)
+      : cache_(loader(device, root, specs)), buffers_(buffers)
   {
     // Only startup waits. Never stall the walk for a more detailed representation.
     const Lod  initial;
@@ -88,9 +121,6 @@ public:
       if (added[key])
       {
         const auto model = find(key);
-        if (key != Lod::Equipment &&
-            (![model.get() lightSwitches].empty() || [model.get() animationCount]))
-          throw std::runtime_error("unexpected equipment in static building component");
         if (buffers_)
           for (ModelPart *mesh in model.get().parts)
           {

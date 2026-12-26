@@ -39,6 +39,7 @@ int main(int argc, char **argv) {
       auto root = std::filesystem::path(argv[2]) / "assets/models/chunks/detail";
       auto embedded = h.Load(root / "shared_embedded.glb");
       auto external = h.Load(root / "shared_external.glb");
+      Check(!external.textureLoadFailed && !embedded.textureLoadFailed, "valid texture marked missing");
       Check(embedded.parts[0].texture == external.parts[0].texture, "embedded/external content not shared");
       Check(external.parts[0].texture == external.parts[0].emissiveTexture, "sRGB slots not shared");
       Check(external.parts[0].texture != external.parts[0].roughnessTexture && LinearTexture(external.parts[0].roughnessTexture), "sRGB and linear aliased");
@@ -81,6 +82,9 @@ int main(int argc, char **argv) {
       }
       for (const char *name : {"missing", "absolute", "network", "escape", "encoded_escape", "symlink", "corrupt", "directory", "nul", "bad_encoding", "backslash", "query"}) {
         auto invalid = h.Load(root / (std::string(name) + ".glb"));
+        auto copy = [invalid newInstance];
+        Check(invalid.loaded && invalid.textureLoadFailed && copy.textureLoadFailed, "lost texture failure");
+        [copy release];
         Check(!invalid.parts[0].texture && !invalid.parts[0].emissiveTexture && !invalid.parts[0].roughnessTexture, "invalid URI did not fail closed");
         pixels(invalid); [invalid release];
       }

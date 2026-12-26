@@ -68,6 +68,8 @@ struct ResourceFootprint
 @interface MetalModel : NSObject
 
 @property(readonly) BOOL loaded;
+// Geometry may still be usable when a requested material texture failed to load.
+@property(readonly) BOOL textureLoadFailed;
 // Diagnostics only: an existing on-disk geometry cache was consumed.
 @property(readonly) BOOL geometryCacheHit;
 // Conservative aggregate for the current pose. No vertex readback.

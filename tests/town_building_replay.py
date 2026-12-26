@@ -1,7 +1,7 @@
 """Verify transitions against independent, forced-level renders with uncached shadows."""
 import csv
 from itertools import groupby
-import json
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -25,35 +25,15 @@ def replay(*args, folder=root / 'building-lod', error=None):
 
 
 def check_stream(mode, selected, fixed):
-    # Keep the camera at the endpoint for a few more frames so the last far
-    # request can finish and all three GPU slots can drop the previous exterior.
-    source = root / 'building-lod'
-    walk = json.loads((source / 'walk.json').read_text())
-    for _ in range(16):
-        last = walk['frames'][-1]
-        walk['frames'].append(dict(last, time_s=last['time_s'] + .1))
-    with tempfile.TemporaryDirectory() as tmp:
-        folder = Path(tmp)
-        (folder / 'walk.json').write_text(json.dumps(walk))
-        for name in ['building-lod.json', 'sizes.json', 'equipment.glb', 'shell.glb',
-                     'visible.glb', 'far.glb', 'interior.glb', *[p.name for p in source.glob('*.png')]]:
-            (folder / name).symlink_to((source / name).resolve())
-        rows = replay(*mode, '--stream', folder=folder)
-        assert len(rows) == len(walk['frames'])
-        assert [int(k) for k, _ in groupby(r['level'] for r in rows)] == [2, 1, 0, 1, 2]
-        first, end = rows[0], rows[-1]
-        assert 0 < float(first['init_ms']) <= float(first['first_frame_ms'])
-        assert first['loaded'] == first['resident'] == end['resident'] == '2'
-        assert end['loaded'] == '6' and end['evicted'] == end['released'] == '4'
-        assert end['resident_bytes'] == first['resident_bytes'] == first['level_bytes']
-        assert int(first['live_buffers']) > 0 and end['live_buffers'] == first['live_buffers']
-        assert max(int(r['live_buffers']) for r in rows) > int(first['live_buffers'])
-        assert any(r['released'] != r['evicted'] for r in rows)
-        assert any(int(r['pending']) and r['requested_level'] != r['level'] for r in rows)
+    # Unpaced runs may skip any intermediate level. Only compare the level
+    # actually displayed and the invariants that hold for all worker schedules.
+    indices = {r['time_s']: i for i, r in enumerate(selected)}
+
+    def compare(rows):
+        assert list(dict.fromkeys(r['time_s'] for r in rows)) == list(indices)
         for i, r in enumerate(rows):
-            j = min(i, len(selected) - 1)
+            j = indices[r['time_s']]
             assert r['requested_level'] == selected[j]['level']
-            assert r['failed'] == r['discarded'] == '0'
             assert int(r['loaded']) - int(r['evicted']) == int(r['resident'])
             assert int(r['released']) <= int(r['evicted'])
             assert int(r['level_bytes']) <= int(r['resident_bytes'])
@@ -64,17 +44,60 @@ def check_stream(mode, selected, fixed):
                 assert r[key] == ref[key], (mode, i, key)
             if r['reused'] == '0':
                 assert r['shadow_draws'] == ref['shadow_draws']
-        if not mode:
-            # Only unlink the temporary symlinks. Never rename production files.
-            (folder / 'interior.glb').unlink()
-            failed = replay('--stream', folder=folder)
+
+    rows = replay(*mode, '--stream')
+    assert len(rows) == len(selected) and all(r['failed'] == '0' for r in rows)
+    compare(rows)
+
+    # Separate progress test. Hold each point until the cache has settled,
+    # including the frame pins. No arbitrary count of extra camera samples.
+    rows = replay(*mode, '--stream', '--settle')
+    compare(rows)
+    assert all(r['failed'] == '0' for r in rows)
+    for _, group in groupby(rows, lambda r: r['time_s']):
+        last = list(group)[-1]
+        assert last['level'] == last['requested_level'] and last['pending'] == '0'
+        assert last['evicted'] == last['released']
+        assert last['resident_bytes'] == last['level_bytes']
+    first, end = rows[0], rows[-1]
+    assert 0 < float(first['init_ms']) <= float(first['first_frame_ms'])
+    assert first['loaded'] == first['resident'] == end['resident'] == '2'
+    assert int(end['released']) > 0 and end['released'] == end['evicted']
+    assert end['resident_bytes'] == first['resident_bytes'] == first['level_bytes']
+    assert int(first['live_buffers']) > 0 and end['live_buffers'] == first['live_buffers']
+    assert max(int(r['live_buffers']) for r in rows) > int(first['live_buffers'])
+    assert any(r['released'] != r['evicted'] for r in rows)
+    assert any(int(r['pending']) and r['requested_level'] != r['level'] for r in rows)
+
+    if mode:
+        return
+    # Copy the GLBs too: texture paths resolve relative to the canonical GLB.
+    source = root / 'building-lod'
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        for name in ['building-lod.json', 'sizes.json', 'walk.json', 'equipment.glb',
+                     'shell.glb', 'visible.glb', 'far.glb', *[p.name for p in source.glob('*.png')]]:
+            shutil.copyfile(source / name, folder / name)
+        interior = folder / 'interior.glb'
+        for replacement in [None, 'equipment.glb', 'visible.glb', 'interior.glb']:
+            if replacement:
+                shutil.copyfile(source / replacement, interior)
+            if replacement == 'interior.glb':
+                # Only the late request fails. The far model still uses boards.png.
+                data = interior.read_bytes()
+                assert b'boards.png' in data
+                interior.write_bytes(data.replace(b'boards.png', b'absent.png'))
+            failed = replay('--stream', '--settle', folder=folder)
+            compare(failed)
             assert any(r['failed'] == '1' for r in failed)
-            assert all(r['level'] != '0' for r in failed)
-            for i, r in enumerate(failed):
-                ref = fixed[int(r['level'])][min(i, len(selected) - 1)]
-                assert r['pixel_hash'] == ref['pixel_hash']
-            (folder / 'far.glb').unlink()
-            replay('--stream', folder=folder, error='missing building GLB')
+            assert all(r['level'] == '1' for r in failed if r['requested_level'] == '0')
+            assert failed[-1]['failed'] == '0'
+        (folder / 'boards.png').unlink()
+        replay('--stream', folder=folder, error='missing or invalid building texture')
+        (folder / 'boards.png').write_bytes(b'not a PNG')
+        replay('--stream', folder=folder, error='missing or invalid building texture')
+        (folder / 'far.glb').unlink()
+        replay('--stream', folder=folder, error='missing building GLB')
 
 
 for mode in [[], ['--hold-half']]:

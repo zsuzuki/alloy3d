@@ -428,6 +428,7 @@ int SkinIndex(const cgltf_data *data, const cgltf_skin *skin)
 // Image URIs are local assets, resolved relative to the actual GLB file.
 // A models/assets ancestor is the sharing boundary; otherwise use the GLB folder.
 struct TextureSources {
+  bool failed = false;
   std::filesystem::path directory, root;
   std::unordered_map<const cgltf_image *, NSData *> images;
   // These references live only for this GLB load, which uses a single device.
@@ -662,12 +663,19 @@ id<MTLTexture> LoadImage(const cgltf_image *image, id<MTLDevice> device, bool sr
 id<MTLTexture> LoadModelTexture(cgltf_texture *texture, id<MTLDevice> device, bool srgb,
                                TextureSources &sources)
 {
-  if (!texture || !texture->image)
+  if (!texture)
     return nil;
+  if (!texture->image)
+  {
+    sources.failed = true;
+    return nil;
+  }
   // Repeated materials can skip hashing the same bytes and locking the global cache.
   auto &cached = sources.decoded[texture->image][srgb];
   if (!cached)
     cached = LoadImage(texture->image, device, srgb, sources);
+  if (!cached)
+    sources.failed = true;
   return [cached retain];
 }
 
@@ -1828,6 +1836,7 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
 }
 
 @synthesize loaded = loaded_;
+@synthesize textureLoadFailed = textureLoadFailed_;
 @synthesize geometryCacheHit = geometryCacheHit_;
 @synthesize parts  = parts_;
 
@@ -1994,6 +2003,7 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
       }
       asset->posePlan = BuildPosePlan(*asset, data, partNodes);
       loaded_ = parts.count > 0;
+      textureLoadFailed_ = textureSources.failed;
     }
     else
     {
@@ -2070,6 +2080,7 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
     instance->asset_          = asset_;
     instance->lightMultipliers_ = lightMultipliers_;
     instance->loaded_         = loaded_;
+    instance->textureLoadFailed_ = textureLoadFailed_;
     instance->animationIndex_ = animationIndex_;
     instance->currentTime_    = currentTime_;
     // Preserve blended poses exactly, not just the selected clip and time.

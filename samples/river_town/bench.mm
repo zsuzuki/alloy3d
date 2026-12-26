@@ -28,7 +28,7 @@ struct BuildingRun
   int      level     = -1;
   unsigned hz        = 0;
   unsigned partDelay = 0;
-  bool     stream = false, loadStats = false;
+  bool     stream = false, loadStats = false, settle = false;
   bool     verify = false, redraw = false, holdHalf = false, split = false;
 };
 
@@ -44,6 +44,8 @@ BuildingRun ParseBuilding(int argc, char **argv)
       run.verify = true;
     else if (flag == "--stream" && !run.stream)
       run.stream = true;
+    else if (flag == "--settle" && !run.settle)
+      run.settle = true;
     else if (flag == "--load-stats" && !run.loadStats)
       run.loadStats = true;
     else if (flag == "--hold-half" && !run.holdHalf)
@@ -80,6 +82,7 @@ BuildingRun ParseBuilding(int argc, char **argv)
   Check(!run.partDelay || run.level < 0, "part delay requires automatic LOD");
   Check(!run.stream || (run.level < 0 && !run.partDelay),
         "stream requires automatic LOD without simulated delay");
+  Check(!run.settle || (run.verify && run.stream), "settle requires --stream --verify");
   return run;
 }
 
@@ -225,7 +228,7 @@ struct Building
       auto p  = base[index];
       p.model = lookup(name);
       Check(bool(p.model), "missing resident building component");
-      if (level == 0)
+      if (level == 0 && !stream)
       {
         alloy3d::Bounds3D box;
         Check([p.model.get() getBounds:&box] && box.isValid(), "invalid LOD bounds");
@@ -240,7 +243,7 @@ struct Building
       }
       scene->push_back(std::move(p));
     }
-    if (level == 0)
+    if (level == 0 && !stream)
     {
       if (bounds.isValid())
         Check(std::abs(actual.min.y - bounds.min.y) < 1e-4f &&
@@ -303,6 +306,7 @@ struct Building
               std::includes(
                   members[0].begin(), members[0].end(), members[1].begin(), members[1].end()),
           "expected LOD 1 subset of LOD 0 and separate far exterior");
+    river_town::BuildingStream::Specs specs{};
     if (run.partDelay || run.stream)
     {
       Check(equipmentFile == Lod::files[Lod::Equipment], "unexpected spindle equipment");
@@ -320,6 +324,34 @@ struct Building
       bounds.min = Vector(box[0]);
       bounds.max = Vector(box[1]);
       Check(bounds.isValid(), "invalid detailed bounds");
+      if (run.stream)
+      {
+        NSDictionary *components = sizes[@"components"];
+        Check([components isKindOfClass:[NSDictionary class]], "missing component specs");
+        alloy3d::Bounds3D combined;
+        for (size_t key = 0; key < Lod::Count; ++key)
+        {
+          NSDictionary *entry = components[[NSString stringWithUTF8String:Lod::files[key].data()]];
+          Check([entry isKindOfClass:[NSDictionary class]], "missing building component");
+          NSArray *extent = entry[@"bounds_m"];
+          Check([extent isKindOfClass:[NSArray class]] && extent.count == 2,
+                "missing component bounds");
+          auto &part        = specs[key];
+          part.bounds       = {Vector(extent[0]), Vector(extent[1])};
+          const float count = Number(entry[@"parts"]), triangles = Number(entry[@"triangles"]);
+          Check(part.bounds.isValid() && count >= 1 && count == std::floor(count) &&
+                    count < 0x1p32f && triangles >= 1 && triangles == std::floor(triangles) &&
+                    triangles < 0x1p32f,
+                "invalid building component spec");
+          part.parts     = size_t(count);
+          part.triangles = size_t(triangles);
+          if (Lod::parts(0)[key])
+            combined.include(part.bounds);
+        }
+        Check(std::abs(combined.min.y - bounds.min.y) < 1e-4f &&
+                  std::abs(combined.max.y - bounds.max.y) < 1e-4f,
+              "inconsistent LOD 0 bounds");
+      }
     }
     if (run.stream)
     {
@@ -327,7 +359,7 @@ struct Building
       // Drain temporary references from startup just as we do on every frame.
       @autoreleasepool
       {
-        stream = std::make_unique<river_town::BuildingStream>(h.device, root, buffers);
+        stream    = std::make_unique<river_town::BuildingStream>(h.device, root, specs, buffers);
         equipment = stream->find(Lod::Equipment);
         for (size_t i = 0; i < [equipment.get() lightSwitches].size(); ++i)
           Check([equipment.get() setLightSwitch:i enabled:false], "cannot disable lamp");
@@ -346,6 +378,7 @@ struct Building
                    if (!part)
                    {
                      part = Load(h, root / name);
+                     Check(!part.get().textureLoadFailed, "missing or invalid building texture");
                      if (name == equipmentFile)
                        equipment = part;
                      else
@@ -409,7 +442,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
   {
     unsigned                         level;
     unsigned                         requested;
-    size_t                           readyParts;
+    size_t                           readyParts, point;
     std::shared_ptr<Building::Scene> pin;
     BuildingStream::Snapshot         resources;
     size_t                           triangles, levelBytes;
@@ -440,12 +473,12 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     auto         cmd  = h.commands[slot];
     [cmd waitUntilCompleted];
     Check(cmd.status == MTLCommandBufferStatusCompleted, "building GPU command failed");
-    const auto &s = samples[slot];
-    std::cout << i << ',' << path[i].time << ',' << path[i].doorTime << ','
-              << (path[i].doorTime > 0) << ',' << s.level << ',' << s.height << ',' << s.triangles
-              << ',' << s.levelBytes << ',' << s.resources.bytes << ',' << s.draws << ','
-              << s.shadows << ',' << s.reused << ',' << s.update << ',' << s.submit << ','
-              << s.encode << ',';
+    const auto &s     = samples[slot];
+    const auto &point = path[s.point];
+    std::cout << i << ',' << point.time << ',' << point.doorTime << ',' << (point.doorTime > 0)
+              << ',' << s.level << ',' << s.height << ',' << s.triangles << ',' << s.levelBytes
+              << ',' << s.resources.bytes << ',' << s.draws << ',' << s.shadows << ',' << s.reused
+              << ',' << s.update << ',' << s.submit << ',' << s.encode << ',';
     if (cmd.GPUStartTime > 0 && cmd.GPUEndTime > cmd.GPUStartTime)
       std::cout << 1000 * (cmd.GPUEndTime - cmd.GPUStartTime);
     std::cout << ',';
@@ -477,14 +510,19 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     }
     std::cout << '\n';
   };
-  for (size_t i = 0; i < path.size(); ++i)
+  size_t point = 0, framesDrawn = 0;
+  auto   waitingSince = Clock::now();
+  for (; point < path.size(); ++framesDrawn)
     @autoreleasepool
     {
+      const size_t i = framesDrawn;
       if (i >= 3)
         collect(i - 3);
-      const auto  slot = i % 3;
-      auto       &s    = samples[slot];
-      const auto &p    = path[i];
+      const auto slot      = i % 3;
+      auto      &s         = samples[slot];
+      s.point              = point;
+      const auto &p        = path[point];
+      const auto &previous = samples[(i + 2) % 3];
       h.Begin(slot);
       auto       camera = MakeCamera(p.eye, p.target);
       const auto start  = Clock::now();
@@ -524,7 +562,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       if (!run.stream)
         s.resources.bytes = building.residentBytes;
       auto &door = shop.doors.at("Door_01");
-      if (i == 0 || path[i - 1].doorTime != p.doorTime)
+      if (i == 0 || path[previous.point].doorTime != p.doorTime)
       {
         // Only the authored keyframes drive state; LOD changes never reset it.
         door = Door{};
@@ -565,13 +603,28 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       if (run.verify)
       {
         const bool changed =
-            i == 0 || samples[(i - 1) % 3].level != s.level || path[i - 1].doorTime != p.doorTime;
+            i == 0 || previous.level != s.level || path[previous.point].doorTime != p.doorTime;
         Check(s.reused == (!run.redraw && !changed) && s.reused == (s.shadows == 0),
               "incorrect building shadow invalidation");
       }
       Check([h.draw lightStats].submitted == size_t(p.doorTime > 0), "lost building lamp");
+      // Verification only. Keep rendering the same point until integration and
+      // retirement complete, rather than assuming a particular worker latency.
+      if (run.settle)
+      {
+        const auto &c = s.resources.cache;
+        if (c.pending || c.evicted != s.resources.released ||
+            c.resident + c.failed != lod.desired().count())
+        {
+          Check(Clock::now() - waitingSince < std::chrono::seconds(10),
+                "building failed to settle");
+          continue;
+        }
+        waitingSince = Clock::now();
+      }
+      ++point;
     }
-  for (size_t i = path.size() > 3 ? path.size() - 3 : 0; i < path.size(); ++i)
+  for (size_t i = framesDrawn > 3 ? framesDrawn - 3 : 0; i < framesDrawn; ++i)
     collect(i);
 }
 
@@ -1018,7 +1071,7 @@ int main(int argc, char **argv)
             "[--no-cull] [--frames N] [--capture new-directory] OR shaders town_a.json "
             "--cargo-replay OR shaders town.json --equipment-replay OR shaders town.json "
             "--building-lod directory [--level 0|1|2] [--hz N] [--verify] [--world-shadows | --split-shadows] "
-            "[--hold-half] [--part-delay N | --stream] [--load-stats]");
+            "[--hold-half] [--part-delay N | --stream [--settle]] [--load-stats]");
       Options opt;
       if (argc == 4 && std::string_view(argv[3]) == "--cargo-replay")
         opt.replay = true;
