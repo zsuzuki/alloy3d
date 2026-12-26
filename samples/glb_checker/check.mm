@@ -78,6 +78,7 @@ try
        "          [--lighting standard|glb|both] [--lights all|none|N] [--link-emitters] "
        "[--ambient 0..1]\n"
        "          [--hdr] [--exposure 0..16] [--eye x,y,z --target x,y,z] [--size WxH]\n"
+       "          [--also-view x,y,z tx,ty,tz new.png]...\n"
        "          [--game-lights | --open-world] [--lights-per-cell 1..32] [--cell-size metres] "
        "[--default-range "
        "metres]\n"
@@ -89,9 +90,15 @@ try
   }
   if (args.count < 3 || ![args[1] isEqual:@"--check"])
     return fail(usage, 2);
-  Scene     scene{};
-  NSString *png = nil, *viewName = @"angle", *mode = @"lit";
-  int       frames = 30, clip = 0, overlap = -1, hit = -1;
+  struct ExtraView
+  {
+    simd_float3 eye, target;
+    NSString   *path;
+  };
+  std::vector<ExtraView> extra;
+  Scene                  scene{};
+  NSString              *png = nil, *viewName = @"angle", *mode = @"lit";
+  int                    frames = 30, clip = 0, overlap = -1, hit = -1;
   bool      explicitView = false, flicker = false, strict = false, nearSpecified = false;
   float     time = 0, zoom = 1;
   NSString *lighting     = nil;
@@ -142,6 +149,18 @@ try
       auto value = args[i];
       if ([flag isEqual:@"--png"] && [value.pathExtension.lowercaseString isEqual:@"png"])
         png = value;
+      else if ([flag isEqual:@"--also-view"])
+      {
+        ExtraView v{};
+        if (i + 2 >= args.count || !point(value, v.eye) || !point(args[i + 1], v.target) ||
+            !(simd_length(simd_cross(v.target - v.eye, simd_make_float3(0, 1, 0))) > 1e-6f))
+          return fail(usage, 2);
+        i += 2;
+        v.path = args[i];
+        if (![v.path.pathExtension.lowercaseString isEqual:@"png"])
+          return fail(usage, 2);
+        extra.push_back(v);
+      }
       else if ([flag isEqual:@"--near-mm"])
       {
         char *end = nullptr;
@@ -292,6 +311,18 @@ try
                              !(simd_length(simd_cross(scene.targetPoint - scene.eye,
                                                       simd_make_float3(0, 1, 0))) > 1e-6f))))
     return fail(usage, 2);
+  if (!extra.empty())
+  {
+    if (!scene.fixedCamera || !png || overlap >= 0)
+      return fail(usage, 2);
+    auto paths = [NSMutableSet setWithObject:png.stringByStandardizingPath];
+    for (const auto &v : extra)
+    {
+      if ([paths containsObject:v.path.stringByStandardizingPath])
+        return fail(usage, 2);
+      [paths addObject:v.path.stringByStandardizingPath];
+    }
+  }
   if (!scene.standardLight && !hasAmbient)
     scene.ambient = 0;
 
@@ -361,156 +392,180 @@ try
   pass.depthAttachment.clearDepth      = 1;
   pass.stencilAttachment.texture       = depth;
   pass.stencilAttachment.loadAction    = MTLLoadActionClear;
-  std::vector<double> cpu, gpu;
-  alloy3d::LightStats3D initial{};
-  size_t                measuredFaces = 0, measuredCells = 0;
-  for (int frame = -3; frame < frames; ++frame)
+  // Keep the scene, pose, pipelines and render targets alive for every camera.
+  // Geometry diagnostics and the optional flicker probe belong to the first view.
+  auto reports = [NSMutableArray<NSMutableDictionary *> array];
+  auto capture = [&](NSString *output, bool primary) -> int
+  {
+    std::vector<double>   cpu, gpu;
+    alloy3d::LightStats3D initial{};
+    size_t                measuredFaces = 0, measuredCells = 0;
+    for (int frame = -3; frame < frames; ++frame)
+    {
+      @autoreleasepool
+      {
+        auto   start    = Clock::now();
+        auto   commands = scene.encode(pass);
+        double ms       = elapsed(start);
+        if (!commands)
+          return fail(@"Metal encoding failed");
+        [commands commit];
+        [commands waitUntilCompleted];
+        if (commands.status != MTLCommandBufferStatusCompleted)
+          return fail(commands.error.localizedDescription ?: @"Metal command failed");
+        auto lightStats = [scene.draw lightStats];
+        if (frame == -3)
+          initial = lightStats;
+        if (frame >= 0)
+        {
+          measuredFaces += lightStats.updatedShadowFaces;
+          measuredCells += lightStats.updatedCells;
+          cpu.push_back(ms);
+          double duration = (commands.GPUEndTime - commands.GPUStartTime) * 1000;
+          if (duration > 0)
+            gpu.push_back(duration);
+        }
+      }
+    }
+    if (output && !savePNG(color, output))
+      return fail(@"PNG を保存できません。未使用のファイル名と保存先を確認してください。");
+    auto summary = [](std::vector<double> &v)
+    {
+      std::sort(v.begin(), v.end());
+      return v.empty()
+                 ? @{}
+                 : @{@"p50" : @(v[(v.size() - 1) / 2]), @"p95" : @(v[(95 * v.size() - 1) / 100])};
+    };
+    NSMutableDictionary *report = [scene.info mutableCopy];
+    auto                 span   = scene.bounds.max - scene.bounds.min;
+    auto                 stats  = [scene.draw lightStats];
+    [report removeObjectForKey:@"light_definitions"];
+    if (primary)
+      report[@"overlaps"] = scene.overlaps.report(scene.model, overlap);
+    if (primary && scene.nearMM)
+      report[@"near_faces"] = scene.overlaps.report(scene.model, overlap, true);
+    if (overlap >= 0)
+      report[@"highlight"] = @{
+        @"group" : @(overlap),
+        @"hit" : hit < 0 ? NSNull.null : @(hit),
+        @"xray" : @(scene.highlight.xray)
+      };
+    NSMutableArray *switches = [NSMutableArray array];
+    for (auto &link : [scene.model lightSwitches])
+      [switches addObject:@{
+        @"name" : @(link.name.c_str()),
+        @"light" : @(link.light.c_str()),
+        @"emitter" : @(link.emitter.c_str()),
+        @"resolved" : @(link.resolved)
+      }];
+    if (scene.fixedCamera)
+    {
+      auto xyz          = [](simd_float3 v) { return @[ @(v.x), @(v.y), @(v.z) ]; };
+      report[@"eye"]    = xyz(scene.eye);
+      report[@"target"] = xyz(scene.targetPoint);
+      viewName          = @"fixed";
+    }
+    [report addEntriesFromDictionary:@{
+      @"lighting" : @{
+        @"mode" : lighting,
+        @"link_emitters" : @(linkEmitters),
+        @"ambient" : @(scene.ambient),
+        @"hdr" : @(scene.hdr),
+        @"exposure" : @(scene.exposure),
+        @"light_instances" : @(lights.size()),
+        @"light_definitions" : scene.info[@"light_definitions"],
+        @"enabled_lights" : @(enabled),
+        @"submitted_lights" : @(stats.submitted),
+        @"used_lights" : @(stats.used),
+        @"budget_dropped" : @(stats.dropped),
+        @"invalid_lights" : @(stats.invalid),
+        @"switches" : switches,
+        @"grid_enabled" : @(game),
+        @"light_cull_distance" : @(settings.lightCullDistance),
+        @"light_fade_width" : @(settings.lightFadeWidth),
+        @"shadow_caster_distance" : @(settings.shadowCasterDistance),
+        @"distance_culled_lights" : @(stats.distanceCulledLights),
+        @"fading_lights" : @(stats.fadingLights),
+        @"distance_culled_casters" : @(stats.distanceCulledCasters),
+        @"lights_per_cell" : @(game ? settings.lightsPerCell : 0),
+        @"default_range" : @(game ? settings.defaultRange : 0),
+        @"effective_cell_size" : @(stats.effectiveCellSize),
+        @"grid_cells" : @(stats.gridCells),
+        @"max_lights_in_cell" : @(stats.maxLightsInCell),
+        @"saturated_cells" : @(stats.saturatedCells),
+        @"initial_updated_cells" : @(initial.updatedCells),
+        @"measured_updated_cells" : @(measuredCells),
+        @"point_shadow_limit" : @(game ? settings.pointShadowCount : 0),
+        @"point_shadow_size" : @(game ? settings.shadowResolution : 0),
+        @"shadowed_lights" : @(stats.shadowedLights),
+        @"point_shadow_draws" : @(stats.pointShadowDraws),
+        @"initial_shadow_faces" : @(initial.updatedShadowFaces),
+        @"measured_shadow_faces" : @(measuredFaces),
+        @"shadow_cache" : @(game && settings.cachePointShadows),
+        @"unsupported" : unsupported
+      },
+      @"device" : device.name,
+      @"resolution" : @[ @(width), @(height) ],
+      @"frames" : @(frames),
+      @"size_xyz" : @[ @(span.x), @(span.y), @(span.z) ],
+      @"clip" : @(clip),
+      @"time_s" : @(time),
+      @"view" : viewName,
+      @"zoom" : @(zoom),
+      @"mode" : mode,
+      @"orthographic" : @(scene.ortho),
+      @"shadows" : @(scene.shadows),
+      @"detail" : @(scene.detail),
+      @"normal_map" : @(scene.normalMap),
+      @"color_draws" : @(scene.draw.modelDrawCallCount),
+      @"shadow_draws" : @(scene.draw.shadowDrawCallCount),
+      @"cpu_encode_ms" : summary(cpu),
+      @"gpu_ms" : summary(gpu)
+    }];
+    if (primary && flicker)
+    {
+      auto result = checkFlicker(scene, pass);
+      if (!result)
+        return fail(@"ちらつき検査の追加描画に失敗しました。");
+      report[@"flicker"] = result;
+      if ([result[@"suspect"] boolValue])
+        report[@"warnings"] =
+            [report[@"warnings"] arrayByAddingObject:@"微小な視点移動でちらつき候補あり"];
+    }
+    auto failures = [NSMutableArray array];
+    if (primary && strict)
+    {
+      const auto &scan = scene.overlaps;
+      if (scan.truncated() || scan.nearStop)
+        [failures addObject:@"incomplete"];
+      if (!scan.triangles || scan.skipped)
+        [failures addObject:@"uninspected"];
+      if (scan.pairs)
+        [failures addObject:@"overlap"];
+      if (scan.nearPairs)
+        [failures addObject:@"near_faces"];
+      if ([report[@"flicker"][@"suspect"] boolValue])
+        [failures addObject:@"flicker"];
+      report[@"strict_failures"] = failures;
+    }
+    [reports addObject:report];
+    return 0;
+  };
+  if (int error = capture(png, true))
+    return error;
+  for (const auto &v : extra)
   {
     @autoreleasepool
     {
-      auto   start    = Clock::now();
-      auto   commands = scene.encode(pass);
-      double ms       = elapsed(start);
-      if (!commands)
-        return fail(@"Metal encoding failed");
-      [commands commit];
-      [commands waitUntilCompleted];
-      if (commands.status != MTLCommandBufferStatusCompleted)
-        return fail(commands.error.localizedDescription ?: @"Metal command failed");
-      auto lightStats = [scene.draw lightStats];
-      if (frame == -3)
-        initial = lightStats;
-      if (frame >= 0)
-      {
-        measuredFaces += lightStats.updatedShadowFaces;
-        measuredCells += lightStats.updatedCells;
-        cpu.push_back(ms);
-        double duration = (commands.GPUEndTime - commands.GPUStartTime) * 1000;
-        if (duration > 0)
-          gpu.push_back(duration);
-      }
+      scene.eye         = v.eye;
+      scene.targetPoint = v.target;
+      if (int error = capture(v.path, false))
+        return error;
     }
   }
-  if (png && !savePNG(color, png))
-    return fail(@"PNG を保存できません。未使用のファイル名と保存先を確認してください。");
-  auto summary = [](std::vector<double> &v)
-  {
-    std::sort(v.begin(), v.end());
-    return v.empty()
-               ? @{}
-               : @{@"p50" : @(v[(v.size() - 1) / 2]),
-                   @"p95" : @(v[(95 * v.size() - 1) / 100])};
-  };
-  NSMutableDictionary *report = [scene.info mutableCopy];
-  auto                 span   = scene.bounds.max - scene.bounds.min;
-  auto                 stats  = [scene.draw lightStats];
-  [report removeObjectForKey:@"light_definitions"];
-  report[@"overlaps"] = scene.overlaps.report(scene.model, overlap);
-  if (scene.nearMM)
-    report[@"near_faces"] = scene.overlaps.report(scene.model, overlap, true);
-  if (overlap >= 0)
-    report[@"highlight"] = @{
-      @"group" : @(overlap),
-      @"hit" : hit < 0 ? NSNull.null : @(hit),
-      @"xray" : @(scene.highlight.xray)
-    };
-  NSMutableArray *switches = [NSMutableArray array];
-  for (auto &link : [scene.model lightSwitches])
-    [switches addObject:@{
-      @"name" : @(link.name.c_str()),
-      @"light" : @(link.light.c_str()),
-      @"emitter" : @(link.emitter.c_str()),
-      @"resolved" : @(link.resolved)
-    }];
-  if (scene.fixedCamera)
-  {
-    auto xyz          = [](simd_float3 v) { return @[ @(v.x), @(v.y), @(v.z) ]; };
-    report[@"eye"]    = xyz(scene.eye);
-    report[@"target"] = xyz(scene.targetPoint);
-    viewName          = @"fixed";
-  }
-  [report addEntriesFromDictionary:@{
-    @"lighting" : @{
-      @"mode" : lighting,
-      @"link_emitters" : @(linkEmitters),
-      @"ambient" : @(scene.ambient),
-      @"hdr" : @(scene.hdr),
-      @"exposure" : @(scene.exposure),
-      @"light_instances" : @(lights.size()),
-      @"light_definitions" : scene.info[@"light_definitions"],
-      @"enabled_lights" : @(enabled),
-      @"submitted_lights" : @(stats.submitted),
-      @"used_lights" : @(stats.used),
-      @"budget_dropped" : @(stats.dropped),
-      @"invalid_lights" : @(stats.invalid),
-      @"switches" : switches,
-      @"grid_enabled" : @(game),
-      @"light_cull_distance" : @(settings.lightCullDistance),
-      @"light_fade_width" : @(settings.lightFadeWidth),
-      @"shadow_caster_distance" : @(settings.shadowCasterDistance),
-      @"distance_culled_lights" : @(stats.distanceCulledLights),
-      @"fading_lights" : @(stats.fadingLights),
-      @"distance_culled_casters" : @(stats.distanceCulledCasters),
-      @"lights_per_cell" : @(game ? settings.lightsPerCell : 0),
-      @"default_range" : @(game ? settings.defaultRange : 0),
-      @"effective_cell_size" : @(stats.effectiveCellSize),
-      @"grid_cells" : @(stats.gridCells),
-      @"max_lights_in_cell" : @(stats.maxLightsInCell),
-      @"saturated_cells" : @(stats.saturatedCells),
-      @"initial_updated_cells" : @(initial.updatedCells),
-      @"measured_updated_cells" : @(measuredCells),
-      @"point_shadow_limit" : @(game ? settings.pointShadowCount : 0),
-      @"point_shadow_size" : @(game ? settings.shadowResolution : 0),
-      @"shadowed_lights" : @(stats.shadowedLights),
-      @"point_shadow_draws" : @(stats.pointShadowDraws),
-      @"initial_shadow_faces" : @(initial.updatedShadowFaces),
-      @"measured_shadow_faces" : @(measuredFaces),
-      @"shadow_cache" : @(game && settings.cachePointShadows),
-      @"unsupported" : unsupported
-    },
-    @"device" : device.name,
-    @"resolution" : @[ @(width), @(height) ],
-    @"frames" : @(frames),
-    @"size_xyz" : @[ @(span.x), @(span.y), @(span.z) ],
-    @"clip" : @(clip),
-    @"time_s" : @(time),
-    @"view" : viewName,
-    @"zoom" : @(zoom),
-    @"mode" : mode,
-    @"orthographic" : @(scene.ortho),
-    @"shadows" : @(scene.shadows),
-    @"detail" : @(scene.detail),
-    @"normal_map" : @(scene.normalMap),
-    @"color_draws" : @(scene.draw.modelDrawCallCount),
-    @"shadow_draws" : @(scene.draw.shadowDrawCallCount),
-    @"cpu_encode_ms" : summary(cpu),
-    @"gpu_ms" : summary(gpu)
-  }];
-  if (flicker)
-  {
-    auto result = checkFlicker(scene, pass);
-    if (!result)
-      return fail(@"ちらつき検査の追加描画に失敗しました。");
-    report[@"flicker"] = result;
-    if ([result[@"suspect"] boolValue])
-      report[@"warnings"] = [report[@"warnings"] arrayByAddingObject:@"微小な視点移動でちらつき候補あり"];
-  }
-  auto failures = [NSMutableArray array];
-  if (strict)
-  {
-    const auto &scan = scene.overlaps;
-    if (scan.truncated() || scan.nearStop)
-      [failures addObject:@"incomplete"];
-    if (!scan.triangles || scan.skipped)
-      [failures addObject:@"uninspected"];
-    if (scan.pairs)
-      [failures addObject:@"overlap"];
-    if (scan.nearPairs)
-      [failures addObject:@"near_faces"];
-    if ([report[@"flicker"][@"suspect"] boolValue])
-      [failures addObject:@"flicker"];
-    report[@"strict_failures"] = failures;
-  }
+  auto report = reports.firstObject;
+  if (!extra.empty())
+    report[@"additional_views"] = [reports subarrayWithRange:NSMakeRange(1, extra.size())];
   NSData *json =
       [NSJSONSerialization dataWithJSONObject:report
                                       options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys
@@ -519,7 +574,7 @@ try
     return fail(@"JSON encoding failed");
   fwrite(json.bytes, 1, json.length, stdout);
   puts("");
-  return failures.count ? 4 : 0;
+  return [report[@"strict_failures"] count] ? 4 : 0;
 }
 catch (const std::exception &error)
 {

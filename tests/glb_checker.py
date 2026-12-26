@@ -46,6 +46,21 @@ with tempfile.TemporaryDirectory() as directory:
     assert report["clips"][1]["name"] == "BackJump" and report["clip"] == 1
     assert report["shadow_draws"] > 0
     pixels(png)
+    # The first view retains its strict checks. The others share the same loaded pose.
+    fixed = ["--eye", "1,2,4", "--target", "0,0,0"]
+    first, second, repeat = [root / f"batch-{n}.png" for n in range(3)]
+    run(cube, *fixed, "--png", first, "--also-view", "0,1,0", "0,0,0", second, expected=2)
+    run(cube, *fixed, "--png", first, "--also-view", "1,1,2", "0,0,0", first, expected=2)
+    assert not first.exists()
+    batch = run(cube, *fixed, "--png", first, "--strict",
+                "--also-view", "-3,1,2", "0,0,0", second,
+                "--also-view", "1,2,4", "0,0,0", repeat)
+    side, again = batch["additional_views"]
+    assert side["eye"] == [-3, 1, 2] and again["eye"] == batch["eye"]
+    assert not batch["strict_failures"] and "flicker" not in side
+    single = root / "single.png"
+    run(cube, "--eye", "-3,1,2", "--target", "0,0,0", "--png", single)
+    assert first.read_bytes() == repeat.read_bytes() != second.read_bytes() == single.read_bytes()
     skin = "tests/normals/skin.glb"
     frames = []
     for mode in ("normal", "uv", "wire", "base"):
