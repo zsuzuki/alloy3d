@@ -9,7 +9,9 @@ from statistics import median
 
 
 TIMINGS = ('interval_ms', 'present_interval_ms', 'inflight_wait_ms', 'setup_ms', 'game_ms',
-           'drawable_wait_ms', 'encode_ms', 'gpu_ms', 'driver_ms')
+           'drawable_wait_ms', 'encode_ms', 'gpu_ms', 'driver_ms', 'commit_call_ms',
+           'commit_to_driver_ms', 'commit_to_gpu_ms', 'post_commit_gap_ms', 'after_scheduling_ms',
+           'frame_to_gpu_end_ms', 'gpu_interval_ms')
 
 
 def distribution(values):

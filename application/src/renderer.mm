@@ -866,6 +866,7 @@ public:
   if (row)
   {
     row->frame = ++profile->frame;
+    row->begin = mark;
     row->interval = profile->last ? mark - profile->last : 0;
     profile->last = mark;
     row->width = view.drawableSize.width;
@@ -924,8 +925,10 @@ public:
       gpuTime->store((buffer.GPUEndTime - buffer.GPUStartTime) * 1000);
     if(row)
     {
-      row->gpu=(buffer.GPUEndTime-buffer.GPUStartTime)*1000;
-      row->driver=(buffer.kernelEndTime-buffer.kernelStartTime)*1000;
+      row->gpuBegin    = buffer.GPUStartTime * 1000;
+      row->gpuEnd      = buffer.GPUEndTime * 1000;
+      row->driverBegin = buffer.kernelStartTime * 1000;
+      row->driverEnd   = buffer.kernelEndTime * 1000;
       row->completed=buffer.status==MTLCommandBufferStatusCompleted;
       profile->complete(*row);
     }
@@ -1036,8 +1039,12 @@ public:
     }
   }
 
-  if(row)measure(row->encode);
+  if (row)
+    measure(row->encode);
+  const unsigned number = row ? row->frame : 0;
   slot.commit(commandBuffer);
+  if (row)
+    profile->submitted(number, mark, profileNow());
   if (!pass)
     return YES;
   [commandBuffer waitUntilCompleted];
