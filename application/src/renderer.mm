@@ -661,14 +661,14 @@ public:
       for (const auto &source : models)
         if (auto model = std::dynamic_pointer_cast<ModelImpl>(source))
           for (ModelPart *part in model->GetModel().parts)
-            for (id<MTLResource> resource in [part resources])
-              if (seen.insert((void *)resource).second)
+            for (const auto &resource : [part resourceFootprints])
+              if (seen.insert(resource.identity).second)
               {
                 ++stats.resourceCount;
-                if ([(id)resource conformsToProtocol:@protocol(MTLTexture)])
-                  stats.textureBytes += resource.allocatedSize;
+                if (resource.texture)
+                  stats.textureBytes += resource.bytes;
                 else
-                  stats.bufferBytes += resource.allocatedSize;
+                  stats.bufferBytes += resource.bytes;
               }
     }
     return stats;

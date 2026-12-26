@@ -26,6 +26,7 @@ static void Morphs(MetalModel *model)
   [model setAnimationIndex:0];
   [model setAnimationTime:0];
   auto revision = part.shadowRevision;
+  const auto originalResources = [part resourceFootprints].size();
   Check([part vertexBufferForPage:0] == part.vertexBuffer, "zero pose buffer");
   [model setAnimationTime:1];
   expect(model, 0, .5f, -.5f);
@@ -39,6 +40,8 @@ static void Morphs(MetalModel *model)
   [model setAnimationIndex:2];
   [model setAnimationTime:1];
   expect(model, 2, .75f, -.5f); // nonzero outgoing tangent, two-second interval
+  Check([part resourceFootprints].size() == originalResources + 3,
+        "resource accounting missed morph allocations");
   [model setAnimationBlendFrom:0 timeA:1 to:1 timeB:1 weight:.5f];
   expect(model, 0, .75f, 0);
   [model setAnimationIndex:3];

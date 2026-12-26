@@ -1188,6 +1188,7 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
   id<MTLBuffer>                                         vertexBuffer_;
   std::unique_ptr<MorphPose>                            morph_;
   id<MTLBuffer>                                         morphedVertices_[3];
+  std::vector<alloy3d::metal::ResourceFootprint>        resourceFootprints_;
   bool                                                  morphDirty_[3];
   id<MTLBuffer>                                         indexBuffer_;
   id<MTLBuffer>                                         jointMatrixBuffers_[3];
@@ -1413,6 +1414,21 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
   return resources;
 }
 
+// Static geometry and material resources do not change after loading. Avoid
+// repeatedly constructing an NSArray and asking Metal about every allocation.
+- (std::span<const alloy3d::metal::ResourceFootprint>)resourceFootprints
+{
+  if (resourceFootprints_.empty())
+  {
+    auto resources = [self resources];
+    resourceFootprints_.reserve(resources.count);
+    for (id<MTLResource> resource in resources)
+      resourceFootprints_.push_back({(void *)resource, resource.allocatedSize,
+                                    (bool)[(id)resource conformsToProtocol:@protocol(MTLTexture)]});
+  }
+  return resourceFootprints_;
+}
+
 - (uint64_t)shadowRevision
 {
   return shadowRevision_;
@@ -1615,7 +1631,10 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
   if (!buffer || morphDirty_[page])
   {
     if (!buffer)
+    {
       buffer = [device_ newBufferWithLength:vertexBuffer_.length options:MTLResourceStorageModeShared];
+      resourceFootprints_.clear();
+    }
     if (!buffer)
       throw std::bad_alloc();
     std::memcpy(buffer.contents, vertexBuffer_.contents, vertexBuffer_.length);
@@ -1650,6 +1669,7 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
                                             options:MTLResourceStorageModeShared];
     if (replacement == nil)
       throw std::bad_alloc();
+    resourceFootprints_.clear();
     [buffer release];
     buffer                             = replacement;
     jointMatricesDirty_[pageIndex % 3] = true;

@@ -6,6 +6,17 @@
 #include <alloy3d/model.h>
 #include <simd/vector_types.h>
 
+namespace alloy3d::metal
+{
+// Diagnostic snapshot only. Identity is borrowed and never dereferenced.
+struct ResourceFootprint
+{
+  void *_Nonnull identity;
+  uint64_t bytes;
+  bool texture;
+};
+}
+
 @interface ModelPart : NSObject
 
 @property(readonly) _Nullable id<MTLBuffer>  vertexBuffer;
@@ -43,6 +54,8 @@
                                   indexCount:(NSUInteger)indexCount
                                    baseColor:(simd_float4)baseColor;
 - (nonnull NSArray<id<MTLResource>> *)resources;
+// Owner thread only. Consume immediately; allocating a new pose page invalidates the span.
+- (std::span<const alloy3d::metal::ResourceFootprint>)resourceFootprints;
 - (nullable id<MTLBuffer>)vertexBufferForPage:(NSUInteger)pageIndex;
 - (void)bindJointMatrices:(nonnull id<MTLRenderCommandEncoder>)encoder page:(NSUInteger)page;
 - (nullable id<MTLBuffer>)jointMatrixBufferForPage:(NSUInteger)pageIndex;

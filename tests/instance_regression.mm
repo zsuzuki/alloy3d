@@ -218,7 +218,12 @@ static void TestSharing(Harness &h, const std::filesystem::path &rig)
           "geometry/texture resources were not shared");
     for (int page = 0; page < 3; ++page)
     {
+      (void)[p resourceFootprints];
       auto x = [p jointMatrixBufferForPage:page], y = [q jointMatrixBufferForPage:page];
+      const auto resources = [p resourceFootprints];
+      Check(std::any_of(resources.begin(), resources.end(), [&](const auto &r) {
+              return r.identity == (void *)x && !r.texture && r.bytes == x.allocatedSize;
+            }), "resource accounting retained an old joint buffer");
       Check(x != y && x.length == y.length && std::memcmp(x.contents, y.contents, x.length) == 0,
             "clone joint pages were shared or initial pose changed");
     }
