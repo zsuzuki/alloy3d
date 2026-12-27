@@ -37,6 +37,17 @@ Apple M3 Ultra、Release、Metal検証レイヤーなし。cyberassets の入力
 
 **この経路では段階3で終了。** 分割でGPU実行時間は短くなったが、完了間隔と予算超過には改善がなかった。空間順への並べ替えやメッシュレットに進む判断材料は得られなかった。今回の結果で別のGPUやGPU負荷の高い設定での効果までは判断できない。
 
+通常版には区間選別の処理を残していない。試験版はコミット `0205093` に保存した。再現する場合は、本体ルートで上記の `r` を設定し、次のように独立した場所に取り出す。現在の作業ツリーやGLBを変更せずに比較できる。
+
+```sh
+trial=$(mktemp -d "${TMPDIR:-/tmp}/alloy3d-blocks.XXXXXXXX")
+git archive 0205093 | tar -xf - -C "$trial"
+cmake -S "$trial" -B "$trial/build" -DCMAKE_BUILD_TYPE=Release -DALLOY3D_BUILD_MODEL_BENCH=ON
+cmake --build "$trial/build" -j 8 --target alloy3d_west_mall_bench
+python3 -B "$trial/samples/west_mall/compare.py" "$trial/build" "$r" "$trial/check" --verify --modes cull blocks
+python3 -B "$trial/samples/west_mall/compare.py" "$trial/build" "$r" "$trial/times" --modes cull blocks
+```
+
 試験版の `--modes cull blocks` で既存の視錐台カリングと、その後にメッシュ内部も選別する方式を比較した。読み込み後、背景の剛体・不透明パーツのうち2,048三角形を超える部分をインデックス順で最大2,048三角形ずつに区切り、ローカル座標のAABBを作る。描画時のノード行列で視錐台を判定し、隣り合う可視区間を結合して元のMetalバッファをそのまま使う。小さなパーツ、アニメーションを含むGLB、人物、マスク・半透明、影パスは分割対象外。両条件ともHi-Zは無効。
 
 - 16ビット931パーツと32ビット70パーツで計7,431区間。初期化に追加126.4 / 126.5ms。プロセスの最大RSSは両条件とも約5.58GB。別走行でMetalの検証を有効にし、昼夕夜90視点の全BGRAと影の命令数の一致を確認した。

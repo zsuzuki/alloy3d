@@ -2802,13 +2802,6 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
         camera:(nonnull alloy3d::CameraData *)camera
          phase:(ScenePhase)phase
 {
-  [self render:renderEncoder camera:camera phase:phase ranges:nullptr];
-}
-- (void)render:(nullable id<MTLRenderCommandEncoder>)renderEncoder
-        camera:(nonnull alloy3d::CameraData *)camera
-         phase:(ScenePhase)phase
-        ranges:(alloy3d::metal::IndexRangeSelector *_Nullable)selector
-{
   [renderEncoder pushDebugGroup:@"Draw3D"];
   const bool background = phase == ScenePhase::Background;
   const bool mirror = phase == ScenePhase::Reflection;
@@ -3033,14 +3026,8 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
         boundMaterial = material;
         hasMaterial = true;
       };
-      // Scalar draws still need the camera frustum when batches use compute.
-      const alloy3d::Frustum3D frustum(*camera);
       auto drawPart = [&](const DrawModel3D &dmodel, ModelPart *part, bool blend, bool world = false)
       {
-        std::span<const NSRange> ranges;
-        if (selector && !dmodel.instanceCount && !blend && !mirror && !background &&
-            selector->select(part, frustum, ranges) && ranges.empty())
-          return;
         if (boundAnisotropy != dmodel.maxAnisotropy)
         {
           [renderEncoder setFragmentSamplerState:[self modelSampler:dmodel.maxAnisotropy] atIndex:0];
@@ -3174,21 +3161,6 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
         }
         auto issue = [&]
         {
-          if (!ranges.empty())
-          {
-            const auto type   = part.indexType;
-            const auto stride = type == MTLIndexTypeUInt16 ? 2u : 4u;
-            auto buffer = positionIndices ? positionIndices : part.indexBuffer;
-            for (auto range : ranges)
-              [renderEncoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                                        indexCount:range.length
-                                         indexType:type
-                                       indexBuffer:buffer
-                                 indexBufferOffset:range.location * stride
-                                     instanceCount:1];
-            modelDrawCalls_ += ranges.size();
-            return;
-          }
           if (world && indirectWorldInstances_)
           {
             // CPU and compute paths share the same argument layout. Never
@@ -3232,6 +3204,8 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
               modelLighting_.gridEnabled ? grid_.selectedCount() : uniform->punctualCount;
       };
       size_t                   usedInstances = instanceUsed_;
+      // Scalar draws still need the camera frustum when batches use compute.
+      const alloy3d::Frustum3D frustum(*camera);
       auto                    &visible = visibleInstances_;
       transparentParts_.clear();
       for (const auto &dmodel : drawModelList_)
