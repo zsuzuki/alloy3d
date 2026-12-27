@@ -40,7 +40,8 @@ struct Harness
   MTLClearColor                                clearColor = MTLClearColorMake(0, 0, 0, 0);
 
   Harness(id<MTLDevice> d, const char *shader, NSUInteger dimension = 256, NSUInteger samples = 1,
-          bool hdr = false, bool sceneEffects = false, NSUInteger height = 0)
+          bool hdr = false, bool sceneEffects = false, NSUInteger height = 0,
+          bool srgb = false)
       : device(d), size(dimension)
   {
     NSError *error = nil;
@@ -48,7 +49,7 @@ struct Harness
                              error:&error];
     Check(library != nil, "shader library missing");
     view                  = [[MTKView alloc] initWithFrame:NSMakeRect(0, 0, 256, 256) device:d];
-    view.colorPixelFormat = MTLPixelFormatBGRA8Unorm;
+    view.colorPixelFormat = srgb ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatBGRA8Unorm;
     view.depthStencilPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
     Check([d supportsTextureSampleCount:samples], "unsupported harness sample count");
     view.sampleCount = samples;

@@ -115,6 +115,12 @@ if(ALLOY3D_BUILD_MODEL_BENCH)
   target_include_directories(alloy3d_wall_bench PRIVATE functions/internal tests shaders)
   target_link_libraries(alloy3d_wall_bench PRIVATE Alloy3D::application)
   add_dependencies(alloy3d_wall_bench shaders)
+
+  # Optional external replay. No city assets or scripts in the default build.
+  add_executable(alloy3d_west_mall_bench EXCLUDE_FROM_ALL samples/west_mall/bench.mm)
+  target_include_directories(alloy3d_west_mall_bench PRIVATE functions/internal tests shaders)
+  target_link_libraries(alloy3d_west_mall_bench PRIVATE Alloy3D::application "-framework JavaScriptCore")
+  add_dependencies(alloy3d_west_mall_bench shaders)
 endif()
 
 if(ALLOY3D_BUILD_CONVERTER)
