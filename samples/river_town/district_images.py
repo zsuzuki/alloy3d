@@ -32,6 +32,8 @@ def select_frames(rows, *, include_late=False):
             moving = changed
         if late or not previous or row['building_levels'] != row['requested_levels']:
             keep[int(row['frame'])] = row
+        if row.get('area') == 'sweep' and previous and previous.get('area') == 'overview':
+            seen_cells.clear()
         if row.get('area') == 'sweep' and len(seen_cells) < 64 and (
                 not previous or previous['building_levels'] != row['building_levels']):
             active = active_cells(row['building_levels'])
@@ -119,7 +121,7 @@ def main():
     if args.variants:
         command.extend(('--variants', args.variants))
     if 'sweep' in run:
-        command.append('--sweep')
+        command.append('--double-sweep' if 'revisit' in run else '--sweep')
     args.out.mkdir(parents=True)
     # Complete one run before starting the other. Do not time either replay.
     shown = list(replay(command, args.out, frames, 'building_levels', reference=True))

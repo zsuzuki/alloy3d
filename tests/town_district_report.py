@@ -12,6 +12,7 @@ from unittest.mock import patch
 sys.path.insert(0, sys.argv[1])
 from district import (VISITS, largest_stage, load_summary, paced_checks, replay_order, stability_checks,
                       summarize, timeline_spans)
+from district_cache import report_passes, revisit_summary, workload
 from district_images import replay, select_frames
 from district_variants import (CASES, COMPONENTS, FOLDERS, MAPS, inventory, verify_matrix,
                                verify_pack)
@@ -64,6 +65,8 @@ def check_loads():
                                                     p99=5, maximum=5)
     assert report['non_distant_ms']['total'] == 10 and report['non_distant_cells'] == 3
     assert report['non_distant_types'] == 3 and report['shell_types'] == 2
+    budgeted = dict(raw, events=events, texture_cache_limit_bytes=64 << 20, created_textures=12)
+    assert load_summary(budgeted, True, profile)['created_textures'] == 12
     for pack in (None, dict(kind='textures', sets=2)):
         report = load_summary(dict(raw, events=events), True, pack)
         assert report['shell_types'] == 1 and report['non_distant_types'] == 2
@@ -77,6 +80,7 @@ def check_loads():
             continue
         raise AssertionError('accepted an incomplete preload')
     for broken in [dict(events=events, final_textures=1), dict(events=events, peak_textures=-1),
+                   dict(budgeted, created_textures=-1), dict(budgeted, texture_cache_limit_bytes=0),
                    dict(events=distant), dict(events=events[1:]+[distant[-1]]),
                    dict(events=events, start_ms=starts[::-1]), dict(events=events, start_ms=[]),
                    dict(events=events, descriptions_ms=-1),
@@ -87,6 +91,50 @@ def check_loads():
         except ValueError:
             continue
         raise AssertionError('accepted a corrupt load report')
+
+
+def check_cache():
+    local = [(0, 'far.glb', 1), (0, 'far.glb', 3)]
+    sweep = [(slot, 'shell.glb', 1) for slot in reversed(range(256))]
+    events = [(5, 'distant.glb', 1)] + local + sweep
+    starts = list(range(-1, len(events)-1))
+    plans = workload(events, starts, 2)
+    full = plans['full']
+    assert full['startup'] + full['local'] + full['sweep'] == [e[:2] for e in events]
+    assert full['sweep'] == full['loop64']
+    assert full['local'] == full['return_home'] == full['repeat_home']
+    raw = dict(start_ms=starts, events=events, created_textures=7, revisit_start_ms=2,
+               revisit_created_textures=4)
+    revisit = revisit_summary(raw)
+    assert revisit['created_textures'] == 4 and revisit['ms']['total'] == 256
+    for bad in (dict(raw, revisit_start_ms=3), dict(raw, revisit_created_textures=8)):
+        try:
+            revisit_summary(bad)
+        except ValueError:
+            continue
+        raise AssertionError('accepted an incomplete or inconsistent revisit')
+    for n in (8, 16, 32):
+        passes = plans[f'cells{n}']
+        assert passes['first'] == passes['repeat'] == full['sweep'][:4*n]
+    try:
+        workload(events[:-1], starts[:-1], 2)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('accepted a sweep missing a building')
+    passes = dict(revisit=full['return_home'])
+    measured = dict(ms=[5, 1], texture_cache_limit_bytes=64 << 20, created_textures=0,
+                    live_textures=2, live_texture_bytes=10, metal_bytes=50)
+    result = report_passes(passes, [measured], 64)['revisit']
+    assert result['ms']['total'] == 6 and result['ms']['median'] == 3 and result['ms']['p99'] == 5
+    for bad in [[], [dict(measured, ms=[5])], [dict(measured, texture_cache_limit_bytes=1)],
+                [dict(measured, ms=[float('nan'), 1])], [dict(measured, live_textures=-1)]]:
+        try:
+            report_passes(passes, bad, 64)
+        except ValueError:
+            continue
+        raise AssertionError('accepted invalid replay statistics')
+
 
 def check_variants():
     def write_cell(cell, kind):
@@ -172,6 +220,7 @@ def check_stability():
 check_comparisons()
 check_stability()
 check_loads()
+check_cache()
 check_variants()
 
 
@@ -342,6 +391,20 @@ def check_sweep():
     assert result['times']['sweep']['gpu_ms']['count'] == 64
     images = select_frames(dict(r, shop_doors='0') for r in [rows[-1]]+extra)
     assert len(images) == 66
+    again = [dict(r, frame=r['frame']+65, sample=r['sample']+65, visit='2') for r in extra]
+    twice = summarize(rows + extra + again, True, False)
+    assert twice['sweep'] == result['sweep']
+    assert twice['revisit'] == dict(cells=64, first_sample=extra[-1]['sample']+1, samples=65,
+                                    lag_frames=0)
+    images = select_frames(dict(r, shop_doors='0') for r in [rows[-1]]+extra+again)
+    assert len(images) == 130
+    for bad in (extra[:-1]+[dict(extra[-1], pending='1')]+again,
+                extra+[dict(again[0], building_levels='3'*384)]+again[1:]):
+        try:
+            summarize(rows + bad, True, False)
+        except ValueError:
+            continue
+        raise AssertionError('accepted an incomplete second sweep')
     for changes in (dict(building_levels='3'*384), dict(shop_lamps='1'*12), dict(area='street')):
         try:
             summarize(rows + extra[:2]+[dict(extra[2], **changes)]+extra[3:], True, False)

@@ -99,7 +99,9 @@ struct BuildingRun
   unsigned                    grid     = 0;
   bool                        district = false, allPlacements = false;
   bool                        timeline = false, occlusion = false;
-  bool                        sharePositions = false, sweep = false;
+  bool                        sharePositions = false;
+  unsigned                    sweeps = 0;
+  unsigned                    textureCacheMiB = 0;
   bool                        separate = false, pace = false;
   bool                        prioritize = false, adaptive = false;
   bool                        distanceLimit = false;
@@ -117,7 +119,7 @@ struct BuildingRun
   {
     return district ? river_town::DistrictOffset(cell, grid) : river_town::GridOffset(cell, grid);
   }
-  Path                        folder, reference, capture, variants, loadReport;
+  Path                        folder, reference, capture, variants, loadReport, replayLoads;
   std::map<std::string, Path> additions;
   int                         level     = -1;
   unsigned                    hz        = 0;
@@ -164,7 +166,9 @@ BuildingRun ParseBuilding(int argc, char **argv)
                 flag == "--lod-reference" || flag == "--capture" || flag == "--stream" ||
                 flag == "--pace" || flag == "--settle" || flag == "--all-placements" ||
                 flag == "--timeline" || flag == "--occlusion" || flag == "--share-positions" ||
-                flag == "--variants" || flag == "--load-report" || flag == "--sweep",
+                flag == "--variants" || flag == "--load-report" || flag == "--sweep" ||
+                flag == "--double-sweep" || flag == "--texture-cache-mib" ||
+                flag == "--replay-loads",
             "unexpected district option");
     if (flag == "--verify" && !run.verify)
       run.verify = true;
@@ -176,8 +180,18 @@ BuildingRun ParseBuilding(int argc, char **argv)
       run.sharePositions = true;
     else if (run.district && flag == "--timeline" && !run.timeline)
       run.timeline = true;
-    else if (run.district && flag == "--sweep" && !run.sweep)
-      run.sweep = true;
+    else if (run.district && !run.sweeps && (flag == "--sweep" || flag == "--double-sweep"))
+      run.sweeps = flag == "--sweep" ? 1 : 2;
+    else if (run.district && flag == "--texture-cache-mib" && !run.textureCacheMiB && i + 1 < argc)
+    {
+      run.textureCacheMiB = number(argv[++i]);
+      Check(run.textureCacheMiB > 0, "expected a positive texture cache budget in MiB");
+    }
+    else if (run.district && flag == "--replay-loads" && run.replayLoads.empty() && i + 1 < argc)
+    {
+      run.replayLoads = argv[++i];
+      Check(!run.replayLoads.empty(), "expected a load replay plan");
+    }
     else if (run.district && flag == "--variants" && run.variants.empty() && i + 1 < argc)
     {
       run.variants = argv[++i];
@@ -281,6 +295,11 @@ BuildingRun ParseBuilding(int argc, char **argv)
                          run.additions.contains("warehouse_01");
   if (run.district)
   {
+    Check(run.replayLoads.empty() ||
+              (!run.variants.empty() && !run.stream && !run.hz && !run.sweeps && !run.timeline &&
+               !run.verify && !run.redraw && !run.occlusion && !run.allPlacements &&
+               !run.sharePositions && run.loadReport.empty()),
+          "load replay requires --variants and excludes rendering options");
     run.hlod = run.separate = run.visit = run.loadStats = true;
     run.prioritize = run.adaptive = run.prefetch = run.compact = run.stream;
     run.distanceLimit = run.reference.empty();
@@ -1660,10 +1679,8 @@ void WriteLoads(const Path &path, const river_town::BuildingLoads &loads, size_t
     const auto offset = std::chrono::duration<double, std::milli>(e.start - routeStart).count();
     [starts addObject:@(offset)];
   }
-  NSArray *textures = loads.observed.allObjects;
-  size_t   live     = 0;
-  for (id<MTLTexture> texture in textures)
-    live += texture.allocatedSize;
+  const auto [liveCount, live] = loads.liveTextures();
+  const auto cache = alloy3d::metal::GetModelTextureCacheStats();
   auto report = @{
     @"events" : rows,
     @"start_ms" : starts,
@@ -1673,16 +1690,86 @@ void WriteLoads(const Path &path, const river_town::BuildingLoads &loads, size_t
     @"peak_texture_bytes" : @(loads.peakBytes),
     @"final_textures" : @(loads.count),
     @"final_texture_bytes" : @(loads.bytes),
-    @"live_textures" : @(textures.count),
+    @"texture_cache_limit_bytes" : @(cache.limitBytes),
+    @"created_textures" : @(cache.created - loads.initialCreated),
+    @"live_textures" : @(liveCount),
     @"live_texture_bytes" : @(live),
     @"metal_before_bytes" : @(initialMetal),
     @"metal_after_bytes" : @(finalMetal)
   };
-  auto data = [NSJSONSerialization dataWithJSONObject:report options:0 error:nil];
+  auto output = [NSMutableDictionary dictionaryWithDictionary:report];
+  if (loads.revisitStart != Clock::time_point{})
+  {
+    const auto dt = loads.revisitStart - routeStart;
+    output[@"revisit_start_ms"] = @(std::chrono::duration<double, std::milli>(dt).count());
+    output[@"revisit_created_textures"] = @(cache.created - loads.beforeRevisit);
+  }
+  auto data = [NSJSONSerialization dataWithJSONObject:output options:0 error:nil];
   Check([data writeToFile:[NSString stringWithUTF8String:path.c_str()]
                   options:NSDataWritingWithoutOverwriting
                     error:nil],
         "cannot write district load report");
+}
+
+// Isolate cache reuse from variable worker scheduling. Scenery remains resident
+// across passes. Release each building GLB before the next one, including any
+// autoreleased Metal objects. No active building keeps a texture alive.
+void ReplayLoads(Harness &h, const BuildingRun &run)
+{
+  auto       plan   = ReadObject(run.replayLoads);
+  auto       pack   = ReadObject(run.variants / "variants.json");
+  const auto sets   = Number(pack[@"sets"]);
+  NSArray   *passes = plan[@"passes"];
+  Check([passes isKindOfClass:[NSArray class]] && passes.count &&
+            [pack[@"id"] isEqual:plan[@"variant_id"]] && sets >= 2 && sets <= run.cells() &&
+            sets == std::floor(sets) && run.cells() % size_t(sets) == 0,
+        "invalid load replay or variant mismatch");
+  std::vector<Path> folders{run.folder};
+  for (const auto &[id, root] : run.additions)
+    folders.push_back(root);
+  river_town::BuildingLoads loads;
+  for (NSArray *reads in passes)
+    @autoreleasepool
+    {
+      Check([reads isKindOfClass:[NSArray class]] && reads.count, "empty load replay pass");
+      loads.events.clear();
+      const auto before = alloy3d::metal::GetModelTextureCacheStats();
+      for (NSArray *event in reads)
+        @autoreleasepool
+        {
+          Check([event isKindOfClass:[NSArray class]] && event.count == 2, "invalid load event");
+          const auto  slot  = Number(event[0]);
+          const auto  file  = river_town::Name(event[1]);
+          const auto &names = river_town::BuildingLod::files;
+          Check(slot >= 0 && slot < run.cells() * folders.size() && slot == std::floor(slot) &&
+                    std::ranges::find(names, file) != names.end(),
+                "invalid building component in load replay");
+          const auto  set   = size_t(slot) / folders.size() % size_t(sets);
+          const auto &base  = folders[size_t(slot) % folders.size()];
+          const auto  root  = set ? run.variants / std::to_string(set) / base.filename() : base;
+          const auto  start = Clock::now();
+          auto        model = h.Load(root / file);
+          loads.loaded(size_t(slot), file, start, model);
+          Check(!model.textureLoadFailed, "missing or invalid replay texture");
+          [model release];
+        }
+      const auto [count, bytes] = loads.liveTextures();
+      const auto after          = alloy3d::metal::GetModelTextureCacheStats();
+      auto       times          = [NSMutableArray arrayWithCapacity:loads.events.size()];
+      for (const auto &event : loads.events)
+        [times addObject:@(event.ms)];
+      auto result = @{
+        @"texture_cache_limit_bytes" : @(after.limitBytes),
+        @"created_textures" : @(after.created - before.created),
+        @"live_textures" : @(count),
+        @"live_texture_bytes" : @(bytes),
+        @"metal_bytes" : @(h.device.currentAllocatedSize),
+        @"ms" : times
+      };
+      auto data = [NSJSONSerialization dataWithJSONObject:result options:0 error:nil];
+      Check(data != nil, "could not serialize load replay");
+      std::cout.write(static_cast<const char *>(data.bytes), data.length) << '\n';
+    }
 }
 
 void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionary *town,
@@ -1796,7 +1883,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
                         Vector(f[@"target"]),
                         run.holdHalf ? duration * .5f : time});
     }
-  auto                   path = run.district ? DistrictWalk(duration, run.hz, run.grid, run.sweep)
+  auto                   path = run.district ? DistrictWalk(duration, run.hz, run.grid, run.sweeps)
                                 : tour       ? ShopWalk(duration, run.hz, allBuildings)
                                 : run.visit  ? VisitWalk(points, markers, duration, run.hz)
                                              : Resample(points, run.hz);
@@ -2069,6 +2156,14 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       auto      &s         = samples[slot];
       s.point              = reference.empty() ? point : reference[point].point;
       const auto &p        = path[s.point];
+      if (loads && p.area == VisitArea::Sweep && p.visit == 2 &&
+          loads->revisitStart == Clock::time_point{})
+      {
+        // The preceding overview drained the building stream. Do not touch
+        // the worker's event vector until it has been joined.
+        loads->revisitStart  = Clock::now();
+        loads->beforeRevisit = alloy3d::metal::GetModelTextureCacheStats().created;
+      }
       const auto &previous = samples[(i + 2) % 3];
       // For latency diagnostics only. No display sync or dropped samples.
       auto frameStart = lastCommit;
@@ -2650,6 +2745,8 @@ void ReplayEquipment(Harness &h, alloy3d::DirectionalShadow3D shadow, const Path
 
 void Run(id<MTLDevice> device, const char *shader, const Path &manifest, const Options &opt)
 {
+  if (opt.building.textureCacheMiB)
+    alloy3d::metal::SetModelTextureCacheLimit(size_t(opt.building.textureCacheMiB) << 20);
   NSDictionary *town  = ReadTown(manifest);
   NSDictionary *views = town[@"views"];
   const bool    district = opt.building.district;
@@ -2661,6 +2758,8 @@ void Run(id<MTLDevice> device, const char *shader, const Path &manifest, const O
   if (opt.building.grid)
     town = GridTown(town, opt.building);
   auto scene = LoadScene(h, town[@"placements"], manifest.parent_path(), opt);
+  if (!opt.building.replayLoads.empty())
+    return ReplayLoads(h, opt.building);
   if (opt.shadows || opt.replay || opt.equipment || !opt.building.folder.empty())
   {
     alloy3d::DirectionalShadow3D shadow;
@@ -2711,7 +2810,8 @@ int main(int argc, char **argv)
             "[--no-cull] [--frames N] [--capture new-directory] OR shaders town_a.json "
             "--cargo-replay OR shaders town.json --equipment-replay OR shaders town.json "
             "--district 2|4|8 [--all-placements | --occlusion] [--share-positions] "
-            "[--variants directory] [--load-report new-file] [--sweep] "
+            "[--variants directory] [--texture-cache-mib N] [--replay-loads plan.json] "
+            "[--load-report new-file] [--sweep | --double-sweep] "
             "[--stream [--pace | --settle]] "
             "[--hz N] [--verify] "
             "[--timeline] [--world-shadows] [--lod-reference file] [--capture new-directory] "

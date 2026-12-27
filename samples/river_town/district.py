@@ -135,6 +135,11 @@ def load_summary(raw, stream, variants=None):
             data['final_texture_bytes'] > data['peak_texture_bytes'] or
             (stream and (data['final_textures'] or data['final_texture_bytes']))):
         raise ValueError('invalid building texture accounting')
+    if 'texture_cache_limit_bytes' in raw or 'created_textures' in raw:
+        limit, created = raw.get('texture_cache_limit_bytes'), raw.get('created_textures')
+        if type(limit) is not int or limit <= 0 or type(created) is not int or created < 0:
+            raise ValueError('invalid texture cache statistics')
+        data.update(texture_cache_limit_bytes=limit, created_textures=created)
     for key in ('descriptions_ms', 'hlod_positions_ms'):
         if key in raw:
             ms = raw[key]
@@ -196,6 +201,12 @@ def active_cells(levels):
     return {i // 6 for i in range(0, len(levels), 6) if '3' not in levels[i:i+6]}
 
 
+def released(row, first, stream):
+    return (row['building_levels'] == '3'*384 and row['resident_bytes'] == first['resident_bytes']
+            and (not stream or (row['pending'] == row['resident'] == '0' and
+                                row['loaded'] == row['evicted'] == row['released'])))
+
+
 def summarize(rows, stream, paced):
     """Keep per-run tails. Never combine a paced interval with throughput samples."""
     areas = ('approach', 'entrance', 'exit')
@@ -222,7 +233,7 @@ def summarize(rows, stream, paced):
     shared_draws = []
     occlusion_peak = 0
     overviews = []
-    sweep_start, sweep_cells = None, set()
+    sweeps = []
     for i, r in enumerate(rows):
         if (int(r['frame']) != i or int(r['sample']) != point or r['pixel_hash'] or
                 r.get('failed', '0') != '0' or r['passage'] not in ('advance', 'wait') or
@@ -258,18 +269,18 @@ def summarize(rows, stream, paced):
                 shared_draws.append(count)
         area = r['area']
         if area == 'sweep':
-            if (len(overviews) != 4 or r['shop_lamps'] != '0'*12 or
-                    r['passage'] != 'advance'):
+            lap = len(overviews) - 4
+            if (lap not in (0, 1) or lap > len(sweeps) or (lap and r.get('visit') != '2') or
+                    r['shop_lamps'] != '0'*12 or r['passage'] != 'advance'):
                 raise ValueError('invalid district sweep')
-            if sweep_start is None:
-                if (prev['area'] != 'overview' or prev['resident_bytes'] != first['resident_bytes'] or
-                        prev['building_levels'] != '3'*384):
-                    raise ValueError('sweep started before the ordinary route ended')
-                sweep_start = point
-                samples['sweep'] = {}
+            if lap == len(sweeps):
+                if prev['area'] != 'overview' or not released(prev, first, stream):
+                    raise ValueError('sweep started before the previous route was released')
+                sweeps.append((point, set(), lag))
+                samples.setdefault('sweep', {})
             if r['building_levels'] != prev['building_levels']:
-                sweep_cells.update(active_cells(r['building_levels']))
-        elif sweep_start is not None and area != 'overview':
+                sweeps[lap][1].update(active_cells(r['building_levels']))
+        elif sweeps and area != 'overview':
             raise ValueError('ordinary visit after district sweep')
         if r['passage'] == 'advance':
             point += 1
@@ -364,7 +375,7 @@ def summarize(rows, stream, paced):
                     slowest['commit_interval_3_later_ms'] = float(r['commit_interval_ms'])
         prev = r
     expected = ['111111000000', '1'*12, '000000111111', '0'*12]
-    if sweep_start is not None:
+    for _, sweep_cells, _ in sweeps:
         expected.append('0'*12)
         if len(sweep_cells) != 64:
             raise ValueError(f'sweep displayed all six individual buildings in {len(sweep_cells)}/64 '
@@ -373,10 +384,7 @@ def summarize(rows, stream, paced):
             prev['passage'] != 'advance' or any(v != VISITS for v in passed.values()) or
             overviews != expected):
         raise ValueError('incomplete district route or insufficient samples')
-    if (prev['building_levels'] != '3'*384 or
-            prev['resident_bytes'] != first['resident_bytes'] or (stream and (
-                prev['pending'] != '0' or prev['resident'] != '0' or
-                prev['loaded'] != prev['evicted'] or prev['released'] != prev['evicted']))):
+    if not released(prev, first, stream):
         raise ValueError('district did not return to its initial state')
     stats = {g: {k: timings(v) for k, v in data.items()} for g, data in samples.items()}
     result = dict(frames=i+1, samples=point, visits=len(passed['exit']), waits=waits,
@@ -386,9 +394,12 @@ def summarize(rows, stream, paced):
                   first_frame_ms=float(first['first_frame_ms']),
                   initial_bytes=int(first['resident_bytes']), peak_bytes=peak,
                   peak_rss_bytes=int(prev['peak_rss_bytes']), times=stats)
-    if sweep_start is not None:
-        result['sweep'] = dict(first_sample=sweep_start, cells=len(sweep_cells),
-                               samples=point - sweep_start)
+    for index, (start, cells, initial_lag) in enumerate(sweeps):
+        end = sweeps[index+1][0] if index+1 < len(sweeps) else point
+        section = dict(first_sample=start, cells=len(cells), samples=end - start)
+        if index:
+            section['lag_frames'] = lag - initial_lag
+        result['revisit' if index else 'sweep'] = section
     if draws:
         result['median_draws'] = median(draws)
     if 'variant_id' in first:
@@ -520,6 +531,8 @@ def main():
                        help='baseline, buildings, textures, both and reverse (~102 min with --pace)')
     parser.add_argument('--profile-loads', action='store_true',
                         help='measure GLB reads and textures (automatic with variants or sweep)')
+    parser.add_argument('--texture-cache-mib', type=int,
+                        help='set the process-wide model texture cache cost limit in MiB')
     parser.add_argument('--sweep', action='store_true',
                         help='append a low flight across all 64 cells (361 additional seconds, '
                              'use --pace to allow time for streaming)')
@@ -532,6 +545,8 @@ def main():
     args = parser.parse_args()
     if args.hz is not None and not 3 <= args.hz <= 120:
         parser.error('--hz must be in 3..120')
+    if args.texture_cache_mib is not None and args.texture_cache_mib <= 0:
+        parser.error('--texture-cache-mib must be positive')
     if args.compare_variants and (args.compare_culling or args.compare_occlusion or
                                   args.compare_positions):
         parser.error('choose fixed rendering options for the district variant comparison')
@@ -549,11 +564,13 @@ def main():
         command.append('--pace')
     if args.sweep:
         command.append('--sweep')
+    if args.texture_cache_mib:
+        command.extend(('--texture-cache-mib', str(args.texture_cache_mib)))
     if timeline:
         command.append('--timeline')
     args.out.mkdir(parents=True)
     runs = {}
-    profile_loads = args.profile_loads or args.sweep or bool(profiles)
+    profile_loads = args.profile_loads or args.sweep or bool(profiles) or bool(args.texture_cache_mib)
     for i, (mode, options) in enumerate(order):
         path = args.out / f'{i+1}-{mode}.csv'
         stream = mode.endswith('stream')
@@ -583,6 +600,9 @@ def main():
             run['variants'] = profile
         if profile_loads:
             load = run['loading'] = load_summary(json.loads(log.read_text()), stream, profile)
+            if (args.texture_cache_mib and
+                    load.get('texture_cache_limit_bytes') != args.texture_cache_mib << 20):
+                raise ValueError('unexpected texture cache limit')
             if args.sweep and load['non_distant_cells'] != 64:
                 raise ValueError('sweep did not load all 64 cells')
             timing = load['non_distant_ms']

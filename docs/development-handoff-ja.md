@@ -6,6 +6,8 @@
 
 **読み込みとメモリ**　[初期化の重複を減らし](../samples/river_town/district-variants-ja.md#初期化の重複を減らす)、最多条件で187→108msに短縮した。前段の120Hz走行はこの修正前の結果。[全64街区を通る1走](../samples/river_town/district-variants-ja.md#全域を移動したときの読み込みとメモリ)では外観256種類すべてを読み込み、建物の最大参照量86.55MB、プロセスの最大RSSは550.96MB。別の診断で同じ順に読み込むと、建物の解放後も画像316枚を共有キャッシュが保持し、残り4枚は地形や小物と共用していた。
 
+**容量の選び方**　[画像キャッシュの実測表と再現手順](../samples/river_town/district-cache-ja.md)を参照。今回の画像で16街区程度を繰り返すなら、まずサンプルで `--texture-cache-mib 128` を試す。全64街区を繰り返すなら既定の512MiBを維持する。描画中の最大RSSと、固定順で読み直す時間は `district_cache.py` で分けて測れる。
+
 **再開時**　[HLODとHi-Zの関係](large-scene-plan-ja.md#hlodとhi-zの位置づけ)と[検証の区切り](large-scene-plan-ja.md#検証の区切り)を参照。並行作業中でも、制作側の確定版をコピーし、比較用の入力を[別の出力先に用意](../samples/river_town/district-variants-ja.md#入力を用意する)できる。通常経路は `python3 -B samples/river_town/district.py "$b" "$t" "$out/combined" --pace --occlusion --share-positions --variants "$out/packs/both"` で約13分。街全体の読み込みと解放を見る場合は[全64街区を通過](../samples/river_town/district-variants-ja.md#全64街区を通過する)する。合格するまで同じ走行を繰り返さない。
 
 ## 最初の10分

@@ -27,8 +27,23 @@ struct BuildingLoads
   };
   std::vector<Event> events;
   NSHashTable       *observed = [NSHashTable weakObjectsHashTable];
+  size_t             initialCreated = alloy3d::metal::GetModelTextureCacheStats().created;
+  Clock::time_point  revisitStart{};
+  size_t             beforeRevisit = 0;
   double             descriptionsMs = 0, blockPositionsMs = 0;
   size_t             count = 0, bytes = 0, peakCount = 0, peakBytes = 0;
+
+  std::pair<size_t, size_t> liveTextures() const
+  {
+    @autoreleasepool
+    {
+      NSArray *textures = observed.allObjects;
+      size_t   total    = 0;
+      for (id<MTLTexture> texture in textures)
+        total += texture.allocatedSize;
+      return {textures.count, total};
+    }
+  }
 
   void loaded(size_t slot, std::string_view file, Clock::time_point start, MetalModel *model)
   {

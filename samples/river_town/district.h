@@ -33,7 +33,7 @@ inline simd_float3 DistrictOffset(size_t cell, unsigned side)
 // A1, B1, A2, B2. Use the same visit markers as the single block. Connecting
 // camera flights lift clear of the trees and pass outside the 110 m LOD band.
 inline std::vector<WalkPoint> DistrictWalk(float duration, unsigned hz, unsigned side,
-                                           bool sweep = false)
+                                           unsigned sweeps = 0)
 {
   const auto             visits = ShopWalk(duration, hz, true, true);
   std::vector<WalkPoint> path;
@@ -92,20 +92,21 @@ inline std::vector<WalkPoint> DistrictWalk(float duration, unsigned hz, unsigned
                                  { return p.visit == lap && p.area == VisitArea::Bank; })
                 ->time;
   }
-  if (sweep)
+  for (unsigned pass = 0; pass < sweeps; ++pass)
   {
     // Leave all 24 visits and their checkpoints intact. Pass over the cluster
     // of six shops in each tile, travelling 125 m in 5 seconds between them.
     // The camera never operates a door or changes a lamp on this leg.
+    const unsigned lap = sweeps == 1 ? 0 : pass + 1;
     for (unsigned row = 0; row < side; ++row)
       for (unsigned column = 0; column < side; ++column)
       {
         const float       x = float(row % 2 ? side - 1 - column : column) - float(side / 2);
         const float       z = float(side / 2) - 1 - float(row);
         const simd_float3 to{DistrictPitch * x + 11, 24, DistrictPitch * z};
-        fly(to, to + simd_float3{9, -22, -6}, row || column ? 5.f : 16.f, 0, 0, VisitArea::Sweep);
+        fly(to, to + simd_float3{9, -22, -6}, row || column ? 5.f : 16.f, 0, lap, VisitArea::Sweep);
       }
-    fly(eye, target, 30, 0, 0, VisitArea::Sweep);
+    fly(eye, target, 30, 0, lap, VisitArea::Sweep);
     path.back().area = VisitArea::Overview;
   }
   return path;

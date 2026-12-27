@@ -51,6 +51,7 @@ struct TextureLoad {
 struct TextureCache {
   std::mutex mutex;
   NSCache<NSData *, id<MTLTexture>> *textures = [[NSCache alloc] init];
+  size_t created = 0;
   // Weak references find textures still owned by live models after NSCache eviction.
   NSMapTable<NSData *, id<MTLTexture>> *liveTextures = [[NSMapTable alloc]
       initWithKeyOptions:NSPointerFunctionsStrongMemory
@@ -654,6 +655,7 @@ id<MTLTexture> LoadImage(const cgltf_image *image, id<MTLDevice> device, bool sr
       }
       [cache.liveTextures setObject:tex forKey:key];
       [cache.textures setObject:tex forKey:key cost:tex.allocatedSize];
+      ++cache.created;
     }
     cache.loading.erase(loadingKey);
   }
@@ -1169,6 +1171,20 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
   }
 }
 } // namespace
+
+void alloy3d::metal::SetModelTextureCacheLimit(size_t bytes)
+{
+  auto &cache = SharedTextureCache();
+  std::lock_guard lock(cache.mutex);
+  cache.textures.totalCostLimit = bytes;
+}
+
+alloy3d::metal::ModelTextureCacheStats alloy3d::metal::GetModelTextureCacheStats()
+{
+  auto &cache = SharedTextureCache();
+  std::lock_guard lock(cache.mutex);
+  return {cache.textures.totalCostLimit, cache.created};
+}
 
 @interface ModelPart ()
 - (void)configureMorph:(std::shared_ptr<const MorphTargets>)targets offset:(size_t)offset;

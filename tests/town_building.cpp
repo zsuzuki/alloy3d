@@ -700,8 +700,10 @@ void CheckDistrict()
           "district did not return to its initial state");
     if (!hz)
       continue;
-    const auto extended = DistrictWalk(.9f, hz, 8, true);
+    const auto extended = DistrictWalk(.9f, hz, 8, 1);
     Check(extended.size() == path.size() + 361 * hz, "wrong district sweep duration");
+    const auto twice = DistrictWalk(.9f, hz, 8, 2);
+    Check(twice.size() == extended.size() + 361 * hz, "wrong district revisit duration");
     for (size_t i = 0; i < path.size(); ++i)
       Check(path[i].time == extended[i].time && path[i].area == extended[i].area &&
                 simd_equal(path[i].eye, extended[i].eye) &&
@@ -710,6 +712,11 @@ void CheckDistrict()
     for (size_t i = path.size(); i < extended.size(); ++i)
     {
       const auto &p = extended[i];
+      const auto &q = twice[i + 361 * hz];
+      Check(twice[i].visit == 1 && q.visit == 2 && q.area == p.area &&
+                q.time > twice[i + 361 * hz - 1].time && simd_equal(p.eye, q.eye) &&
+                simd_equal(p.target, q.target),
+            "district revisit changed the camera route");
       Check(p.time > extended[i - 1].time && p.doorTime < 0 &&
                 p.area == (i + 1 == extended.size() ? VisitArea::Overview : VisitArea::Sweep) &&
                 simd_length_squared(simd_cross(p.target - p.eye, simd_float3{0, 1, 0})) > 1e-8f,

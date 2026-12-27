@@ -161,6 +161,8 @@ def check_streamed(side, work, missing=None, data=root, optimized=False):
     rows = replay(side, '--stream', *flags, data=data)
     if optimized:
         usage = json.loads(report.read_text())
+        assert usage['texture_cache_limit_bytes'] == 512 << 20
+        assert usage['created_textures'] >= 1
         assert 0 < usage['descriptions_ms'] < float(rows[0]['init_ms'])
         assert 0 < usage['hlod_positions_ms'] < float(rows[0]['init_ms'])
         assert len(usage['start_ms']) == len(usage['events'])
@@ -224,10 +226,15 @@ with tempfile.TemporaryDirectory() as temp:
         shutil.copytree(root / name, cell / name)
     (pack / 'variants.json').write_text(json.dumps(dict(version=1, kind='both', sets=2, id='b'*64)))
     report = work / 'preload.loads.json'
-    variant = replay(2, '--variants', pack, '--load-report', report, *flags[:-2])
+    variant = replay(2, '--variants', pack, '--load-report', report, '--texture-cache-mib', '1',
+                     *flags[:-2])
     compare(variant, flight)
     assert all(r['variant_id'] == 'b'*64 for r in variant)
     usage = json.loads(report.read_text())
+    assert usage['texture_cache_limit_bytes'] == 1 << 20
+    # Four images are already owned by the static scenery. Even a budget
+    # smaller than one image must not duplicate a live texture on preload.
+    assert usage['created_textures'] == 1
     assert 0 < usage['descriptions_ms'] < float(variant[0]['init_ms'])
     assert usage['hlod_positions_ms'] == 0
     assert max(usage['start_ms']) < 0
@@ -239,6 +246,33 @@ with tempfile.TemporaryDirectory() as temp:
                               capture_output=True, text=True)
     assert conflict.returncode == 1 and 'new district load report' in conflict.stderr
     assert report.read_bytes() == original
+    double = work / 'double.loads.json'
+    twice = replay(2, '--stream', '--double-sweep', '--load-report', double)
+    usage = json.loads(double.read_text())
+    assert 0 < usage['revisit_start_ms'] < usage['start_ms'][-1]
+    assert 0 <= usage['revisit_created_textures'] <= usage['created_textures']
+    assert {r['visit'] for r in twice if r['area'] == 'sweep'} == {'1', '2'}
+    assert all(r['pending'] == r['resident'] == '0' and r['loaded'] == r['released']
+               for r in twice if r['area'] == 'overview' and r['passage'] == 'advance'
+               and r['shop_lamps'] == '0'*12)
+    plan = work / 'plan.json'
+    reads = [[slot, 'shell.glb'] for slot in (0, 4, 8, 12)]
+    plan.write_text(json.dumps(dict(variant_id='b'*64, passes=[reads, reads])))
+    command = [exe, shaders, manifest, '--district', '2', '--variants', pack, '--replay-loads', plan]
+    recorded = subprocess.run(command + ['--texture-cache-mib', '64'], capture_output=True,
+                              text=True, check=True)
+    first, second = map(json.loads, recorded.stdout.splitlines())
+    for batch in (first, second):
+        assert batch['texture_cache_limit_bytes'] == 64 << 20
+        assert len(batch['ms']) == 4 and all(t > 0 for t in batch['ms'])
+        assert batch['live_textures'] > 0 and batch['live_texture_bytes'] > 0
+    for args in (['--stream'], ['--texture-cache-mib', '0'], ['--texture-cache-mib', '-1']):
+        assert subprocess.run(command + args, capture_output=True).returncode == 1
+    for bad in (dict(variant_id='a'*64, passes=[reads]),
+                dict(variant_id='b'*64, passes=[[[16, 'far.glb']]]),
+                dict(variant_id='b'*64, passes=[[[0, '../shell.glb']]])):
+        plan.write_text(json.dumps(bad))
+        assert subprocess.run(command, capture_output=True).returncode == 1
     # Sharing validated JSON must not share preloaded GLBs across cells.
     # Subtract the block mesh, which grows even with shared source geometry.
     def individual_bytes(row):
