@@ -1,8 +1,8 @@
 #!/bin/bash
 # Compile against the local Release build and a read-only snapshot of quarter/.
 set -eu
-if [ "$#" != 3 ] && [ "$#" != 5 ]; then
-    echo "usage: bash build.sh release quarter-snapshot bin-dir [grove-dir new.app]" >&2
+if [ "$#" != 3 ] && [ "$#" != 5 ] && ! { [ "$#" = 6 ] && [ "$6" = --split ]; }; then
+    echo "usage: bash build.sh release quarter-snapshot bin-dir [grove-dir new.app [--split]]" >&2
     exit 2
 fi
 lib=$1
@@ -22,7 +22,7 @@ sed -n '/^struct View {/,/^static constexpr View views\[\]/p; /^static constexpr
 compile "$here/bench.mm" -o "$out/bench"
 compile "$quarter/visit.cpp" -o "$out/visit"
 
-if [ "$#" = 5 ]; then
+if [ "$#" -ge 5 ]; then
     # Keep movement, collision, lighting and controls in sync with the original viewer.
     pack=$4
     app=$5/Contents
@@ -34,11 +34,22 @@ if [ "$#" = 5 ]; then
         suffix='.forks'
         label='小枝5本＋間引き'
     fi
-    python3 - "$quarter/town.mm" "$out/walk.mm" "$label" <<'PY'
+    if [ "$#" = 6 ]; then
+        if [ "$name" != CrescentForks ]; then
+            echo "--split requires the GRV2 five-shoot pack" >&2
+            exit 2
+        fi
+        name=CrescentSplit
+        suffix='.forks.split'
+        label='小枝5本＋LOD分離'
+    fi
+    python3 - "$quarter/town.mm" "$out/walk.mm" "$label" "$name" <<'PY'
 from pathlib import Path
 import sys
 
 text = Path(sys.argv[1]).read_text()
+split = sys.argv[4] == 'CrescentSplit'
+groups = ', replay.separate' if split else ''
 hooks = {
     '三日月橋の街区': '三日月橋の街区  ·  ' + sys.argv[3],
     'ApplicationContext::ModelPtr model;': '''ApplicationContext::ModelPtr model;
@@ -50,11 +61,21 @@ hooks = {
                 if (!part || !part->IsLoaded() || part->TextureLoadFailed())
                     throw std::runtime_error("Cannot load " + p.string());
                 return part;
-            });
+            }''' + groups + ''');
         ctx.SetDirectionalLight3D(day.sun);''',
     'ctx.DrawModel3D(model, Zero, Zero, One);': '''ctx.DrawModel3D(model, Zero, Zero, One);
         grove.draw(ctx, camera);''',
 }
+if split:
+    text = '#include "replay.h"\n' + text
+    hooks.update({
+        'std::unique_ptr<Streets> streets;': '''std::unique_ptr<Streets> streets;
+    foliage::Replay replay;''',
+        'input(dt);': 'if (!replay.active) input(dt);',
+        'auto &camera = ctx.GetCamera();': '''if (replay.active)
+            replay.update(*streets, eye, look, elapsed);
+        auto &camera = ctx.GetCamera();''',
+    })
 for key, hook in hooks.items():
     if text.count(key) != 1:
         raise ValueError(f'quarter/town.mm changed at {key}')

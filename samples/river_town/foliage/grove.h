@@ -17,7 +17,7 @@ using Path = std::filesystem::path;
 struct Stats
 {
   std::array<int, 4> trees{};
-  int                instances = 0;
+  int                instances = 0, fading = 0;
 };
 
 // The walk-through and the offscreen replay share the same placements and draw sequence.
@@ -38,10 +38,11 @@ template <class Model> class Grove
   std::vector<Model>                      branches;
   Model                                   crown;
   std::vector<Tree>                       trees;
-  std::vector<std::vector<ModelInstance>> batches;
+  std::vector<std::vector<ModelInstance>> batches, transitions;
 
 public:
-  template <class Loader> unsigned load(const Path &root, Loader loadModel)
+  template <class Loader>
+  unsigned load(const Path &root, Loader loadModel, bool separateTransitions = false)
   {
     std::ifstream in(root / "trees.bin", std::ios::binary);
     in.exceptions(std::ios::badbit | std::ios::failbit);
@@ -56,6 +57,8 @@ public:
     for (unsigned i = 0; i < header[1]; ++i)
       branches.push_back(load("branch", i));
     batches.resize(branches.size());
+    if (separateTransitions)
+      transitions.resize(branches.size());
     crown = loadModel(root / "crown.glb");
     for (unsigned i = 0; i < header[2]; ++i)
     {
@@ -97,6 +100,8 @@ public:
     ctx.SetModelVisibility3D({true, false});
     for (auto &batch : batches)
       batch.clear();
+    for (auto &batch : transitions)
+      batch.clear();
     const float row = 1.f / trees.size();
     for (size_t i = 0; i < trees.size(); ++i)
     {
@@ -119,9 +124,13 @@ public:
         ++stats.trees[level];
         if (level == 0)
         {
+          // One partial instance disables the solid shader for its entire batch.
+          const bool fading = interval.x > 0 || interval.y < 1;
+          stats.fading += int(fading);
+          auto &group = fading && !transitions.empty() ? transitions : batches;
           for (auto &s : t.placements)
           {
-            auto &p    = batches[s.type].emplace_back(s.placement);
+            auto &p    = group[s.type].emplace_back(s.placement);
             p.coverage = interval;
             ++stats.instances;
           }
@@ -145,9 +154,14 @@ public:
         submit(lod.farLevel, simd_float2{split, 1});
     }
     ctx.SetModelCoverage3D({0, 1});
-    for (size_t i = 0; i < batches.size(); ++i)
-      if (!batches[i].empty())
-        ctx.DrawModelInstances3D(branches[i], batches[i]);
+    auto submitBatches = [&](const auto &group)
+    {
+      for (size_t i = 0; i < group.size(); ++i)
+        if (!group[i].empty())
+          ctx.DrawModelInstances3D(branches[i], group[i]);
+    };
+    submitBatches(batches);
+    submitBatches(transitions);
     ctx.SetModelVisibility3D({});
     return stats;
   }

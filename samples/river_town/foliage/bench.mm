@@ -2,7 +2,7 @@
 #include "render_harness.h"
 #include "grove.h"
 #include "daylight.h"
-#include "walk.h"
+#include "route.h"
 #include "cameras.h"
 #include <sys/event.h>
 #include <sys/resource.h>
@@ -55,7 +55,7 @@ struct Segment
   const char *name;
   View        start, end;
 };
-constexpr int warmup = 60, duration = 240;
+constexpr int warmup = Route::warmup, duration = 240;
 const Segment path[] = {{"distant", distant, view("quarter")},
                         {"overview", view("quarter"), view("aerial")},
                         {"bridge", {"start", {0, 1.64, 29.2}, {0, 3.2, 0}}, view("bridge")},
@@ -106,12 +106,14 @@ void run(id<MTLDevice> d, const char *shader, const Path &root, const std::strin
          const std::string &mode, const Path &out)
 {
   bool test = variant != "natural", closePass = mode == "close" || mode == "close-pace";
-  bool capture = mode == "check", paced = mode == "pace" || mode == "close-pace",
-       sweep = mode == "sweep" || mode == "close-sweep";
-  Check(capture || paced || sweep || closePass || mode == "fast", "invalid replay mode");
+  bool walk    = mode == "walk" || mode == "walk-pace" || mode == "walk-check";
+  bool capture = mode == "check" || mode == "walk-check",
+       paced   = mode == "pace" || mode == "close-pace" || mode == "walk-pace",
+       sweep   = mode == "sweep" || mode == "close-sweep";
+  Check(capture || paced || sweep || closePass || walk || mode == "fast", "invalid replay mode");
   Check(std::filesystem::create_directory(out), "choose a new output directory");
   town::Daylight      day;
-  int                 width = sweep ? 960 : capture ? 1600 : 2560;
+  int                 width = sweep ? 960 : capture && !walk ? 1600 : 2560;
   Harness             h(d, shader, width, 2, true, false, width * 5 / 8, true);
   Context             ctx{h.draw};
   Grove<MetalModel *> grove;
@@ -130,7 +132,8 @@ void run(id<MTLDevice> d, const char *shader, const Path &root, const std::strin
   t                       = Clock::now();
   auto base               = load(root / "quarter.glb");
   if (test)
-    Check(grove.load(root, load) == (variant == "forks" ? 54u : 270u), "wrong vegetation pack");
+    Check(grove.load(root, load, variant == "split") == (variant == "grove" ? 270u : 54u),
+          "wrong vegetation pack");
   double                     loadMs = elapsed(t);
   std::unordered_set<void *> seen;
   size_t                     bytes = 0;
@@ -151,7 +154,12 @@ void run(id<MTLDevice> d, const char *shader, const Path &root, const std::strin
   [h.draw setFrustumCulling:true];
   [h.draw setShadowCulling:true];
   std::vector<View> shots;
-  if (mode == "close-sweep")
+  Route             route;
+  constexpr int     sampleStride = 60;
+  static_assert(Route::duration() % sampleStride == 0);
+  if (walk)
+    shots.resize(capture ? route.duration() / sampleStride : warmup + route.duration());
+  else if (mode == "close-sweep")
   {
     // Show the outbound half of both measured near passes in five seconds.
     for (int site = 0; site < 2; ++site)
@@ -222,12 +230,12 @@ void run(id<MTLDevice> d, const char *shader, const Path &root, const std::strin
       auto pixels = h.Read(i % 3);
       Check(std::any_of(pixels.begin(), pixels.end(), [&](auto p) { return p != pixels.front(); }),
             "flat capture");
-      if (i == n - 1)
+      if (!walk && i == n - 1)
       {
         Check(pixels == repeat, "canopy changed on revisit");
         return;
       }
-      if (!strcmp(shots[i].name, "canopy"))
+      if (!walk && !strcmp(shots[i].name, "canopy"))
         repeat = pixels;
       files[i] = std::string(shots[i].name) + "-" + [NSUUID UUID].UUIDString.UTF8String + ".bgra";
       std::ofstream image(out / files[i], std::ios::binary);
@@ -244,7 +252,7 @@ void run(id<MTLDevice> d, const char *shader, const Path &root, const std::strin
       if (i >= 3)
         finish(i - 3);
       auto &f = frames[i];
-      auto  v = shots[i];
+      auto &v = shots[i];
       f.start = paced ? origin + i * 1000. / 120 : host();
       if (paced)
       {
@@ -265,12 +273,22 @@ void run(id<MTLDevice> d, const char *shader, const Path &root, const std::strin
         f.wake = host() - f.start;
       }
       auto begin = Clock::now();
-      int  slot  = i % 3;
+      if (walk)
+      {
+        int steps = capture ? sampleStride : int(i >= warmup);
+        for (int j = 0; j < steps; ++j)
+          route.step(streets);
+        v = {route.area, route.eye, route.look};
+      }
+      int slot = i % 3;
       h.Begin(slot);
       CameraData camera;
       camera.buildPerspective(v.fov, 1.6f, .044f, 180);
       camera.buildModelView(v.eye, v.look, {0, 1, 0});
-      day.river.time = capture ? .5f : i / (sweep ? 48.f : 120.f);
+      day.river.time =
+          walk      ? (capture ? (i + 1) * sampleStride : std::max(0, i - warmup + 1)) / 120.f
+          : capture ? .5f
+                    : i / (sweep ? 48.f : 120.f);
       [h.draw setFog:day.haze(v.eye.y)];
       [h.draw setPlanarReflection:day.river];
       ctx.SetModelVisibility3D(day.visibility);
@@ -300,8 +318,8 @@ void run(id<MTLDevice> d, const char *shader, const Path &root, const std::strin
   getrusage(RUSAGE_SELF, &usage);
   std::ofstream csv(out / "frames.csv");
   csv << "frame,area,cpu,encode,gpu,interval,latency,wake,draws,shadows,cached,lights,near,mid,far,"
-         "billboard,instances,file\n";
-  for (int i = capture || sweep ? 0 : warmup; i < n - int(capture); ++i)
+         "billboard,instances,fading,file\n";
+  for (int i = capture || sweep ? 0 : warmup; i < n - int(capture && !walk); ++i)
   {
     const auto &s = frames[i];
     csv << i << ',' << shots[i].name << ',' << s.cpu << ',' << s.encode << ',' << s.gpu << ','
@@ -309,7 +327,7 @@ void run(id<MTLDevice> d, const char *shader, const Path &root, const std::strin
         << s.cached << ',' << s.used;
     for (int count : s.trees.trees)
       csv << ',' << count;
-    csv << ',' << s.trees.instances << ',' << files[i] << '\n';
+    csv << ',' << s.trees.instances << ',' << s.trees.fading << ',' << files[i] << '\n';
   }
   std::ofstream info(out / "run.csv");
   info << "device,mode,variant,collision_ms,load_ms,bytes,rss\n"
@@ -331,8 +349,9 @@ int main(int argc, char **argv)
       return 77;
     try
     {
-      Check(!strcmp(argv[3], "grove") || !strcmp(argv[3], "natural") || !strcmp(argv[3], "forks"),
-            "specify forks, grove or natural");
+      Check(!strcmp(argv[3], "grove") || !strcmp(argv[3], "natural") || !strcmp(argv[3], "forks") ||
+                !strcmp(argv[3], "split"),
+            "specify split, forks, grove or natural");
       run(d, argv[1], argv[2], argv[3], argv[4], argv[5]);
     }
     catch (const std::exception &e)
