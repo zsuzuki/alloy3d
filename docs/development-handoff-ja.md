@@ -4,6 +4,8 @@
 
 **120fpsの判定**　CPU版Hi-Zと頂点共有を併用した[従来の順逆比較](../samples/river_town/gpu-wait-ja.md#全経路の3条件を順逆で比較)では合格したが、[外観とテクスチャの4条件を比べた8走](../samples/river_town/district-variants-ja.md#通常経路の120hz走行)では基準を含めて未達。外観256種類・画像320枚では全体p99が5.149 / 5.295ms、8.33ms以内が99.886 / 99.888%。連続超過と16.67ms超過が残った。計192回の入退場で待ちはなく、超過とLODの遅れを含む1,711視点の画像も一致した。オフスクリーンの結果で、実表示の120fpsは未確認。既定の描画は変えていない。
 
+**読み込みとメモリ**　[初期化の重複を減らし](../samples/river_town/district-variants-ja.md#初期化の重複を減らす)、最多条件で187→108msに短縮した。前段の120Hz走行はこの修正前の結果。[全64街区を通る1走](../samples/river_town/district-variants-ja.md#全域を移動したときの読み込みとメモリ)では外観256種類すべてを読み込み、建物の最大参照量86.55MB、プロセスの最大RSSは550.96MB。別の診断で同じ順に読み込むと、建物の解放後も画像316枚を共有キャッシュが保持し、残り4枚は地形や小物と共用していた。
+
 **再開時**　[HLODとHi-Zの関係](large-scene-plan-ja.md#hlodとhi-zの位置づけ)と[検証の区切り](large-scene-plan-ja.md#検証の区切り)を参照。並行作業中でも、制作側の確定版をコピーし、比較用の入力を[別の出力先に用意](../samples/river_town/district-variants-ja.md#入力を用意する)できる。通常経路は `python3 -B samples/river_town/district.py "$b" "$t" "$out/combined" --pace --occlusion --share-positions --variants "$out/packs/both"` で約13分。街全体の読み込みと解放を見る場合は[全64街区を通過](../samples/river_town/district-variants-ja.md#全64街区を通過する)する。合格するまで同じ走行を繰り返さない。
 
 ## 最初の10分

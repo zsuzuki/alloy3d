@@ -593,7 +593,10 @@ struct BuildingAsset
     bool matched = false;
     for (NSDictionary *p in items)
       if ([p[@"id"] isEqual:spec[@"placement"]] && [p[@"asset"] isEqual:spec[@"asset"]])
+      {
         matched = true;
+        break;
+      }
     Check(matched, "missing representative building placement");
     equipmentFile = river_town::Name(spec[@"equipment_file"]);
     std::set<std::string>                files;
@@ -1042,18 +1045,21 @@ struct DistrictOcclusion
 
 // Prepare only fixed scenery and permanent block models. No work on the
 // streaming thread and no references to the dynamic building components.
-size_t PreparePositions(std::span<const Placement> scene, bool blocks)
+size_t PreparePositions(std::span<const Placement> scene, size_t repeat = 0)
 {
   std::set<MetalModel *> unique;
   std::set<void *>       buffers;
   size_t                 bytes = 0;
-  for (const auto &p : scene)
+  for (size_t cell = 0; cell < scene.size(); ++cell)
   {
-    auto model = p.model.get();
+    auto model = scene[cell].model.get();
     if (!model || !unique.insert(model).second || [model animationCount])
       continue;
     auto parts = model.parts;
-    auto other = blocks && &p != scene.data() ? scene.front().model.get().parts : nil;
+    // Try the first occurrence of this geometry set, falling back to cell
+    // zero on the first pass. Each part still checks every remapped position.
+    const auto candidate = repeat && cell >= repeat ? cell % repeat : 0;
+    auto       other     = repeat && cell ? scene[candidate].model.get().parts : nil;
     for (size_t i = 0; i < parts.count; ++i)
     {
       auto part = parts[i];
@@ -1256,14 +1262,14 @@ struct BuildingBlock
     if (run.hlod)
       @autoreleasepool
       {
-        prepareBlocks(items, resident, run, loads);
+        prepareBlocks(items, resident, run, loads, varyGeometry ? variants : 1);
         Check(run.distant == DistantEquipment::Live || !hlods.empty(),
               "distant experiment requires compatible HLOD");
       }
   }
 
   void prepareBlocks(NSArray *items, std::set<void *> &resident, const BuildingRun &run,
-                     river_town::BuildingLoads *loads)
+                     river_town::BuildingLoads *loads, size_t geometrySets)
   {
     if (buildings.size() != cellSize * run.cells())
       return;
@@ -1332,7 +1338,7 @@ struct BuildingBlock
     if (run.sharePositions)
     {
       const auto started = loads ? Clock::now() : Clock::time_point{};
-      blockPositionBytes = PreparePositions(hlods, true);
+      blockPositionBytes = PreparePositions(hlods, geometrySets);
       if (loads)
         loads->blockPositionsMs =
             std::chrono::duration<double, std::milli>(Clock::now() - started).count();
@@ -1695,7 +1701,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
   const auto                           begin   = Clock::now();
   if (run.sharePositions)
     Check([h.draw setSharedPositionLibrary:h.library], "shared position pipeline unavailable");
-  const size_t sceneryPositionBytes = run.sharePositions ? PreparePositions(base, false) : 0;
+  const size_t  sceneryPositionBytes = run.sharePositions ? PreparePositions(base) : 0;
   BuildingBlock block(h, town, base, run, state, loads ? &*loads : nullptr);
   if (run.district && !run.allPlacements)
     block.scenery.prepare(base, shadow);

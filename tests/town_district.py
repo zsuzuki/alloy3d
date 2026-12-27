@@ -205,7 +205,8 @@ with tempfile.TemporaryDirectory() as temp:
     # complete 120 Hz route. No door actions occur between these flight samples.
     trace = work / 'flight.txt'
     pictures = work / 'flight'
-    trace.write_text(''.join(f"{i} {'3'*24}\n" for i in (0, 120)))
+    poses = ''.join(f"{i} {'3'*24}\n" for i in (0, 120))
+    trace.write_text(poses)
     flags = ['--world-shadows', '--hz', '120', '--lod-reference', trace, '--capture', pictures]
     flight = replay(2, *flags)
     assert [r['time_s'] for r in flight] == ['0', '1']
@@ -218,8 +219,9 @@ with tempfile.TemporaryDirectory() as temp:
     # pack dispatch without an optional producer or new images. Content
     # validation, including distinct counts, belongs to the Python preflight.
     pack = work / 'variants'
-    pack.mkdir()
-    (pack / '1').symlink_to(root.resolve(), target_is_directory=True)
+    cell = pack / '1'
+    for name in ('assets', 'building-distant', *folders):
+        shutil.copytree(root / name, cell / name)
     (pack / 'variants.json').write_text(json.dumps(dict(version=1, kind='both', sets=2, id='b'*64)))
     report = work / 'preload.loads.json'
     variant = replay(2, '--variants', pack, '--load-report', report, *flags[:-2])
@@ -253,10 +255,26 @@ with tempfile.TemporaryDirectory() as temp:
     assert not flags[-1].exists()
     check_streamed(8, work)
     check_streamed(8, work, optimized=True)
-    for name in ('assets', 'building-distant', *folders):
-        shutil.copytree(root / name, work / name)
     for missing in ('interior', 'equipment', 'far'):
-        part = work / 'building-lod-shop_house_03' / f'{missing}.glb'
+        part = cell / 'building-lod-shop_house_03' / f'{missing}.glb'
         part.unlink()
-        check_streamed(2, work, missing, work)
+        check_streamed(2, work, missing, cell)
         shutil.copyfile(root / 'building-lod-shop_house_03' / part.name, part)
+
+    # Rotate one triangle's corner order in the temporary copy. This preserves
+    # the face but requires a different remap in cells 1 and 3 of the 2x2 grid.
+    part = cell / 'building-lod/distant.glb'
+    data = bytearray(part.read_bytes())
+    size = int.from_bytes(data[12:16], 'little')
+    model = json.loads(data[20:20+size])
+    indices = model['accessors'][model['meshes'][0]['primitives'][0]['indices']]
+    view = model['bufferViews'][indices['bufferView']]
+    width = {5121: 1, 5123: 2, 5125: 4}[indices['componentType']]
+    start = 28 + size + view.get('byteOffset', 0) + indices.get('byteOffset', 0)
+    face = data[start:start+3*width]
+    data[start:start+3*width] = face[width:] + face[:width]
+    part.write_bytes(data)
+    trace.write_text(poses)
+    two = replay(2, '--variants', pack, '--share-positions', *flags[:-2])
+    compare(two, flight)
+    assert int(two[0]['hlod_position_bytes']) == 2 * int(shared[0]['hlod_position_bytes']) > 0
