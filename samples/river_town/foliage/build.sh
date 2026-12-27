@@ -26,13 +26,21 @@ if [ "$#" = 5 ]; then
     # Keep movement, collision, lighting and controls in sync with the original viewer.
     pack=$4
     app=$5/Contents
-    python3 - "$quarter/town.mm" "$out/walk.mm" <<'PY'
+    name=CrescentGrove
+    suffix=''
+    label='枝共有＋LOD'
+    if [ "$(head -c 4 "$pack/trees.bin")" = GRV2 ]; then
+        name=CrescentForks
+        suffix='.forks'
+        label='小枝5本＋間引き'
+    fi
+    python3 - "$quarter/town.mm" "$out/walk.mm" "$label" <<'PY'
 from pathlib import Path
 import sys
 
 text = Path(sys.argv[1]).read_text()
 hooks = {
-    '三日月橋の街区': '三日月橋の街区  ·  枝共有＋LOD',
+    '三日月橋の街区': '三日月橋の街区  ·  ' + sys.argv[3],
     'ApplicationContext::ModelPtr model;': '''ApplicationContext::ModelPtr model;
     foliage::Grove<ApplicationContext::ModelPtr> grove;''',
     'ctx.SetDirectionalLight3D(day.sun);': '''grove.load(
@@ -53,19 +61,19 @@ for key, hook in hooks.items():
     text = text.replace(key, hook)
 Path(sys.argv[2]).write_text('#include "grove.h"\n' + text)
 PY
-    compile "$out/walk.mm" -o "$out/CrescentGrove"
+    compile "$out/walk.mm" -o "$out/$name"
     mkdir "$5"
     mkdir -p "$app/MacOS" "$app/Resources/shaders"
-    cp "$out/CrescentGrove" "$app/MacOS/"
+    cp "$out/$name" "$app/MacOS/"
     cp "$lib/shaders/shaders.metallib" "$app/Resources/shaders/"
     cp "$pack"/*.glb "$pack"/*.png "$pack"/daylight.ibl "$pack"/trees.bin "$app/Resources/"
-    cat > "$app/Info.plist" <<'PLIST'
+    cat > "$app/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
 <dict>
-    <key>CFBundleName</key><string>CrescentGrove</string>
-    <key>CFBundleIdentifier</key><string>org.alloy3d.rivertown.foliage</string>
-    <key>CFBundleExecutable</key><string>CrescentGrove</string>
+    <key>CFBundleName</key><string>$name</string>
+    <key>CFBundleIdentifier</key><string>org.alloy3d.rivertown.foliage$suffix</string>
+    <key>CFBundleExecutable</key><string>$name</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>NSHighResolutionCapable</key><true/>
 </dict>

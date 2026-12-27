@@ -1,4 +1,4 @@
-// Optional replay of the external natural quarter. No presentation or readback in timed runs.
+// Optional replay of the external quarter. No presentation or readback in timed runs.
 #include "render_harness.h"
 #include "grove.h"
 #include "daylight.h"
@@ -75,6 +75,25 @@ View shot(int i)
           simd_mix(s.start.look, s.end.look, u),
           std::lerp(s.start.fov, s.end.fov, u)};
 }
+
+// Two continuous close passes. Move along the bridge tree and look up from the shop's shade.
+// Keep the warm-up at the first close eye, and the same 1,920 measured frames as the town tour.
+View closeShot(int i)
+{
+  i                    = std::max(i - warmup, 0);
+  constexpr int length = 4 * duration;
+  float         u      = float(i % length) / (length - 1);
+  float         s      = .5f - .5f * std::cos(2 * std::numbers::pi_v<float> * u);
+  if (i < length)
+  {
+    const View a = view("branches"), b = view("canopy");
+    return {"canopy", simd_mix(a.eye, b.eye, s), a.look, std::lerp(a.fov, b.fov, s)};
+  }
+  auto v = view("underleaf");
+  v.eye += simd_float3{.4f, 0, -1.75f} * s;
+  v.look.y += .85f * s;
+  return v;
+}
 struct Frame
 {
   Stats  trees;
@@ -83,11 +102,13 @@ struct Frame
   bool   cached = false;
 };
 
-void run(id<MTLDevice> d, const char *shader, const Path &root, bool test, const std::string &mode,
-         const Path &out)
+void run(id<MTLDevice> d, const char *shader, const Path &root, const std::string &variant,
+         const std::string &mode, const Path &out)
 {
-  bool capture = mode == "check", paced = mode == "pace", sweep = mode == "sweep";
-  Check(capture || paced || sweep || mode == "fast", "expected check, sweep, pace or fast");
+  bool test = variant != "natural", closePass = mode == "close" || mode == "close-pace";
+  bool capture = mode == "check", paced = mode == "pace" || mode == "close-pace",
+       sweep = mode == "sweep" || mode == "close-sweep";
+  Check(capture || paced || sweep || closePass || mode == "fast", "invalid replay mode");
   Check(std::filesystem::create_directory(out), "choose a new output directory");
   town::Daylight      day;
   int                 width = sweep ? 960 : capture ? 1600 : 2560;
@@ -109,7 +130,7 @@ void run(id<MTLDevice> d, const char *shader, const Path &root, bool test, const
   t                       = Clock::now();
   auto base               = load(root / "quarter.glb");
   if (test)
-    grove.load(root, load);
+    Check(grove.load(root, load) == (variant == "forks" ? 54u : 270u), "wrong vegetation pack");
   double                     loadMs = elapsed(t);
   std::unordered_set<void *> seen;
   size_t                     bytes = 0;
@@ -130,7 +151,17 @@ void run(id<MTLDevice> d, const char *shader, const Path &root, bool test, const
   [h.draw setFrustumCulling:true];
   [h.draw setShadowCulling:true];
   std::vector<View> shots;
-  if (sweep)
+  if (mode == "close-sweep")
+  {
+    // Show the outbound half of both measured near passes in five seconds.
+    for (int site = 0; site < 2; ++site)
+      for (int i = 0; i < duration / 2; ++i)
+      {
+        int sample = i * (2 * duration - 1) / (duration / 2 - 1);
+        shots.push_back(closeShot(warmup + site * 4 * duration + sample));
+      }
+  }
+  else if (sweep)
   {
     // Start on the opposite bank, before the central tree enters the near transition.
     const View end = view("branches");
@@ -162,7 +193,7 @@ void run(id<MTLDevice> d, const char *shader, const Path &root, bool test, const
   }
   else
     for (int i = 0; i < warmup + int(std::size(path)) * duration; ++i)
-      shots.push_back(shot(i));
+      shots.push_back(closePass ? closeShot(i) : shot(i));
   const int                n = int(shots.size());
   std::vector<Frame>       frames(n);
   Pixels                   repeat;
@@ -282,8 +313,8 @@ void run(id<MTLDevice> d, const char *shader, const Path &root, bool test, const
   }
   std::ofstream info(out / "run.csv");
   info << "device,mode,variant,collision_ms,load_ms,bytes,rss\n"
-       << d.name.UTF8String << ',' << mode << ',' << (test ? "grove" : "natural") << ','
-       << collision << ',' << loadMs << ',' << bytes << ',' << usage.ru_maxrss << '\n';
+       << d.name.UTF8String << ',' << mode << ',' << variant << ',' << collision << ',' << loadMs
+       << ',' << bytes << ',' << usage.ru_maxrss << '\n';
   Check(csv.good() && info.good(), "write failed");
   std::cerr << out.filename() << " load=" << loadMs << " ms, model=" << bytes
             << " B, RSS=" << usage.ru_maxrss << " B\n";
@@ -300,8 +331,9 @@ int main(int argc, char **argv)
       return 77;
     try
     {
-      Check(!strcmp(argv[3], "grove") || !strcmp(argv[3], "natural"), "specify grove or natural");
-      run(d, argv[1], argv[2], !strcmp(argv[3], "grove"), argv[4], argv[5]);
+      Check(!strcmp(argv[3], "grove") || !strcmp(argv[3], "natural") || !strcmp(argv[3], "forks"),
+            "specify forks, grove or natural");
+      run(d, argv[1], argv[2], argv[3], argv[4], argv[5]);
     }
     catch (const std::exception &e)
     {

@@ -136,14 +136,14 @@ def extract(doc, data):
     return bases, tips, axes, color, parts, wood, starts, stops
 
 
-def choose(features):
+def choose(features, types=TYPES):
     # Offline k-means, then pick an actual source shoot nearest each centre.
     f = (features - features.mean(0)) / np.maximum(features.std(0), 1e-5)
-    centres = f[np.random.default_rng(50).choice(len(f), TYPES, replace=False)]
+    centres = f[np.random.default_rng(50).choice(len(f), types, replace=False)]
     for _ in range(12):
         error = ((f[:, None, :] - centres) ** 2).sum(2)
         group = error.argmin(1)
-        for i in range(TYPES):
+        for i in range(types):
             require(np.any(group == i), 'empty branch type')
             centres[i] = f[group == i].mean(0)
     return group, error.argmin(0)

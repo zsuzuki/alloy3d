@@ -23,17 +23,17 @@ struct Stats
 // The walk-through and the offscreen replay share the same placements and draw sequence.
 template <class Model> class Grove
 {
-  struct Shoot
+  struct Branch
   {
     uint32_t      type;
     ModelInstance placement;
   };
   struct Tree
   {
-    simd_float3        center;
-    float              radius;
-    Model              mid, far;
-    std::vector<Shoot> shoots;
+    simd_float3         center;
+    float               radius;
+    Model               mid, far;
+    std::vector<Branch> placements;
   };
   std::vector<Model>                      branches;
   Model                                   crown;
@@ -41,14 +41,15 @@ template <class Model> class Grove
   std::vector<std::vector<ModelInstance>> batches;
 
 public:
-  template <class Loader> void load(const Path &root, Loader loadModel)
+  template <class Loader> unsigned load(const Path &root, Loader loadModel)
   {
     std::ifstream in(root / "trees.bin", std::ios::binary);
     in.exceptions(std::ios::badbit | std::ios::failbit);
-    // Little endian, no SIMD padding. Only the GRV1 quarter fixture is supported.
+    // Same little-endian record layout for individual shoots and five-shoot forks.
     std::array<uint32_t, 4> header;
     in.read(reinterpret_cast<char *>(header.data()), sizeof(header));
-    if (header != std::array<uint32_t, 4>{0x31565247, 32, 28, 270})
+    if (header != std::array<uint32_t, 4>{0x31565247, 32, 28, 270} &&
+        header != std::array<uint32_t, 4>{0x32565247, 16, 28, 54})
       throw std::runtime_error("bad quarter vegetation header");
     auto load = [&](const char *name, unsigned i)
     { return loadModel(root / (name + std::to_string(i) + ".glb")); };
@@ -67,8 +68,8 @@ public:
       t.radius = sphere.w;
       t.mid    = load("mid", i);
       t.far    = load("far", i);
-      t.shoots.resize(header[3]);
-      for (auto &s : t.shoots)
+      t.placements.resize(header[3]);
+      for (auto &s : t.placements)
       {
         float v[11];
         in.read(reinterpret_cast<char *>(&s.type), sizeof(s.type));
@@ -82,6 +83,7 @@ public:
     }
     if (in.peek() != std::char_traits<char>::eof())
       throw std::runtime_error("unexpected placement data");
+    return header[3];
   }
 
   template <class Context> Stats draw(Context &ctx, const CameraData &camera)
@@ -117,7 +119,7 @@ public:
         ++stats.trees[level];
         if (level == 0)
         {
-          for (auto &s : t.shoots)
+          for (auto &s : t.placements)
           {
             auto &p    = batches[s.type].emplace_back(s.placement);
             p.coverage = interval;
