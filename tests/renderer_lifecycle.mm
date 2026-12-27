@@ -43,7 +43,8 @@ public:
         auto model = ctx.LoadModelWithOcclusion(occlusionRoot + "/" + name + ".glb", walls);
         if (!model || model->IsLoaded() != (name != "absent") || walls.source != source ||
             walls.faces.size() != (extent ? 1u : 0u) ||
-            (extent && walls.faces.front().points[0].x != -extent))
+            (extent && (walls.faces.front().points[0].x != -extent ||
+                        walls.faces.front().points[2].x != extent)))
           throw std::runtime_error("unexpected occlusion walls for " + name);
       };
       check("good", Source::Authored, 2);
@@ -57,6 +58,10 @@ public:
                         "separate"})
         check(name, Source::Extracted, 3);
       check("good", Source::Authored, 2); // Same GLB with geometry caching enabled.
+      check("limit", Source::Extracted, 3);
+      check("wide", Source::Extracted, 3);
+      check("authored_wide", Source::Authored, 2);
+      check("wide_mask", Source::None);
       check("absent", Source::None);
       for (auto name : {"MASK", "BLEND", "animated"})
         check(name, Source::None);

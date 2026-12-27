@@ -9,17 +9,34 @@ import sys
 from tempfile import TemporaryDirectory
 
 
-def large_panel(path, alpha='OPAQUE'):
+def large_panel(path, alpha='OPAQUE', span=None):
     # Scale the shared unit quad via its node so extraction must use the model transform.
     data = path.read_bytes()
     end = 20 + struct.unpack_from('<I', data, 12)[0]
     model = json.loads(data[20:end])
     model['nodes'][0]['scale'] = [6, 6, 1]
     model['materials'][0]['alphaMode'] = alpha
+    chunk = data[end:]
+    if span:
+        # Leave vertex zero unused. After rebasing, the shared corner is at
+        # index 65535 or 65536. Truncating the latter collapses both triangles.
+        points = bytearray(12 * (span + 1))
+        original = data[end+8:end+8+48]
+        for i, dst in enumerate((1, 2, span, 3)):
+            points[12*dst:12*(dst+1)] = original[12*i:12*(i+1)]
+        binary = points + struct.pack('<6I', 1, 2, span, 1, span, 3)
+        primitive = model['meshes'][0]['primitives'][0]
+        primitive.update(attributes={'POSITION': 0}, indices=1)
+        model['accessors'] = [dict(model['accessors'][0], count=span+1),
+                              dict(bufferView=1, componentType=5125, count=6, type='SCALAR')]
+        model['bufferViews'] = [dict(buffer=0, byteLength=len(points)),
+                                dict(buffer=0, byteOffset=len(points), byteLength=24)]
+        model['buffers'][0]['byteLength'] = len(binary)
+        chunk = struct.pack('<I4s', len(binary), b'BIN\0') + binary
     header = json.dumps(model).encode()
     header += b' ' * (-len(header) % 4)
-    return (struct.pack('<4sIII4s', b'glTF', 2, 20 + len(header) + len(data) - end,
-                        len(header), b'JSON') + header + data[end:])
+    return (struct.pack('<4sIII4s', b'glTF', 2, 20 + len(header) + len(chunk),
+                        len(header), b'JSON') + header + chunk)
 
 
 def fixtures(root, materials):
@@ -41,6 +58,14 @@ def fixtures(root, materials):
             records[key] = dict(sha256=sha256(glb).hexdigest(), sidecar_sha256=sha256(data).hexdigest())
     records['stale']['sha256'] = '0' * 64
     records['tampered']['sidecar_sha256'] = '0' * 64
+    (root/'limit.glb').write_bytes(large_panel(panel, span=65536))
+    wide = large_panel(panel, span=65537)
+    (root/'wide.glb').write_bytes(wide)
+    (root/'authored_wide.glb').write_bytes(wide)
+    (root/'authored_wide.walls').write_bytes(wall)
+    records['authored_wide'] = dict(sha256=sha256(wide).hexdigest(),
+                                    sidecar_sha256=sha256(wall).hexdigest())
+    (root/'wide_mask.glb').write_bytes(large_panel(panel, 'MASK', span=65537))
     (root/'separate/inputs.json').write_text(json.dumps({'separate': records.pop('separate')}))
     (root/'inputs.json').write_text(json.dumps(records))
     for mode in ('MASK', 'BLEND'):
