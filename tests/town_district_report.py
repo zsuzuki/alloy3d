@@ -4,11 +4,49 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, sys.argv[1])
-from district import VISITS, summarize, timeline_spans
+from district import VISITS, largest_stage, paced_checks, replay_order, summarize, timeline_spans
 from district_images import replay, select_frames
+
+
+def check_comparisons():
+    def order(**changes):
+        args = dict(pace=False, share_positions=False, occlusion=False,
+                    compare_positions=False, compare_culling=False, compare_occlusion=False)
+        args.update(changes)
+        return replay_order(SimpleNamespace(**args))
+
+    assert order(pace=True) == [('stream', ())]
+    assert order() == [('preload', ()), ('stream', ()), ('stream', ()), ('preload', ())]
+    assert order(compare_culling=True, share_positions=True)[:2] == [
+        ('all-preload', ('--all-placements', '--share-positions')),
+        ('preload', ('--share-positions',))]
+    assert order(compare_occlusion=True, share_positions=True)[2:4] == [
+        ('frustum-stream', ('--share-positions',)),
+        ('stream', ('--occlusion', '--share-positions'))]
+    pair = [('original-stream', ('--occlusion',)),
+            ('stream', ('--occlusion', '--share-positions'))]
+    assert order(pace=True, occlusion=True, compare_positions=True) == pair + pair[::-1]
+    trio = [('frustum-stream', ())] + pair
+    assert order(pace=True, compare_occlusion=True, compare_positions=True) == trio + trio[::-1]
+
+    def result(p99, entrance=0):
+        return dict(waits=dict(approach=0, entrance=entrance),
+                    timeline=dict(all=dict(target_to_end_ms=dict(p99=p99))))
+
+    runs = {'frustum-stream': [result(35), result(24)], 'stream': [result(6), result(8)]}
+    assert all(paced_checks(runs, True).values())
+    runs['stream'][1] = result(9)
+    assert paced_checks(runs, True) == dict(no_door_waits=True, no_entrance_waits=True,
+                                            target_120=False, minimum_60=True)
+    runs['frustum-stream'][0] = result(8, 1)
+    assert paced_checks(runs, False) == dict(no_door_waits=True, no_entrance_waits=False)
+
+
+check_comparisons()
 
 
 def check_frame_selection():
@@ -22,6 +60,19 @@ def check_frame_selection():
     assert [r['frame'] for r in selected] == [0, 1, 2, 4, 6, 7, 8]
     assert selected[4]['sample'] == selected[5]['sample']
 
+    # Frame 59 is warmup. Count both late frames, keeping a coincident LOD
+    # change only once. Paced targets differ from the previous GPU end time.
+    timed = [dict(timeline[0], frame=i, sample=i, gpu_end_ms=i * 10 + 7,
+                  target_ms=i * 10 - (3 if i in (59, 60, 61) else 0),
+                  requested_levels='0' if i == 61 else '1') for i in range(64)]
+    selected = select_frames(iter(timed), include_late=True)
+    assert [(r['frame'], r['over_120']) for r in selected] == [(0, 0), (60, 1), (61, 1), (63, 0)]
+    assert [r['frame'] for r in select_frames(iter(timed))] == [0, 61, 63]
+    for row in timed:
+        del row['target_ms']
+    selected = select_frames(iter(timed), include_late=True)
+    assert [r['frame'] for r in selected if r['over_120']] == [60, 61, 62, 63]
+
 
 check_frame_selection()
 
@@ -34,23 +85,35 @@ def check_occlusion_replay():
 
     def run(args, stdout):
         row = dict(original, pixel_hash='123')
+        if '--share-positions' in args:
+            row['shared_position_draws'] = '5'
         if '--all-placements' in args:
+            assert '--share-positions' not in args and '--occlusion' not in args
             row['draws'] = '12'
-        else:
-            assert '--occlusion' in args
+        elif '--occlusion' in args:
             row['hidden_placements'] = '23'
+        else:
+            row['draws'] = '10'
         writer = csv.DictWriter(stdout, fieldnames=list(row))
         writer.writeheader()
         writer.writerow(row)
         return subprocess.CompletedProcess(args, 0)
 
-    def check(occlusion):
+    def check(occlusion, share=False, reference=False):
         with tempfile.TemporaryDirectory() as tmp, patch('district_images.subprocess.run', run):
-            images = replay([], Path(tmp), [original], 'building_levels', occlusion=occlusion)
+            images = replay([], Path(tmp), [original], 'building_levels',
+                            reference=reference, occlusion=occlusion, share_positions=share)
             assert list(images) == ['123']
 
-    check(False)
+    check(False, reference=True)
     check(True)
+    original['shared_position_draws'] = '5'
+    check(True, True)
+    del original['occlusion_ms']
+    original['draws'] = '10'
+    check(False)
+    check(False, True)
+    original.update(occlusion_ms='0.1', draws='7')
     original['hidden_placements'] = '24'
     try:
         check(True)
@@ -69,6 +132,8 @@ def check_timeline():
                kernel_begin_ms=14, kernel_end_ms=16, gpu_begin_ms=18, gpu_end_ms=20,
                collect_begin_ms=19, collect_end_ms=21, gpu_ms=2)
     spans = timeline_spans(row, 15, True)
+    assert largest_stage(spans) == 'previous_gpu_ms'
+    assert largest_stage(dict(spans, gpu_tail_ms=3)) == 'tie'
     assert spans == dict(target_to_end_ms=10, commit_call_ms=1, commit_to_gpu_ms=5,
                          post_commit_gap_ms=3, driver_ms=2, slot_wait_ms=2,
                          before_cpu_ms=1, cpu_to_commit_ms=1,
@@ -81,6 +146,7 @@ def check_timeline():
     assert spans['gpu_tail_ms'] == spans['gpu_interval_ms'] == 1
     spans = timeline_spans(dict(row, kernel_end_ms=''), 11, False)
     assert spans['unresolved_ms'] == 6 and 'scheduling_ms' not in spans
+    assert largest_stage(spans) == 'unresolved_ms'
     for changes in (dict(kernel_end_ms=13), dict(kernel_begin_ms='', kernel_end_ms='nan'),
                     dict(gpu_ms=3), dict(gpu_begin_ms='nan'),
                     dict(cpu_begin_ms=14), dict(commit_end_ms=11), dict(collect_end_ms=19)):
@@ -154,6 +220,21 @@ trial = summarize(culled, True, False)
 assert trial['occlusion'] == dict(peak_bytes=400000, median_placements=140,
                                   median_hlods=5, active_frames=len(culled)-61)
 assert trial['median_draws'] == 46 and trial['times']['all']['occlusion_ms']['maximum'] == .1
+shared = [dict(r, shared_position_draws='40', scenery_position_bytes='3',
+               hlod_position_bytes='4', hlod_bytes='10') for r in culled]
+shared[62]['shared_position_draws'] = '46'
+shared[65]['shared_position_draws'] = '0'
+assert summarize(shared, True, False)['shared_positions'] == dict(
+    scenery_bytes=3, hlod_bytes=4, median_draws=40, peak_draws=46)
+for changes in ({'shared_position_draws': '47'}, {'scenery_position_bytes': '4'},
+                {'hlod_position_bytes': '-1'}, {'hlod_bytes': '3'}):
+    bad = shared.copy()
+    bad[100] = dict(bad[100], **changes)
+    try:
+        summarize(bad, True, False)
+    except ValueError:
+        continue
+    raise AssertionError(f'accepted {changes}')
 for changes in ({'hidden_placements': '3969'}, {'hidden_hlods': '21'}, {'occlusion_ms': 'nan'},
                 {'occlusion_bytes': '-1'}):
     bad = culled.copy()
@@ -178,16 +259,30 @@ timed = list(timed_route())
 for i in (1, 100, 101, 150):
     timed[i] = dict(timed[i], gpu_begin_ms=i*10+7, gpu_end_ms=i*10+9)
 report = summarize(iter(timed), True, True)['timeline']
+assert report['warmup']['target_to_end_ms']['count'] == 60
+assert report['warmup']['target_to_end_ms']['over_120'] == 1
+assert report['warmup']['target_to_end_ms']['over_60'] == 0
+assert report['warmup']['commit_to_gpu_ms']['maximum'] == 4
 assert report['all']['target_to_end_ms']['over_120'] == 3
+assert report['all']['target_to_end_ms']['p99'] == 7
+assert report['all']['target_to_end_ms']['p99_9'] == 9
+assert report['all']['target_to_end_ms']['within_120_percent'] == (
+    100 * (len(timed) - 60 - 3) / (len(timed) - 60))
+single = list(timed_route())
+single[150] = timed[150]
+assert summarize(single, True, True)['timeline']['all']['target_to_end_ms']['p99_9'] == 7
 assert report['over_120']['after_scheduling_ms']['median'] == 3
 assert report['first_over_120']['target_to_end_ms']['count'] == 2
+assert report['largest_at_start'] == {'after_scheduling_ms': 2}
 assert report['worst']['frame'] == 100 and report['longest_over_120'] == 2
 areas = report['by_area']
 assert areas['flight']['target_to_end_ms']['over_120'] == 3
 assert areas['flight']['commit_to_gpu_ms']['maximum'] == 4
 assert sum(s['driver_ms']['count'] for s in areas.values()) == len(timed) - 60
 timed[100] = dict(timed[100], kernel_begin_ms='', kernel_end_ms='')
-flight = summarize(timed, True, True)['timeline']['by_area']['flight']
+partial = summarize(timed, True, True)['timeline']
+assert partial['largest_at_start'] == {'unresolved_ms': 1, 'after_scheduling_ms': 1}
+flight = partial['by_area']['flight']
 assert flight['driver_ms']['count'] == flight['target_to_end_ms']['count'] - 1
 
 # Exclude warmup, keep consecutive late frames separate and never wrap the last slot.

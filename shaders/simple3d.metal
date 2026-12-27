@@ -10,6 +10,12 @@
 using namespace metal;
 constant bool AlphaCoverage [[function_constant(0)]];
 constant bool SolidSurface [[function_constant(1)]];
+#ifndef ALLOY3D_CUSTOM_SURFACE
+constant bool SharePositions [[function_constant(2)]];
+constant bool PerFace = is_function_constant_defined(SharePositions) ? SharePositions : false;
+#else
+constant bool PerFace = false;
+#endif
 
 struct v2f
 {
@@ -411,7 +417,12 @@ inline float PointVisibility(float3 delta, float4 shadow, depth2d_array<float> m
 }
 
 fragment half4 modelFrag3d(
-    v2f in [[stage_in]], bool frontFacing [[front_facing]],
+#ifndef ALLOY3D_CUSTOM_SURFACE
+    uint face [[primitive_id, function_constant(PerFace)]],
+    device const RigidVertex3D *faceVertices [[buffer(0), function_constant(PerFace)]],
+    device const ushort *faceIndices [[buffer(2), function_constant(PerFace)]],
+#endif
+    v2f source [[stage_in]], bool frontFacing [[front_facing]],
     device const Uniforms          &cameraData [[buffer(1)]],
     constant MaterialUniforms      &material [[buffer(5)]],
     texture2d<half, access::sample> tex [[texture(0)]], depth2d<float> shadowMap [[texture(1)]],
@@ -438,6 +449,19 @@ fragment half4 modelFrag3d(
 #endif
 )
 {
+  v2f in = source;
+#ifndef ALLOY3D_CUSTOM_SURFACE
+  if (PerFace)
+  {
+    // The original three corners agree on color and normal. Only positions
+    // are shared. Each primitive still uses its own original face attributes.
+    const auto &v = faceVertices[faceIndices[face * 3]];
+    in.normal     = UnitModelNormal(cameraData.worldNormalTransform * float3(v.normal));
+    in.color      = v.color;
+    in.texcoord   = 0;
+    in.modelColor = cameraData.modelColor;
+  }
+#endif
   const bool front = frontFacing != bool(in.mirrored);
   if (!SolidSurface)
   {
@@ -484,7 +508,7 @@ fragment half4 modelFrag3d(
     return ApplyFog(baseColor, in.viewDepth, in.viewPosition, cameraData);
 #endif
   float3 n = normalLength >= 0.001 ? in.normal / normalLength : float3(0);
-  if (material.normalMapping.x != 0 && !unlit)
+  if (!PerFace && material.normalMapping.x != 0 && !unlit)
   {
     float3 t          = in.tangent.xyz;
     float  handedness = in.tangent.w;

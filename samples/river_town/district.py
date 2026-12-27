@@ -15,6 +15,8 @@ from measure import WARMUP, detail_wait, distribution, far_transitions
 VISITS = [(str(lap), str(cell), shop) for lap in (1, 2) for cell in (0, 1)
           for shop in ('baker', 'spindle', 'herbs', 'lane', 'wharf', 'east_store')]
 BUDGET = ('cpu_ms', 'gpu_ms', 'gpu_interval_ms')
+STAGES = ('before_cpu_ms', 'cpu_to_commit_ms', 'previous_gpu_ms', 'to_driver_ms',
+          'scheduling_ms', 'after_scheduling_ms', 'unresolved_ms', 'gpu_tail_ms')
 LEVELS = re.compile(r'[0-3]{384}')
 
 
@@ -94,6 +96,13 @@ def timeline_spans(row, previous_end, paced):
     return result
 
 
+def largest_stage(spans):
+    """Longest nonoverlapping span of one frame. This is not a causal attribution."""
+    peak = max(spans.get(k, 0) for k in STAGES)
+    matches = [k for k in STAGES if spans.get(k) == peak]
+    return matches[0] if len(matches) == 1 else 'tie'
+
+
 def summarize(rows, stream, paced):
     """Keep per-run tails. Never combine a paced interval with throughput samples."""
     areas = ('approach', 'entrance', 'exit')
@@ -111,11 +120,13 @@ def summarize(rows, stream, paced):
     slowest = None
     timeline = {'all': {}, 'over_120': {}, 'first_over_120': {}}
     by_area = {}
+    largest_at_start = {}
     worst = None
     consecutive = longest = 0
     transitions, elapsed = [], 0.0
     submitted, color, shadow = [], [], []
     hidden, blocks, draws = [], [], []
+    shared_draws = []
     occlusion_peak = 0
     overviews = []
     for i, r in enumerate(rows):
@@ -140,6 +151,15 @@ def summarize(rows, stream, paced):
             if i >= WARMUP:
                 hidden.append(skipped)
                 blocks.append(removed)
+        if 'shared_position_draws' in first:
+            count = int(r['shared_position_draws'])
+            sizes = ('scenery_position_bytes', 'hlod_position_bytes')
+            if (not 0 <= count <= int(r['draws']) or
+                    any(int(r[k]) < 0 or r[k] != first[k] for k in sizes) or
+                    int(r['hlod_position_bytes']) > int(r['hlod_bytes'])):
+                raise ValueError(f'invalid shared positions at frame {i}')
+            if i >= WARMUP:
+                shared_draws.append(count)
         area = r['area']
         if r['passage'] == 'advance':
             point += 1
@@ -175,6 +195,13 @@ def summarize(rows, stream, paced):
         casters = int(r['scenery_shadow_cells'])
         if not (0 <= visible <= combined <= 64 and 0 <= casters <= combined <= visible + casters):
             raise ValueError(f'invalid scenery counts at frame {i}')
+        if i < WARMUP and paced and 'cpu_begin_ms' in first:
+            # The initial upload and first shadow pass can delay several
+            # frames. Keep these visible without changing the steady-state test.
+            spans = timeline_spans(r, float(prev['gpu_end_ms']) if prev else 0., True)
+            warmup = timeline.setdefault('warmup', {})
+            for key, value in spans.items():
+                warmup.setdefault(key, []).append(value)
         if i >= WARMUP:
             if 'cpu_begin_ms' in first:
                 spans = timeline_spans(r, float(prev['gpu_end_ms']), paced)
@@ -182,6 +209,9 @@ def summarize(rows, stream, paced):
                 late = spans[budget] > 1000/120
                 consecutive = consecutive + 1 if late else 0
                 longest = max(longest, consecutive)
+                if consecutive == 1:
+                    stage = largest_stage(spans)
+                    largest_at_start[stage] = largest_at_start.get(stage, 0) + 1
                 if not worst or spans[budget] > worst[budget]:
                     worst = dict(frame=i, sample=int(r['sample']), area=area, **spans)
                 section = by_area.setdefault(area, {})
@@ -242,6 +272,11 @@ def summarize(rows, stream, paced):
                   peak_rss_bytes=int(prev['peak_rss_bytes']), times=stats)
     if draws:
         result['median_draws'] = median(draws)
+    if shared_draws:
+        result['shared_positions'] = dict(scenery_bytes=int(first['scenery_position_bytes']),
+                                          hlod_bytes=int(first['hlod_position_bytes']),
+                                          median_draws=median(shared_draws),
+                                          peak_draws=max(shared_draws))
     if hidden:
         result['occlusion'] = dict(peak_bytes=occlusion_peak, median_placements=median(hidden),
                                    median_hlods=median(blocks), active_frames=sum(
@@ -269,8 +304,67 @@ def summarize(rows, stream, paced):
         result['timeline']['by_area'] = {
             area: {key: timings(values) for key, values in section.items()}
             for area, section in by_area.items()}
-        result['timeline'].update(worst=worst, longest_over_120=longest)
+        result['timeline'].update(worst=worst, longest_over_120=longest,
+                                  largest_at_start=largest_at_start)
+        if paced:
+            # Keep the existing p99 acceptance test. A 13-minute run has
+            # enough samples to expose less frequent misses as well.
+            elapsed = result['timeline']['all']['target_to_end_ms']
+            n = elapsed['count']
+            elapsed['p99_9'] = sorted(timeline['all']['target_to_end_ms'])[math.ceil(.999*n)-1]
+            elapsed['within_120_percent'] = 100 * (n - elapsed['over_120']) / n
     return result
+
+
+def report_latency(timeline):
+    elapsed = timeline['all']['target_to_end_ms']
+    waiting = timeline['all']['commit_to_gpu_ms']
+    heads = timeline['largest_at_start']
+    startup = timeline['warmup']['target_to_end_ms']
+    print(f"  separate warmup ({startup['count']} frames) target to GPU end"
+          f" max={startup['maximum']:.3f}ms,"
+          f" over 8.33/16.67ms={startup['over_120']}/{startup['over_60']}")
+    print(f"  target to GPU end p99.9={elapsed['p99_9']:.3f}ms,"
+          f" within 120 Hz={elapsed['within_120_percent']:.4f}%,"
+          f" over 16.67ms={elapsed['over_60']}")
+    print(f"  commit to GPU p99={waiting['p99']:.3f}ms max={waiting['maximum']:.3f}ms,"
+          f" late runs={sum(heads.values())}, longest span at start={heads}")
+    for area in ('flight', 'street', 'inside'):
+        section = timeline['by_area'].get(area)
+        if section:
+            total = section['target_to_end_ms']
+            print(f"  {area} target to GPU end p99={total['p99']:.3f}ms,"
+                  f" over 8.33/16.67ms={total['over_120']}/{total['over_60']}"
+                  f" of {total['count']}", flush=True)
+
+
+def replay_order(args):
+    """Keep one real-time run by default. Compare in both directions on request."""
+    shared = ('--share-positions',) if args.share_positions else ()
+    visibility = ('--occlusion',) if args.occlusion or args.compare_occlusion else ()
+    variants = []
+    if args.compare_culling:
+        variants.append(('all-', ('--all-placements',) + shared))
+    if args.compare_occlusion:
+        variants.append(('frustum-', shared))
+    if args.compare_positions:
+        variants.append(('original-', visibility))
+        shared = ('--share-positions',)
+    variants.append(('', visibility + shared))
+    loads = ('stream',) if args.pace else ('preload', 'stream')
+    order = [(prefix + load, flags) for load in loads for prefix, flags in variants]
+    return order + order[::-1] if len(order) > 1 else order
+
+
+def paced_checks(runs, timeline):
+    waits = [r['waits'] for group in runs.values() for r in group]
+    checks = dict(no_door_waits=all(not w['approach'] for w in waits),
+                  no_entrance_waits=all(not w['entrance'] for w in waits))
+    if timeline:
+        # Compare both passes of the selected configuration against the budget.
+        worst = max(r['timeline']['all']['target_to_end_ms']['p99'] for r in runs['stream'])
+        checks.update(target_120=worst <= 1000/120, minimum_60=worst <= 1000/60)
+    return checks
 
 
 def main():
@@ -285,39 +379,35 @@ def main():
                            help='use current-camera CPU occlusion in addition to frustum culling')
     selection.add_argument('--compare-occlusion', action='store_true',
                            help='compare frustum culling with and without CPU occlusion')
+    positions = parser.add_mutually_exclusive_group()
+    positions.add_argument('--share-positions', action='store_true',
+                           help='share vertex positions on compatible static flat faces')
+    positions.add_argument('--compare-positions', action='store_true',
+                           help='compare static geometry with and without position sharing')
     parser.add_argument('--timeline', action='store_true',
                         help='align CPU, driver and GPU timestamps and report deadline misses')
     rate = parser.add_mutually_exclusive_group()
     rate.add_argument('--hz', type=int, help='samples per route second, 3..120 (default 3)')
-    rate.add_argument('--pace', action='store_true', help='one real-time 120 Hz stream run (~13 min)')
+    rate.add_argument('--pace', action='store_true',
+                      help='120 Hz stream replay (~13 min per run, comparisons run both ways)')
     args = parser.parse_args()
     if args.hz is not None and not 3 <= args.hz <= 120:
         parser.error('--hz must be in 3..120')
-    if args.pace and (args.compare_culling or args.compare_occlusion):
-        parser.error('compare culling without pacing')
+    order = replay_order(args)
+    timeline = args.timeline or (args.pace and len(order) > 1)
     hz = 120 if args.pace else args.hz or 3
     command = [args.build / 'alloy3d_town_bench', args.build / 'shaders/shaders.metallib',
                args.town / 'assets/town.json', '--district', '8', '--hz', str(hz)]
     if args.pace:
         command.append('--pace')
-    if args.timeline:
+    if timeline:
         command.append('--timeline')
     args.out.mkdir(parents=True)
     runs = {}
-    modes = ('preload', 'stream')
-    if args.compare_culling:
-        modes = ('all-preload', 'preload', 'all-stream', 'stream')
-    if args.compare_occlusion:
-        modes = ('frustum-preload', 'preload', 'frustum-stream', 'stream')
-    order = ('stream',) if args.pace else modes + modes[::-1]
-    for i, mode in enumerate(order):
+    for i, (mode, options) in enumerate(order):
         path = args.out / f'{i+1}-{mode}.csv'
         stream = mode.endswith('stream')
-        flags = ['--stream'] if stream else []
-        if mode.startswith('all-'):
-            flags.append('--all-placements')
-        if args.occlusion or (args.compare_occlusion and not mode.startswith('frustum-')):
-            flags.append('--occlusion')
+        flags = (['--stream'] if stream else []) + list(options)
         with path.open('x') as output:
             status = subprocess.run(command + flags, stdout=output,
                                     env=dict(os.environ, MTL_DEBUG_LAYER='0')).returncode
@@ -325,30 +415,29 @@ def main():
             raise SystemExit(status)
         with path.open(newline='') as source:
             run = summarize(csv.DictReader(source), stream, args.pace)
-        if args.timeline and 'timeline' not in run:
+        if timeline and 'timeline' not in run:
             raise ValueError('missing command timeline')
-        if '--occlusion' in flags and 'occlusion' not in run:
-            raise ValueError('missing occlusion data')
+        if ('--occlusion' in flags) != ('occlusion' in run):
+            raise ValueError('unexpected occlusion data')
+        if ('--share-positions' in flags) != ('shared_positions' in run):
+            raise ValueError('unexpected shared position data')
         runs.setdefault(mode, []).append(run)
         times = run['times']['all']
         p99 = ' '.join(f"{k}={times[k]['p99']:.3f}" for k in BUDGET if k in times)
         print(path.name, run['visits'], 'visits, waits', run['waits'],
               f"init={run['init_ms']:.1f}ms peak={run['peak_bytes']/1e6:.2f}MB",
               'p99', p99, flush=True)
-        if args.timeline:
+        if timeline:
             key = 'target_to_end_ms' if args.pace else 'gpu_interval_ms'
             budget = run['timeline']['all'][key]
             print(f"  {key} p99={budget['p99']:.3f}ms late={budget['over_120']}/{budget['count']}"
                   f" consecutive={run['timeline']['longest_over_120']}", flush=True)
+            if args.pace:
+                report_latency(run['timeline'])
     if len({r['samples'] for group in runs.values() for r in group}) != 1:
         raise ValueError('route sample counts differ')
     if args.pace:
-        waits = runs['stream'][0]['waits']
-        checks = dict(no_door_waits=not waits['approach'], no_entrance_waits=not waits['entrance'])
-        if args.timeline:
-            elapsed = runs['stream'][0]['timeline']['all']['target_to_end_ms']
-            checks['target_120'] = elapsed['p99'] <= 1000/120
-            checks['minimum_60'] = elapsed['p99'] <= 1000/60
+        checks = paced_checks(runs, timeline)
     else:
         def mid(mode, field):
             return median(r[field] for r in runs[mode])
@@ -357,14 +446,18 @@ def main():
         checks = dict(target_120=worst <= 1000/120, minimum_60=worst <= 1000/60,
                       faster_init=mid('stream', 'init_ms') < mid('preload', 'init_ms'),
                       less_memory=mid('stream', 'peak_bytes') < mid('preload', 'peak_bytes'))
-        if args.compare_culling:
-            checks['culling_active'] = all(
-                (r['scenery_cells']['submitted'] == 64) == mode.startswith('all-')
-                for mode, group in runs.items() for r in group)
+    if args.compare_culling:
+        checks['culling_active'] = all(
+            (r['scenery_cells']['submitted'] == 64) == mode.startswith('all-')
+            for mode, group in runs.items() for r in group)
     if args.occlusion or args.compare_occlusion:
         checks['occlusion_active'] = all(
-            r['occlusion']['active_frames'] > 0 for mode, group in runs.items()
-            if not mode.startswith('frustum-') for r in group)
+            r['occlusion']['active_frames'] > 0 for group in runs.values()
+            for r in group if 'occlusion' in r)
+    if args.share_positions or args.compare_positions:
+        checks['position_sharing_active'] = all(
+            r['shared_positions']['peak_draws'] > 0 for group in runs.values()
+            for r in group if 'shared_positions' in r)
     with (args.out / 'summary.json').open('x') as output:
         json.dump(dict(hz=hz, paced=args.pace, checks=checks, runs=runs), output,
                   indent=2, allow_nan=False)

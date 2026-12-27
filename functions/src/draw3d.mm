@@ -100,11 +100,13 @@ struct MetalModelShader final : alloy3d::ModelShader
 enum ModelMode { Standard, Blended, AlphaToCoverage, Solid, ModelModeCount };
 
 id<MTLFunction> NewModelFragment(id<MTLLibrary> library, bool coverage, NSError **error,
-                                 bool solid = false)
+                                 bool solid = false, bool sharePositions = false)
 {
   auto values = [[MTLFunctionConstantValues alloc] init];
   [values setConstantValue:&coverage type:MTLDataTypeBool atIndex:0];
   [values setConstantValue:&solid type:MTLDataTypeBool atIndex:1];
+  if (sharePositions)
+    [values setConstantValue:&sharePositions type:MTLDataTypeBool atIndex:2];
   auto function = [library newFunctionWithName:@"modelFrag3d" constantValues:values error:error];
   [values release];
   return function;
@@ -541,6 +543,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   id<MTLRenderPipelineState>                          pipelineState_;
   id<MTLRenderPipelineState>                          pipelineStateText_;
   id<MTLRenderPipelineState>                          pipelineStateModel_[ModelModeCount];
+  id<MTLRenderPipelineState>                          sharedPositionPipeline_;
   id<MTLRenderPipelineState>                          outlinePipeline_[2];
   id<MTLRenderPipelineState>                          pipelineStateModelInstances_[ModelModeCount];
   bool                                                transparentBatching_;
@@ -592,6 +595,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   std::unique_ptr<alloy3d::metal::InstanceCulling>     instanceCuller_;
   alloy3d::metal::VertexBuffer<MTLDrawIndexedPrimitivesIndirectArguments> indirectArgs_[3];
   NSUInteger                                          modelDrawCalls_;
+  NSUInteger                                          sharedPositionDrawCalls_;
   alloy3d::ModelLighting3D                            modelLighting_;
   std::vector<PunctualUniforms>                       lights_;
   std::vector<float>                                  lightWeights_;
@@ -1093,6 +1097,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   [staticDepth_ release];
   [opaqueInstanceShadow_ release];
   [worldMaskPipeline_ release];
+  [sharedPositionPipeline_ release];
   [worldInstancePipeline_ release];
   [fontRender_ release];
   [textTextureCache_ release];
@@ -1988,6 +1993,32 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   hemisphereSettings_.up = simd_make_float3(up.x, up.y, up.z);
 }
 
+- (bool)setSharedPositionLibrary:(id<MTLLibrary>)library
+{
+  if (instancesPrepared_)
+    return false;
+  [sharedPositionPipeline_ release];
+  sharedPositionPipeline_ = nil;
+  if (!library)
+    return true;
+  // Older shader libraries do not understand a remapped index stream.
+  auto fragment = [[library newFunctionWithName:@"modelFrag3d"] autorelease];
+  if (!fragment.functionConstantsDictionary[@"SharePositions"])
+    return false;
+  NSError *error        = nil;
+  auto     desc         = [[[MTLRenderPipelineDescriptor alloc] init] autorelease];
+  desc.label            = @"Alloy3D shared positions";
+  desc.vertexFunction   = [[library newFunctionWithName:@"modelVert3d"] autorelease];
+  desc.fragmentFunction = [NewModelFragment(library, false, &error, true, true) autorelease];
+  if (!desc.vertexFunction || !desc.fragmentFunction)
+    return false;
+  desc.rasterSampleCount          = sampleCount_;
+  desc.depthAttachmentPixelFormat = desc.stencilAttachmentPixelFormat = depthFormat_;
+  desc.colorAttachments[0].pixelFormat                                = colorFormat_;
+  sharedPositionPipeline_ = [device_ newRenderPipelineStateWithDescriptor:desc error:&error];
+  return sharedPositionPipeline_ != nil;
+}
+
 - (bool)setWorldInstanceLibrary:(id<MTLLibrary>)library indirect:(bool)indirect
 {
   if (instancesPrepared_)
@@ -2778,6 +2809,11 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   return modelDrawCalls_;
 }
 
+- (NSUInteger)sharedPositionDrawCallCount
+{
+  return sharedPositionDrawCalls_;
+}
+
 //
 - (void)render:(nullable id<MTLRenderCommandEncoder>)renderEncoder
         camera:(nonnull alloy3d::CameraData *)camera;
@@ -2792,7 +2828,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   const bool background = phase == ScenePhase::Background;
   const bool mirror = phase == ScenePhase::Reflection;
   if (!reflected_ && (background || (phase != ScenePhase::Transparent && !backgroundRendered_)))
-    modelDrawCalls_ = 0;
+    modelDrawCalls_ = sharedPositionDrawCalls_ = 0;
   if (background)
     backgroundRendered_ = true;
 
@@ -2976,7 +3012,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
         return placementMatrix;
       };
       uint32_t boundAnisotropy = 0;
-      ModelPart *boundPart = nil;
+      ModelPart *boundPart = nil, *boundFacePart = nil;
       id<MTLTexture> boundTextures[9] = {};
       auto bindTexture = [&](NSUInteger slot, id<MTLTexture> texture)
       {
@@ -3055,6 +3091,22 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
                                                         : pipelineStateModel_[mode]);
         if (world)
           pipeline = part.alphaMode == 1 ? worldMaskPipeline_ : worldInstancePipeline_;
+        const bool    identityNode    = part.hasIdentityTransform;
+        id<MTLBuffer> positionIndices = nil;
+        if (sharedPositionPipeline_ && solid && !instanced && !world && !dmodel.shader &&
+            dmodel.wind.strength == 0 && identityNode)
+          positionIndices = part.positionIndices;
+        if (positionIndices)
+        {
+          ++sharedPositionDrawCalls_;
+          pipeline = sharedPositionPipeline_;
+          if (boundFacePart != part)
+          {
+            [renderEncoder setFragmentBuffer:part.vertexBuffer offset:0 atIndex:0];
+            [renderEncoder setFragmentBuffer:part.indexBuffer offset:0 atIndex:2];
+            boundFacePart = part;
+          }
+        }
         bindPipeline(pipeline, cullMode);
         if (shader)
           [renderEncoder setFragmentBytes:&parameters length:sizeof(parameters) atIndex:6];
@@ -3068,7 +3120,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
             {dmodel.highlight.strength,
              dmodel.highlight.shininess,
              float(camera->getProjectionMode() == alloy3d::ProjectionMode::Perspective),
-             float(part.hasIdentityTransform)},
+             float(identityNode)},
             simd_make_float4(dmodel.textureTransform.scale, dmodel.textureTransform.offset)};
         material.normalMapping = {part.normalTexture && dmodel.normalStrength > 0 ? 1.f : 0.f,
                                   part.normalScale * dmodel.normalStrength};
@@ -3155,7 +3207,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
             [renderEncoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
                                       indexCount:part.indexCount
                                        indexType:part.indexType
-                                     indexBuffer:part.indexBuffer
+                                     indexBuffer:positionIndices ? positionIndices : part.indexBuffer
                                indexBufferOffset:0
                                    instanceCount:instanced ? dmodel.instanceCount : 1];
           ++modelDrawCalls_;

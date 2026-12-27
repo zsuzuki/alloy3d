@@ -149,11 +149,14 @@ def check_timeline():
 check_timeline()
 
 
-def check_streamed(side, work, missing=None, data=root, occlusion=False):
-    flags = ['--occlusion'] if occlusion else []
+def check_streamed(side, work, missing=None, data=root, optimized=False):
+    flags = ['--occlusion', '--share-positions'] if optimized else []
     rows = replay(side, '--stream', *flags, data=data)
-    if occlusion:
+    if optimized:
         assert any(int(r['hidden_placements']) for r in rows)
+        assert 0 < int(rows[0]['shared_position_draws']) <= int(rows[0]['draws'])
+        assert int(rows[0]['scenery_position_bytes']) > 0
+        assert int(rows[0]['hlod_position_bytes']) > 0
     check_visits(rows, missing)
     for prev, row in zip(rows, rows[1:]):
         assert int(row['pending']) <= 4
@@ -167,7 +170,8 @@ def check_streamed(side, work, missing=None, data=root, occlusion=False):
     for r in (rows[0], rows[-1]):
         assert r['resident'] == r['pending'] == r['failed'] == '0'
         assert r['loaded'] == r['released'] == r['evicted']
-        assert int(r['live_buffers']) == 2 * side ** 2
+        # The repeated v1 HLODs can all use one additional index buffer.
+        assert int(r['live_buffers']) == 2 * side ** 2 + int(optimized)
         assert r['resident_bytes'] == r['hlod_bytes']
     assert int(rows[-1]['released']) > int(rows[0]['released'])
     trace = work / 'levels.txt'
@@ -187,6 +191,10 @@ with tempfile.TemporaryDirectory() as temp:
     flight = replay(2, *flags)
     assert [r['time_s'] for r in flight] == ['0', '1']
     assert flight[0]['pixel_hash'] != flight[1]['pixel_hash']
+    shared = replay(2, '--share-positions', *flags[:-2])
+    compare(shared, flight)
+    assert all(int(r['shared_position_draws']) > 0 for r in shared)
+    assert 'shared_position_draws' not in flight[0]
     # Sharing validated JSON must not share preloaded GLBs across cells.
     # Subtract the block mesh, which grows even with shared source geometry.
     def individual_bytes(row):
@@ -202,7 +210,7 @@ with tempfile.TemporaryDirectory() as temp:
     assert too_many.returncode == 1 and 'select fewer district snapshots' in too_many.stderr
     assert not flags[-1].exists()
     check_streamed(8, work)
-    check_streamed(8, work, occlusion=True)
+    check_streamed(8, work, optimized=True)
     for name in ('assets', 'building-distant', *folders):
         shutil.copytree(root / name, work / name)
     for missing in ('interior', 'equipment', 'far'):

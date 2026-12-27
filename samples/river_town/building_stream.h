@@ -124,6 +124,8 @@ private:
       {
         [buffers_ addObject:mesh.vertexBuffer];
         [buffers_ addObject:mesh.indexBuffer];
+        if (mesh.positionIndices)
+          [buffers_ addObject:mesh.positionIndices];
       }
       for (const auto &r : [mesh resourceFootprints])
       {

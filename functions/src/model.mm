@@ -23,6 +23,7 @@
 #include <mutex>
 #include <numbers>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
@@ -1200,6 +1201,7 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
   std::vector<alloy3d::metal::ResourceFootprint>        resourceFootprints_;
   bool                                                  morphDirty_[3];
   id<MTLBuffer>                                         indexBuffer_;
+  id<MTLBuffer>                                         positionIndices_;
   id<MTLBuffer>                                         jointMatrixBuffers_[3];
   bool                                                  jointMatricesDirty_[3];
   id<MTLTexture>                                        texture_;
@@ -1227,6 +1229,7 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
 }
 
 @synthesize indexBuffer       = indexBuffer_;
+@synthesize positionIndices   = positionIndices_;
 @synthesize texture           = texture_;
 @synthesize normalTexture     = normalTexture_;
 @synthesize normalScale       = normalScale_;
@@ -1461,12 +1464,78 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
   sortCenterDirty_ = true;
 }
 
+// A flat face can fetch its attributes with the original index of its first
+// corner. The vertex stage then needs only one vertex per bit-identical position.
+// Keep both original buffers untouched for shadows and all other pipelines.
+- (bool)preparePositionIndicesLike:(ModelPart *)other
+{
+  if (positionIndices_)
+    return true;
+  if (alphaMode_ || texture_ || normalTexture_ || roughnessTexture_ || occlusionTexture_ ||
+      emissiveTexture_ || rigidVertexStride_ != sizeof(RigidVertex3D) || morph_ ||
+      !self.hasIdentityTransform || indexType_ != MTLIndexTypeUInt16 || !indexCount_ ||
+      indexCount_ % 3 || vertexBuffer_.storageMode != MTLStorageModeShared ||
+      indexBuffer_.storageMode != MTLStorageModeShared ||
+      indexCount_ > indexBuffer_.length / sizeof(uint16_t))
+    return false;
+
+  const auto vertices = static_cast<const RigidVertex3D *>(vertexBuffer_.contents);
+  const auto indices  = static_cast<const uint16_t *>(indexBuffer_.contents);
+  const auto count    = vertexBuffer_.length / sizeof(RigidVertex3D);
+  if (!vertices || !indices || !count || count > UINT16_MAX ||
+      vertexBuffer_.length % sizeof(RigidVertex3D))
+    return false;
+  // Repeated blocks may share the remap even if their original meshes have
+  // different origins. Verify every position, not just the mesh size.
+  const auto bytes = indexCount_ * sizeof(uint16_t);
+  auto       reuse = other.positionIndices;
+  auto       map   = reuse.device == device_ && reuse.length == bytes
+                         ? static_cast<const uint16_t *>(reuse.contents)
+                         : nullptr;
+  for (size_t i = 0; i < indexCount_; ++i)
+  {
+    if (indices[i] >= count)
+      return false;
+    const auto &v = vertices[indices[i]];
+    const auto &a = vertices[indices[i - i % 3]];
+    if (std::memcmp(a.normal, v.normal, sizeof(v.normal)) ||
+        std::memcmp(&a.color, &v.color, sizeof(v.color)))
+      return false;
+    if (map &&
+        (map[i] >= count || std::memcmp(v.position, vertices[map[i]].position, sizeof(v.position))))
+      map = nullptr;
+  }
+  if (map)
+    positionIndices_ = [reuse retain];
+  else
+  {
+    // Views of the position bytes are borrowed only while building the index.
+    std::unordered_map<std::string_view, uint16_t> positions;
+    std::vector<uint16_t>                          remap(indexCount_);
+    positions.reserve(count);
+    for (size_t i = 0; i < indexCount_; ++i)
+    {
+      const auto      &p = vertices[indices[i]].position;
+      std::string_view key(reinterpret_cast<const char *>(p), sizeof(p));
+      remap[i] = positions.try_emplace(key, indices[i]).first->second;
+    }
+    if (positions.size() * 4 >= count * 3)
+      return false;
+    positionIndices_ = [device_ newBufferWithBytes:remap.data()
+                                            length:bytes
+                                           options:MTLResourceStorageModeShared];
+  }
+  resourceFootprints_.clear();
+  return positionIndices_ != nil;
+}
+
 // Diagnostics only. Does not allocate/upload joint data or wait for the GPU.
 - (NSArray<id<MTLResource>> *)resources
 {
   auto resources = [NSMutableArray array];
   for (id<MTLResource> resource : {(id<MTLResource>)vertexBuffer_,
                                    (id<MTLResource>)indexBuffer_,
+                                   (id<MTLResource>)positionIndices_,
                                    (id<MTLResource>)texture_,
                                    (id<MTLResource>)normalTexture_,
                                    (id<MTLResource>)roughnessTexture_,
@@ -1724,6 +1793,7 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
     [jointMatrixBuffer release];
   }
   [indexBuffer_ release];
+  [positionIndices_ release];
   [texture_ release];
   [normalTexture_ release];
   [roughnessTexture_ release];

@@ -21,6 +21,10 @@ struct ResourceFootprint
 
 @property(readonly) _Nullable id<MTLBuffer>  vertexBuffer;
 @property(readonly) _Nullable id<MTLBuffer>  indexBuffer;
+// Optional, immutable indices for the flat-face pipeline. Prepare on the
+// owner thread before recording residency or drawing this part.
+@property(readonly) _Nullable id<MTLBuffer>  positionIndices;
+- (bool)preparePositionIndicesLike:(nullable ModelPart *)other;
 @property(readonly) _Nullable id<MTLTexture> texture;
 @property(readonly) _Nullable id<MTLTexture> normalTexture;
 @property(readonly) float                    normalScale;
@@ -59,7 +63,7 @@ struct ResourceFootprint
                                   indexCount:(NSUInteger)indexCount
                                    baseColor:(simd_float4)baseColor;
 - (nonnull NSArray<id<MTLResource>> *)resources;
-// Owner thread only. Consume immediately; allocating a new pose page invalidates the span.
+// Owner thread only. Consume immediately; preparing indices or a new pose page invalidates the span.
 - (std::span<const alloy3d::metal::ResourceFootprint>)resourceFootprints;
 - (nullable id<MTLBuffer>)vertexBufferForPage:(NSUInteger)pageIndex;
 - (void)bindJointMatrices:(nonnull id<MTLRenderCommandEncoder>)encoder page:(NSUInteger)page;

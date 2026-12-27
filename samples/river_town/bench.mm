@@ -17,6 +17,7 @@
 #include <map>
 #include <numbers>
 #include <optional>
+#include <set>
 #include <sys/event.h>
 #include <sys/resource.h>
 #include <thread>
@@ -98,6 +99,7 @@ struct BuildingRun
   unsigned                    grid     = 0;
   bool                        district = false, allPlacements = false;
   bool                        timeline = false, occlusion = false;
+  bool                        sharePositions = false;
   bool                        separate = false, pace = false;
   bool                        prioritize = false, adaptive = false;
   bool                        distanceLimit = false;
@@ -161,7 +163,7 @@ BuildingRun ParseBuilding(int argc, char **argv)
       Check(flag == "--hz" || flag == "--verify" || flag == "--world-shadows" ||
                 flag == "--lod-reference" || flag == "--capture" || flag == "--stream" ||
                 flag == "--pace" || flag == "--settle" || flag == "--all-placements" ||
-                flag == "--timeline" || flag == "--occlusion",
+                flag == "--timeline" || flag == "--occlusion" || flag == "--share-positions",
             "unexpected district option");
     if (flag == "--verify" && !run.verify)
       run.verify = true;
@@ -169,6 +171,8 @@ BuildingRun ParseBuilding(int argc, char **argv)
       run.allPlacements = true;
     else if (run.district && flag == "--occlusion" && !run.occlusion)
       run.occlusion = true;
+    else if (run.district && flag == "--share-positions" && !run.sharePositions)
+      run.sharePositions = true;
     else if (run.district && flag == "--timeline" && !run.timeline)
       run.timeline = true;
     else if (flag == "--add-lod" && i + 2 < argc)
@@ -1014,6 +1018,31 @@ struct DistrictOcclusion
   }
 };
 
+// Prepare only fixed scenery and permanent block models. No work on the
+// streaming thread and no references to the dynamic building components.
+size_t PreparePositions(std::span<const Placement> scene, bool blocks)
+{
+  std::set<MetalModel *> unique;
+  std::set<void *>       buffers;
+  size_t                 bytes = 0;
+  for (const auto &p : scene)
+  {
+    auto model = p.model.get();
+    if (!model || !unique.insert(model).second || [model animationCount])
+      continue;
+    auto parts = model.parts;
+    auto other = blocks && &p != scene.data() ? scene.front().model.get().parts : nil;
+    for (size_t i = 0; i < parts.count; ++i)
+    {
+      auto part = parts[i];
+      if ([part preparePositionIndicesLike:i < other.count ? other[i] : nil] &&
+          buffers.insert((void *)part.positionIndices).second)
+        bytes += part.positionIndices.allocatedSize;
+    }
+  }
+  return bytes;
+}
+
 // The base scene remains in placement order. Each replacement owns only its
 // 2-4 components. No full-scene vector or per-building worker is needed.
 struct BuildingBlock
@@ -1029,6 +1058,7 @@ struct BuildingBlock
   std::vector<Placement>  hlods;
   std::string members;
   size_t      hlodBytes = 0;
+  size_t      blockPositionBytes = 0;
   bool                    staticExterior = false;
   bool                    compact        = false;
   Scenery                 scenery;
@@ -1233,6 +1263,8 @@ struct BuildingBlock
       }
     hlods             = std::move(result);
     members           = std::move(ids);
+    if (run.sharePositions)
+      blockPositionBytes = PreparePositions(hlods, true);
     const auto before = stream ? stream->snapshot().bytes : residentBytes;
     for (size_t i = 0; i < (run.separate ? hlods.size() : 1); ++i)
     {
@@ -1546,6 +1578,9 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
   auto                                 state   = ReadEquipment(town);
   auto                                &spindle = state.at("spindle");
   const auto                           begin   = Clock::now();
+  if (run.sharePositions)
+    Check([h.draw setSharedPositionLibrary:h.library], "shared position pipeline unavailable");
+  const size_t sceneryPositionBytes = run.sharePositions ? PreparePositions(base, false) : 0;
   BuildingBlock                        block(h, town, base, run, state);
   if (run.district && !run.allPlacements)
     block.scenery.prepare(base, shadow);
@@ -1684,6 +1719,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     double                          cpuBegin, commitBegin, commitEnd;
     double                           occlusionMs;
     size_t                           hidden, hiddenBlocks, occlusionBytes;
+    size_t                           positionDraws;
   } samples[3]{};
   DelayedParts delayed;
   IntegrationBudget budget;
@@ -1718,6 +1754,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
                  "scenery_color_cells,scenery_shadow_cells,scenery_submitted_cells";
   if (run.occlusion)
     std::cout << ",occlusion_ms,hidden_placements,hidden_hlods,occlusion_bytes";
+  if (run.sharePositions)
+    std::cout << ",shared_position_draws,scenery_position_bytes,hlod_position_bytes";
   if (run.pace)
     std::cout << ",pace_hz";
   if (run.adaptive)
@@ -1838,6 +1876,9 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     if (run.occlusion)
       std::cout << ',' << s.occlusionMs << ',' << s.hidden << ',' << s.hiddenBlocks << ','
                 << s.occlusionBytes;
+    if (run.sharePositions)
+      std::cout << ',' << s.positionDraws << ',' << sceneryPositionBytes << ','
+                << block.blockPositionBytes;
     if (run.pace)
       std::cout << ',' << run.hz;
     if (run.adaptive)
@@ -2039,6 +2080,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       s.submit      = ms(queued - updated);
       s.encode      = ms(encoded - queued);
       s.draws       = [h.draw modelDrawCallCount];
+      if (run.sharePositions)
+        s.positionDraws = [h.draw sharedPositionDrawCallCount];
       s.shadows     = [h.draw shadowDrawCallCount];
       s.shadowBytes = [h.draw memoryStats].shadowMapBytes;
       s.reused      = [h.draw lightStats].directionalShadowReused;
@@ -2529,7 +2572,8 @@ int main(int argc, char **argv)
             "--world-shadows | --cache-shadows] "
             "[--no-cull] [--frames N] [--capture new-directory] OR shaders town_a.json "
             "--cargo-replay OR shaders town.json --equipment-replay OR shaders town.json "
-            "--district 2|4|8 [--all-placements | --occlusion] [--stream [--pace | --settle]] "
+            "--district 2|4|8 [--all-placements | --occlusion] [--share-positions] "
+            "[--stream [--pace | --settle]] "
             "[--hz N] [--verify] "
             "[--timeline] [--world-shadows] [--lod-reference file] [--capture new-directory] "
             "OR shaders town.json --building-lod directory [--add-lod asset directory] [--level "

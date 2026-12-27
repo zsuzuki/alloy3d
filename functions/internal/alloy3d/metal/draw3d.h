@@ -201,7 +201,9 @@ enum class ScenePhase
 // Number of model draw calls encoded by the most recent render, for diagnostics.
 - (NSUInteger)modelDrawCallCount;
 - (alloy3d::metal::InstanceReuse)instanceReuse;
-// Internal experiment only. Passing nil disables it for subsequent frames.
+// Internal experiments only. Passing nil disables the corresponding pipeline.
+- (bool)setSharedPositionLibrary:(nullable id<MTLLibrary>)library;
+- (NSUInteger)sharedPositionDrawCallCount;
 - (bool)setWorldInstanceLibrary:(nullable id<MTLLibrary>)library indirect:(bool)indirect;
 - (bool)enableGPUInstanceCulling:(nonnull id<MTLLibrary>)library;
 - (void)encodeInstanceCulling:(nonnull id<MTLCommandBuffer>)commands
