@@ -103,6 +103,62 @@ std::optional<Overlap> intersect(const Face &a, const Face &b, double tolerance)
                  std::move(polygon)};
 }
 
+// Read source corners in glTF order, even when the renderer has compacted its
+// indices. Borrow the palette for this exact pose, including inverse binds.
+struct SkinReader
+{
+  alloy3d::metal::SkinPose pose;
+  const cgltf_accessor    *joints = nullptr, *weights = nullptr;
+
+  bool prepare(const cgltf_primitive &p, size_t count)
+  {
+    for (size_t i = 0; i < p.attributes_count; ++i)
+    {
+      const auto &a = p.attributes[i];
+      if ((a.type == cgltf_attribute_type_joints || a.type == cgltf_attribute_type_weights) &&
+          a.index != 0)
+        return false; // Never report full coverage for ignored influences.
+    }
+    joints       = cgltf_find_accessor(&p, cgltf_attribute_type_joints, 0);
+    weights      = cgltf_find_accessor(&p, cgltf_attribute_type_weights, 0);
+    auto integer = [](const cgltf_accessor *a)
+    {
+      return a->component_type == cgltf_component_type_r_8u ||
+             a->component_type == cgltf_component_type_r_16u;
+    };
+    return !pose.matrices.empty() && joints && weights && joints->count == count &&
+           weights->count == count && joints->type == cgltf_type_vec4 &&
+           weights->type == cgltf_type_vec4 && !joints->is_sparse && !weights->is_sparse &&
+           integer(joints) && !joints->normalized &&
+           (weights->normalized ? integer(weights)
+                                : weights->component_type == cgltf_component_type_r_32f);
+  }
+
+  bool deform(size_t index, const float *v, Point &q, bool *mirrored) const
+  {
+    cgltf_uint j[4];
+    float      w[4];
+    if (!cgltf_accessor_read_uint(joints, index, j, 4) ||
+        !cgltf_accessor_read_float(weights, index, w, 4))
+      return false;
+    const float   sum = w[0] + w[1] + w[2] + w[3];
+    simd_float4x4 m;
+    if (!std::isfinite(sum) || sum <= 0.000001f || w[0] < 0 || w[1] < 0 || w[2] < 0 || w[3] < 0 ||
+        !pose.vertexMatrix({j[0], j[1], j[2], j[3]}, {w[0], w[1], w[2], w[3]}, m))
+      return false;
+    const auto point = simd_mul(m, simd_make_float4(v[0], v[1], v[2], 1));
+    if (!std::isfinite(point.w) || point.w == 0)
+      return false;
+    const auto xyz = point.xyz / point.w;
+    q              = Point{xyz.x, xyz.y, xyz.z};
+    // SkinVertex supplies a flat winding flag from the first corner.
+    if (mirrored)
+      *mirrored =
+          simd_determinant(simd_matrix(m.columns[0].xyz, m.columns[1].xyz, m.columns[2].xyz)) < 0;
+    return true;
+  }
+};
+
 struct Scan
 {
   Overlaps                                result;
@@ -122,15 +178,18 @@ struct Scan
     return false;
   }
 
-  void read(const cgltf_node &node, size_t id, size_t part, simd_float4x4 world)
+  void read(const cgltf_node &node, size_t id, size_t part, simd_float4x4 world,
+            alloy3d::metal::SkinPose pose)
   {
-    auto &p     = node.mesh->primitives[part];
-    auto  pos   = cgltf_find_accessor(&p, cgltf_attribute_type_position, 0);
-    auto  color = cgltf_find_accessor(&p, cgltf_attribute_type_color, 0);
-    if (node.skin || node.has_mesh_gpu_instancing || p.targets_count ||
+    auto      &p     = node.mesh->primitives[part];
+    auto       pos   = cgltf_find_accessor(&p, cgltf_attribute_type_position, 0);
+    auto       color = cgltf_find_accessor(&p, cgltf_attribute_type_color, 0);
+    SkinReader skin{pose};
+    if (node.has_mesh_gpu_instancing || p.targets_count ||
         p.type != cgltf_primitive_type_triangles || p.has_draco_mesh_compression ||
         (p.material && p.material->alpha_mode != cgltf_alpha_mode_opaque) ||
-        (p.indices && p.indices->is_sparse) || !pos || pos->type != cgltf_type_vec3)
+        (p.indices && p.indices->is_sparse) || !pos || pos->type != cgltf_type_vec3 ||
+        (node.skin && !skin.prepare(p, pos->count)))
     {
       ++result.skipped;
       return;
@@ -140,13 +199,22 @@ struct Scan
       auto c = world.columns[i];
       return Point{c.x, c.y, c.z};
     };
-    Point  x = column(0), y = column(1), z = column(2), offset = column(3);
-    bool   mirrored = simd_dot(x, simd_cross(y, z)) < 0;
-    size_t count    = p.indices ? p.indices->count : pos->count;
+    Point      x = column(0), y = column(1), z = column(2), offset = column(3);
+    bool       mirrored = simd_dot(x, simd_cross(y, z)) < 0;
+    size_t     count    = p.indices ? p.indices->count : pos->count;
+    const auto start = faces.size(), degenerate = result.degenerate;
+    auto       skip = [&]
+    {
+      faces.resize(start);
+      result.degenerate = degenerate;
+      ++result.skipped;
+    };
     for (size_t i = 0; i + 2 < count; i += 3)
     {
       if (faces.size() + result.degenerate >= maxFaces)
       {
+        if (node.skin)
+          result.skinnedTriangles += faces.size() - start;
         stop(@"memory_budget");
         return;
       }
@@ -162,16 +230,17 @@ struct Scan
         float  v[3], rgb[4] = {1, 1, 1, 1};
         if (index >= pos->count || !cgltf_accessor_read_float(pos, index, v, 3) ||
             (color && (index >= color->count || !cgltf_accessor_read_float(color, index, rgb, 4))))
+          return skip();
+        Point q;
+        if (node.skin)
         {
-          ++result.skipped;
-          return;
+          if (!skin.deform(index, v, q, k == 0 ? &face.mirrored : nullptr))
+            return skip();
         }
-        auto q = offset + x * v[0] + y * v[1] + z * v[2];
+        else
+          q = offset + x * v[0] + y * v[1] + z * v[2];
         if (!std::isfinite(simd_length(narrow(q))))
-        {
-          ++result.skipped;
-          return;
-        }
+          return skip();
         face.p[k] = q;
         face.bounds.include(narrow(q));
         face.rgb[k] = {rgb[0], rgb[1], rgb[2]};
@@ -186,6 +255,8 @@ struct Scan
       face.normal = n / face.twiceArea;
       faces.push_back(face);
     }
+    if (node.skin)
+      result.skinnedTriangles += faces.size() - start;
   }
 
   // Median-split AABB tree. Partition indices, not the vertex/color data.
@@ -447,6 +518,14 @@ Overlaps scanOverlaps(cgltf_data &data, NSString *file, MetalModel *model, size_
     return std::move(result);
   }
   scan.faces.reserve(std::min(triangleCount, scan.maxFaces));
+  std::vector<alloy3d::metal::SkinPose> poses(data.skins_count);
+  if (!poses.empty())
+    for (ModelPart *part in model.parts)
+    {
+      auto pose = [part skinPose];
+      if (pose.skinIndex >= 0 && size_t(pose.skinIndex) < poses.size())
+        poses[pose.skinIndex] = pose;
+    }
   std::vector<bool> active(data.nodes_count, !data.scene);
   if (data.scene)
   {
@@ -467,14 +546,17 @@ Overlaps scanOverlaps(cgltf_data &data, NSString *file, MetalModel *model, size_
     auto &n = data.nodes[i];
     if (!active[i] || !n.mesh)
       continue;
-    simd_float4x4 pose;
-    if (![model rigTransformAtIndex:i transform:&pose])
+    simd_float4x4            world = matrix_identity_float4x4;
+    alloy3d::metal::SkinPose skin;
+    if (n.skin)
+      skin = poses[n.skin - data.skins];
+    else if (![model rigTransformAtIndex:i transform:&world])
     {
       result.skipped += n.mesh->primitives_count;
       continue;
     }
     for (size_t j = 0; j < n.mesh->primitives_count && !result.truncated(); ++j)
-      scan.read(n, i, j, pose);
+      scan.read(n, i, j, world, skin);
   }
   scan.run();
   return std::move(result);
@@ -539,6 +621,7 @@ NSDictionary *Overlaps::report(MetalModel *model, NSInteger selected, bool nearb
   }
   return @{
     @"triangles" : @(triangles),
+    @"skinned_triangles" : @(skinnedTriangles),
     @"skipped_primitives" : @(skipped),
     @"degenerate_triangles" : @(degenerate),
     @"truncated" : @(why != nil),

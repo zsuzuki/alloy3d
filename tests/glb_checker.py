@@ -361,3 +361,94 @@ with tempfile.TemporaryDirectory() as directory:
     assert not run(mesh, *camera, "--flicker")["flicker"]["suspect"]
     run(mesh, "--strict", "--near-mm", "0", expected=2)
     run(mesh, "--flicker", "--highlight-overlap", "0", expected=2)
+
+
+def animated_layers(path, variant=""):
+    # Skin 0 moves through a fixed triangle. Only primitive 1, triangle 1
+    # coincides. The parent and inverse bind cancel; mesh TRS must be ignored.
+    data, views, accessors = bytearray(), [], []
+
+    def add(kind, rows, code="f", **extras):
+        data.extend(bytes(-len(data) % 4))
+        start = len(data)
+        for row in rows:
+            data.extend(struct.pack("<" + code*len(row), *row))
+        views.append(dict(buffer=0, byteOffset=start, byteLength=len(data)-start))
+        accessors.append(dict(bufferView=len(views)-1, type=kind, count=len(rows),
+                              componentType={"f": 5126, "B": 5121, "H": 5123}[code], **extras))
+        return len(accessors)-1
+
+    points = []
+    for x in (4, 2, 0):
+        points.extend([(x, 0, 0), (x+1, 0, 0), (x, 1, 0)])
+    positions = add("VEC3", points, min=[0, 0, 0], max=[5, 1, 0])
+    joints = add("VEC4", [(0, 1, 0, 0)]*9, "H")
+    w = [(85, 170, 0, 0)]*9
+    if variant == "zero":
+        w[-1] = (0, 0, 0, 0)
+    weights = add("VEC4", w, "B", normalized=True)
+    attrs = dict(POSITION=positions, JOINTS_0=joints, WEIGHTS_0=weights)
+    parts = [dict(attributes=attrs.copy(), indices=add("SCALAR", [(i,) for i in indices], "H"))
+             for indices in (range(3), range(3, 9))]
+    if variant == "extra":
+        parts[1]["attributes"].update(JOINTS_1=joints, WEIGHTS_1=weights)
+    if variant == "morph":
+        parts[1]["targets"] = [dict(POSITION=positions)]
+        parts[0]["targets"] = [dict(POSITION=positions)]
+    if variant == "mask":
+        parts[1]["material"] = 0
+    target = dict(POSITION=add("VEC3", points[-3:], min=[0, 0, 0], max=[1, 1, 0]))
+    nodes = [dict(children=[1, 3, 4], translation=[2, 0, 0]),
+             dict(mesh=0, skin=0, translation=[0, 0, 10]), dict(mesh=1), {}, {},
+             dict(scale=[-1, 1, 1])]
+    ibm = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -2, 0, 0, 1)
+    skins = [dict(joints=[3, 4], inverseBindMatrices=add("MAT4", [ibm]*2))]
+    if variant == "mirrored":
+        # Mirror the target through a second palette. The front still faces +Z.
+        nodes[2]["skin"] = 1
+        skins.append(dict(joints=[5]))
+        target.update(POSITION=add("VEC3", [(0, 0, 0), (0, 1, 0), (-1, 0, 0)],
+                                   min=[-1, 0, 0], max=[0, 1, 0]),
+                      JOINTS_0=add("VEC4", [(0, 0, 0, 0)]*3, "B"),
+                      WEIGHTS_0=add("VEC4", [(1, 0, 0, 0)]*3))
+    times = add("SCALAR", [(0,), (2,)], min=[0], max=[2])
+    animations = []
+    for end in (.006, -.006):
+        keys = add("VEC3", [(0, 0, .006), (0, 0, end)])
+        animations.append(dict(samplers=[dict(input=times, output=keys)],
+                               channels=[dict(sampler=0, target=dict(node=4, path="translation"))]))
+    doc = dict(asset=dict(version="2.0"), scene=0, scenes=[dict(nodes=[0, 2, 5])],
+               nodes=nodes, meshes=[dict(primitives=parts), dict(primitives=[dict(attributes=target)])],
+               materials=[dict(alphaMode="MASK")], skins=skins, animations=animations,
+               buffers=[dict(byteLength=len(data))], bufferViews=views, accessors=accessors)
+    write_glb(path, doc, data)
+
+
+with tempfile.TemporaryDirectory() as directory:
+    mesh = Path(directory) / "skinned.glb"
+    animated_layers(mesh)
+    camera = ("--view", "front", "--ortho", "--size", "256x256")
+    for clip, t in ((0, 1), (1, 0), (1, 1.75)):
+        r = run(mesh, *camera, "--clip", str(clip), "--time", str(t), "--strict")
+        for scan in (r["overlaps"], r["near_faces"]):
+            assert scan["triangles"] == 4 and scan["skinned_triangles"] == 3
+            assert not scan["skipped_primitives"] and not scan["triangle_pairs"]
+    for t, key, gap, failure in ((".75", "near_faces", 1, "near_faces"), ("1", "overlaps", 0, "overlap")):
+        pose = ("--clip", "1", "--time", t)
+        r = run(mesh, *camera, *pose, "--strict", expected=4)
+        assert failure in r["strict_failures"] and "uninspected" not in r["strict_failures"]
+        r = run(mesh, *pose, "--near-mm", "2", "--highlight-overlap", "0")
+        group, = r[key]["groups"]
+        hit, = group["hits"]
+        assert group["nodes"] == [1, 2] and group["triangle_pairs"] == 1
+        assert hit["primitives"] == [1, 0] and hit["triangles"] == [1, 0]
+        assert abs(hit["gap_mm"] - gap) < 1e-5 and abs(hit["area_m2"] - .5) < 1e-5
+    animated_layers(mesh, "mirrored")
+    r = run(mesh, *camera, "--clip", "1", "--time", "1", "--strict", expected=4)
+    assert r["overlaps"]["skinned_triangles"] == 4 and r["overlaps"]["triangle_pairs"] == 1
+    for variant in ("extra", "mask", "zero", "morph"):
+        animated_layers(mesh, variant)
+        r = run(mesh, *camera, "--clip", "1", "--time", "1", "--strict", expected=4)
+        assert "uninspected" in r["strict_failures"] and not r["overlaps"]["triangle_pairs"]
+        assert r["overlaps"]["skipped_primitives"] == (2 if variant == "morph" else 1)
+        assert r["overlaps"]["skinned_triangles"] == (0 if variant == "morph" else 1)

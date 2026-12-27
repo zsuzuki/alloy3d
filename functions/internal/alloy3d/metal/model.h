@@ -20,6 +20,15 @@ struct ResourceFootprint
   uint64_t bytes;
   bool texture;
 };
+
+// Owner thread only. Borrowed from the part until its next pose update.
+// Matrices already include the inverse bind and map straight to model space.
+struct SkinPose
+{
+  int                            skinIndex = -1;
+  std::span<const simd_float4x4> matrices;
+  bool vertexMatrix(simd_uint4 joints, simd_float4 weights, simd_float4x4 &result) const;
+};
 }
 
 @interface ModelPart : NSObject
@@ -44,6 +53,7 @@ struct ResourceFootprint
 @property(readonly) bool                     hasIdentityTransform;
 // Copy the single rigid node transform without allocating a pose buffer.
 - (bool)getRigidTransform:(nonnull simd_float4x4 *)transform;
+- (alloy3d::metal::SkinPose)skinPose;
 @property(readonly) float                    occlusionStrength;
 @property(readonly) NSUInteger               indexCount;
 @property(readonly) MTLIndexType             indexType;

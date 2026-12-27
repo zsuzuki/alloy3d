@@ -33,6 +33,7 @@ struct Overlaps
 {
   std::vector<OverlapGroup> groups;
   size_t                    triangles = 0, skipped = 0, degenerate = 0, pairs = 0;
+  size_t                    skinnedTriangles = 0;
   size_t                    exactGroups = 0, nearPairs = 0;
   double                    nearMM     = 0;
   NSString                 *nearStop   = nil;

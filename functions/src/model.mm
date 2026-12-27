@@ -1188,6 +1188,30 @@ alloy3d::ModelTextureCacheStats alloy3d::GetModelTextureCacheStats()
   return {cache.textures.totalCostLimit, cache.created};
 }
 
+// Same four influences and normalization as SkinVertex in simple3d.metal.
+bool alloy3d::metal::SkinPose::vertexMatrix(simd_uint4 joints, simd_float4 weights,
+                                            simd_float4x4 &result) const
+{
+  if (matrices.empty())
+    return false;
+  const float sum = weights.x + weights.y + weights.z + weights.w;
+  if (!(sum > 0.000001f))
+  {
+    result = matrices[0];
+    return true;
+  }
+  weights /= sum;
+  result = simd_float4x4{};
+  for (int joint = 0; joint < 4; ++joint)
+  {
+    if (joints[joint] >= matrices.size())
+      return false;
+    for (int column = 0; column < 4; ++column)
+      result.columns[column] += matrices[joints[joint]].columns[column] * weights[joint];
+  }
+  return true;
+}
+
 @interface ModelPart ()
 - (void)configureMorph:(std::shared_ptr<const MorphTargets>)targets offset:(size_t)offset;
 - (void)applyMorphWeights:(const std::vector<float> &)weights;
@@ -1645,6 +1669,11 @@ alloy3d::ModelTextureCacheStats alloy3d::GetModelTextureCacheStats()
   return renderBounds_;
 }
 
+- (alloy3d::metal::SkinPose)skinPose
+{
+  return {skinIndex_, jointMatrices_};
+}
+
 // Shared vertex/index buffers are immutable after loading. Querying the current
 // CPU pose needs neither a duplicate vertex array nor a GPU synchronization.
 - (BOOL)getBounds:(alloy3d::Bounds3D *)bounds
@@ -1669,6 +1698,7 @@ alloy3d::ModelTextureCacheStats alloy3d::GetModelTextureCacheStats()
     return NO;
   const auto        stride      = rigidVertexStride_ ? rigidVertexStride_ : sizeof(GpuModelVertex);
   const auto        vertexCount = vertexBuffer_.length / stride;
+  const auto        pose        = [self skinPose];
   alloy3d::Bounds3D result;
   for (NSUInteger i = 0; i < indexCount_; ++i)
   {
@@ -1687,21 +1717,8 @@ alloy3d::ModelTextureCacheStats alloy3d::GetModelTextureCacheStats()
     {
       const auto &vertex  = vertices[index];
       local               = vertex.position;
-      auto        weights = vertex.weights;
-      const float sum     = weights.x + weights.y + weights.z + weights.w;
-      if (sum > 0.000001f)
-      {
-        weights /= sum;
-        transform = simd_float4x4{};
-        for (int joint = 0; joint < 4; ++joint)
-        {
-          if (vertex.joints[joint] >= jointMatrices_.size())
-            return NO;
-          for (int column = 0; column < 4; ++column)
-            transform.columns[column] +=
-                jointMatrices_[vertex.joints[joint]].columns[column] * weights[joint];
-        }
-      }
+      if (!pose.vertexMatrix(vertex.joints, vertex.weights, transform))
+        return NO;
     }
     const auto point = simd_mul(transform, simd_make_float4(local, 1));
     if (point.w == 0)
