@@ -12,6 +12,7 @@ from measure import distribution
 
 MODES = ('off', 'current', 'authored', 'both')
 AREAS = ('street', 'entry', 'inside', 'upper', 'high')
+CITY_AREAS = ('street', 'corner', 'lookup', 'elevated', 'high')
 FIELDS = ('selection_ms', 'cpu_ms', 'gpu_ms', 'interval_ms')
 
 
@@ -26,15 +27,16 @@ def summarize(rows):
     return result
 
 
-def check(rows, mode, expected):
-    if len(rows) != 1800:
+def check(rows, mode, expected, city=False):
+    areas, segment, limit = (CITY_AREAS, 160, 1600) if city else (AREAS, 360, 216)
+    if len(rows) != segment*len(areas):
         raise ValueError("incomplete route")
     signature = []
     for i, row in enumerate(rows):
-        if int(row['frame']) != i or row['area'] != AREAS[i//360] or int(row['shadows']):
+        if int(row['frame']) != i or row['area'] != areas[i//segment] or int(row['shadows']):
             raise ValueError(f'unexpected frame or shadow redraw at {i}')
         candidates, hidden, draws = (int(row[k]) for k in ('candidates', 'hidden', 'draws'))
-        if not 0 <= hidden <= candidates <= 216 or draws <= 0:
+        if not 0 <= hidden <= candidates <= limit or draws <= 0:
             raise ValueError(f'invalid counts at {i}')
         if hidden and (mode == 'off' or row['area'] == 'high'):
             raise ValueError(f'unexpected occlusion at {i}')
@@ -45,13 +47,26 @@ def check(rows, mode, expected):
         raise ValueError(f'no occlusion: {mode}')
 
 
-def compare(expected):
+def compare(expected, city=False):
+    high = 640 if city else 1440
     for i, rows in enumerate(zip(*(expected[m] for m in MODES))):
         base, old, new, both = rows
         if (len({c for c, _, _ in rows}) != 1 or both[1] < max(old[1], new[1])
                 or both[2] > min(old[2], new[2]) or max(old[2], new[2]) > base[2]
-                or (i >= 1440 and len(set(rows)) != 1)):
+                or (i >= high and len(set(rows)) != 1)):
             raise ValueError(f'visibility mismatch at frame {i}')
+
+
+def scenes(records):
+    if 'plain0' in records:
+        for i in range(8):
+            pair = [records[f'{k}{i}'] for k in ('plain', 'tiled')]
+            if pair[0]['sidecar_sha256'] != pair[1]['sidecar_sha256']:
+                raise ValueError(f'different authored walls for tower {i}')
+        return ('plain', 'tiled'), CITY_AREAS
+    if not {'clock', 'inn'} <= records.keys():
+        raise ValueError('missing building fixtures')
+    return tuple(k for k in ('clock', 'inn', 'detail') if k in records), AREAS
 
 
 def main():
@@ -62,6 +77,8 @@ def main():
     parser.add_argument('--verify', action='store_true')
     args = parser.parse_args()
     records = json.loads((args.inputs/'inputs.json').read_text())
+    models, areas = scenes(records)
+    city = areas == CITY_AREAS
     for key, record in records.items():
         for suffix, field in (('.glb', 'sha256'), ('.walls', 'sidecar_sha256')):
             if field in record and sha256((args.inputs/(key+suffix)).read_bytes()).hexdigest() != record[field]:
@@ -70,9 +87,8 @@ def main():
     env = dict(os.environ, MTL_DEBUG_LAYER='1' if args.verify else '0')
     exe = [args.build/'alloy3d_wall_bench', args.build/'shaders/shaders.metallib', args.inputs]
     report = {}
-    for key in ('clock', 'inn', 'detail'):
-        if key not in records:
-            continue
+    controls = {}
+    for key in models:
         folder = args.out/key
         folder.mkdir()
         if args.verify:
@@ -89,14 +105,18 @@ def main():
                     subprocess.run([*exe, key, 'time', mode], env=env, stdout=out, check=True)
                 with path.open() as source:
                     rows = list(csv.DictReader(source))
-                check(rows, mode, expected)
+                check(rows, mode, expected, city)
                 run = {'all': summarize(rows)}
-                for area in AREAS:
+                for area in areas:
                     run[area] = summarize([r for r in rows if r['area'] == area])
                 runs[mode].append(run)
                 print(key, order, mode, run['all']['draws'], 'draws, mean GPU interval',
                       round(run['all']['interval_ms']['mean'], 4), 'ms', flush=True)
-            compare(expected)
+            compare(expected, city)
+        if city:
+            for mode in ('off', 'authored'):
+                if controls.setdefault(mode, expected[mode]) != expected[mode]:
+                    raise ValueError(f'topology changed the control counts: {mode}')
         (folder/'summary.json').write_text(json.dumps(runs, indent=2)+'\n')
     if not args.verify:
         (args.out/'summary.json').write_text(json.dumps(report, indent=2)+'\n')

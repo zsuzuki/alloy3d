@@ -80,7 +80,7 @@ Apple M3 Ultra、macOS 27.3.1、Release、Metal、2560×1600、2x MSAA、方向�
 
 ## 再現手順
 
-Alloy3Dのルートで実行する。計測時のAlloyModelは `33aa316`。`--detail` を省くと基本の2棟だけで試せる。出力ディレクトリは毎回新しく作り、`inputs.json` でGLBと壁面のハッシュを検査する。
+Alloy3Dのルートで実行する。計測時はAlloyModel `33aa316` を使用した。その後、壁面生成処理をAlloyModelスキルに移したため、現在の生成には同スキルの `scripts/occlusion_walls.py` を含む版（`96535fd` で確認）を使う。3棟のGLB・壁面と保存した9画像が移行前とバイト単位で一致した。`--detail` を省くと基本の2棟だけで試せる。出力ディレクトリは毎回新しく作り、`inputs.json` でGLBと壁面のハッシュを検査する。
 
 ```sh
 mkdir -p build
@@ -94,4 +94,4 @@ python3 -B samples/river_town/measure_walls.py "$b" "$out/input" "$out/verify" -
 python3 -B samples/river_town/measure_walls.py "$b" "$out/input" "$out/timing"
 ```
 
-[ドライバ](measure_walls.py)は[Metalベンチ](wall_bench.mm)の出力から走行別CSVと `timing/summary.json` を作る。GPUなしの終了コード77は比較成功に含めない。通常のビルドやCTestには外部GLBもAlloyModelも不要。`town_walls` は人工的な開口、傾き、三角形順、表裏、計測の対照条件をPythonで検査する。
+[ドライバ](measure_walls.py)は[Metalベンチ](wall_bench.mm)の出力から走行別CSVと `timing/summary.json` を作る。GPUなしの終了コード77は比較成功に含めない。通常のビルドやCTestには外部GLBもAlloyModelも不要。`town_walls` はこの試験と[ビル街の試験](towers-ja.md)の入力と対照条件を検査する。開口、傾き、三角形順、表裏はAlloyModel側の `tests/test_occlusion_walls.py` で検査する。
