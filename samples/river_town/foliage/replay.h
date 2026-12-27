@@ -4,7 +4,7 @@
 
 namespace foliage
 {
-// Only used in the opt-in GRV2 app. A regular launch keeps manual input and separate batches.
+// A regular GRV2 launch keeps manual input and separate batches. Only the walk flags start replay.
 class Replay
 {
   Route       route;

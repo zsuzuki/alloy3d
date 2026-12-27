@@ -55,16 +55,29 @@ def run(root, stage):
             window_rows(profile)
 
 
+def check_split(mixed, split, mode):
+    # Matching pixels alone would not catch both paths using the same batches.
+    changed = 0
+    for a, b in zip(mixed, split, strict=True):
+        require(all(a[k] == b[k] for k in SCENE), f'changed scene in {mode} frame {a["frame"]}')
+        if a['draws'] != b['draws']:
+            require(0 < int(a['fading']) < int(a['near']), 'draw count changed without overlap')
+            changed += 1
+    require(changed, f'no batch split in {mode}')
+    return changed
+
+
 def compare_pixels(root):
     for mode, count, size in [('check', 14, 1600), ('walk-check', TICKS // 60, 2560)]:
         a, b = [root / f'{mode}-{v}' for v in ORDER[:2]]
-        rows = read(a / 'frames.csv')
+        rows, other = read(a / 'frames.csv'), read(b / 'frames.csv')
         require(len(rows) == count, f'incomplete {mode}')
-        for x, y in zip(rows, read(b / 'frames.csv'), strict=True):
+        changed = check_split(rows, other, mode)
+        for x, y in zip(rows, other, strict=True):
             f, g = a / x['file'], b / y['file']
-            require(x['area'] == y['area'] and f.stat().st_size == size * (size * 5 // 8) * 4
+            require(f.stat().st_size == size * (size * 5 // 8) * 4
                     and filecmp.cmp(f, g, shallow=False), f'pixel mismatch {f} vs {g}')
-        print(f'{mode}: {count} matching BGRA frames')
+        print(f'{mode}: {count} matching BGRA frames, {changed} with different draw counts')
 
 
 def window_rows(path):
@@ -142,14 +155,7 @@ def summary(root, display):
                 run.update(run_info)
             runs.append(run)
         if mode != 'display':
-            # A no-op split would also give identical images. Check that it actually reached
-            # the encoder, and that frames with a single kind of coverage kept their draw count.
-            changed = 0
-            for a, b in zip(groups['forks'], groups['split'], strict=True):
-                if a['draws'] != b['draws']:
-                    require(0 < int(a['fading']) < int(a['near']), 'draw count changed without overlap')
-                    changed += 1
-            require(changed, f'no batch split in {mode}')
+            check_split(groups['forks'], groups['split'], mode)
         totals = {}
         for v, rows in groups.items():
             totals[v] = {'all': stats(rows, fields)}

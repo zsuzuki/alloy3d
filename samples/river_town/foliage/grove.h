@@ -42,7 +42,7 @@ template <class Model> class Grove
 
 public:
   template <class Loader>
-  unsigned load(const Path &root, Loader loadModel, bool separateTransitions = false)
+  unsigned load(const Path &root, Loader loadModel, bool separateTransitions = true)
   {
     std::ifstream in(root / "trees.bin", std::ios::binary);
     in.exceptions(std::ios::badbit | std::ios::failbit);
@@ -57,7 +57,7 @@ public:
     for (unsigned i = 0; i < header[1]; ++i)
       branches.push_back(load("branch", i));
     batches.resize(branches.size());
-    if (separateTransitions)
+    if (separateTransitions && header[0] == 0x32565247) // Only the GRV2 five-shoot pack.
       transitions.resize(branches.size());
     crown = loadModel(root / "crown.glb");
     for (unsigned i = 0; i < header[2]; ++i)

@@ -132,8 +132,10 @@ void run(id<MTLDevice> d, const char *shader, const Path &root, const std::strin
   t                       = Clock::now();
   auto base               = load(root / "quarter.glb");
   if (test)
-    Check(grove.load(root, load, variant == "split") == (variant == "grove" ? 270u : 54u),
-          "wrong vegetation pack");
+  {
+    auto count = variant == "forks" ? grove.load(root, load, false) : grove.load(root, load);
+    Check(count == (variant == "grove" ? 270u : 54u), "wrong vegetation pack");
+  }
   double                     loadMs = elapsed(t);
   std::unordered_set<void *> seen;
   size_t                     bytes = 0;

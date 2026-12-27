@@ -16,7 +16,7 @@ trial=$(mktemp -d "$PWD/build/quarter-forks.XXXXXXXX")
 ln -s "$base/release" "$trial/release"
 PYTHONPATH="$PWD/../alloymodel" python3 -B "$exp/forks.py" "$grove" "$trial/forks"
 bash "$exp/build.sh" "$trial/release" "$base/quarter" "$trial/native" \
-  "$trial/forks" "$trial/CrescentForks.app"
+  "$trial/forks" "$trial/CrescentForks.app" --mixed
 "$trial/CrescentForks.app/Contents/MacOS/CrescentForks" --smoke
 python3 -B "$exp/compare.py" "$trial" "$grove" --forks "$trial/forks"
 python3 -B "$exp/report.py" "$trial" "$grove" "$trial/report" --forks "$trial/forks"
