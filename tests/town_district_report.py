@@ -57,7 +57,9 @@ def check_loads():
     reads = [(0, 'shell.glb', 5), (4, 'shell.glb', 1), (8, 'shell.glb', 3), (5, 'far.glb', 1)]
     events = distant + reads
     profile = dict(kind='both', sets=2, textures=10)
-    report = load_summary(dict(raw, events=events), True, profile)
+    starts = list(range(-len(distant), len(reads)))
+    report = load_summary(dict(raw, events=events, start_ms=starts, descriptions_ms=2), True, profile)
+    assert report['descriptions_ms'] == 2 and report['runtime_ms']['count'] == len(reads)
     assert report['components_ms']['shell'] == dict(count=3, total=9, median=3, p95=5,
                                                     p99=5, maximum=5)
     assert report['non_distant_ms']['total'] == 10 and report['non_distant_cells'] == 3
@@ -76,6 +78,8 @@ def check_loads():
         raise AssertionError('accepted an incomplete preload')
     for broken in [dict(events=events, final_textures=1), dict(events=events, peak_textures=-1),
                    dict(events=distant), dict(events=events[1:]+[distant[-1]]),
+                   dict(events=events, start_ms=starts[::-1]), dict(events=events, start_ms=[]),
+                   dict(events=events, descriptions_ms=-1),
                    *(dict(events=events+[e]) for e in [(256, 'far.glb', 2), (0, 'missing.glb', 0),
                                                       (4, 'far.glb', float('nan'))])]:
         try:
@@ -140,6 +144,8 @@ def check_stability():
         total = dict(count=count, over_120=late, over_60=slow, p99=5)
         sections = {k: dict(target_to_end_ms=dict(p99=9 if k == bad else 1000/120))
                     for k in ('flight', 'street', 'inside') if k != omit}
+        if bad == 'sweep':
+            sections['sweep'] = dict(target_to_end_ms=dict(p99=9))
         timeline = dict(all=dict(target_to_end_ms=total), by_area=sections,
                         longest_over_120=longest)
         return dict(waits=dict(approach=0, entrance=entrance), stability=stability_checks(timeline))
@@ -154,7 +160,8 @@ def check_stability():
                          ('no_consecutive_over_120', dict(longest=2)),
                          ('minimum_60', dict(slow=1)),
                          ('area_p99_120', dict(omit='street')),
-                         *(('area_p99_120', dict(bad=k)) for k in ('flight', 'street', 'inside'))]:
+                         *(('area_p99_120', dict(bad=k))
+                           for k in ('flight', 'street', 'inside', 'sweep'))]:
         runs['stream'][1] = result(**changes)
         assert {k for k, ok in paced_checks(runs).items() if not ok} == {key, 'target_120'}
     runs['stream'][1] = result()
@@ -266,7 +273,17 @@ def check_timeline():
     spans = timeline_spans(dict(row, kernel_end_ms=''), 11, False)
     assert spans['unresolved_ms'] == 6 and 'scheduling_ms' not in spans
     assert largest_stage(spans) == 'unresolved_ms'
+    # Two rounded CSV timestamps after the clock has passed 1,000 seconds.
+    long_run = dict(row, target_ms=1000283.32519531, cpu_begin_ms=1000283.39288,
+                    commit_begin_ms=1000284.12383, commit_end_ms=1000284.13562,
+                    kernel_begin_ms=1000284.1595, kernel_end_ms=1000284.32667,
+                    gpu_begin_ms=1000284.53087, gpu_end_ms=1000284.78263,
+                    collect_begin_ms=1000300.47058, collect_end_ms=1000300.47067,
+                    gpu_ms=0.25175)
+    spans = timeline_spans(long_run, 1000277.64842, True)
+    assert spans['target_to_end_ms'] == long_run['gpu_end_ms'] - long_run['target_ms']
     for changes in (dict(kernel_end_ms=13), dict(kernel_begin_ms='', kernel_end_ms='nan'),
+                    dict(long_run, gpu_ms=0.25174),
                     dict(gpu_ms=3), dict(gpu_begin_ms='nan'),
                     dict(cpu_begin_ms=14), dict(commit_end_ms=11), dict(collect_end_ms=19)):
         try:
@@ -311,6 +328,29 @@ def route():
 
 
 rows = list(route())
+
+
+def check_sweep():
+    extra = []
+    for cell in range(64):
+        levels = '3'*(6*cell) + '222222' + '3'*(6*(63-cell))
+        extra.append(dict(rows[-1], frame=len(rows)+cell, sample=rows[-1]['sample']+cell+1,
+                          area='sweep', building_levels=levels, requested_levels=levels))
+    extra.append(dict(rows[-1], frame=len(rows)+64, sample=rows[-1]['sample']+65))
+    result = summarize(rows + extra, True, False)
+    assert result['sweep'] == dict(cells=64, first_sample=rows[-1]['sample']+1, samples=65)
+    assert result['times']['sweep']['gpu_ms']['count'] == 64
+    images = select_frames(dict(r, shop_doors='0') for r in [rows[-1]]+extra)
+    assert len(images) == 66
+    for changes in (dict(building_levels='3'*384), dict(shop_lamps='1'*12), dict(area='street')):
+        try:
+            summarize(rows + extra[:2]+[dict(extra[2], **changes)]+extra[3:], True, False)
+        except ValueError:
+            continue
+        raise AssertionError(f'accepted incomplete sweep {changes}')
+
+
+check_sweep()
 assert summarize((dict(r, variant_id='c'*64) for r in rows), True, False)['variant_id'] == 'c'*64
 run = summarize(rows, True, False)
 assert run['visits'] == 24 and run['waits']['entrance'] == 1 and run['peak_bytes'] == 20

@@ -20,18 +20,20 @@ struct BuildingLoads
   using Clock = std::chrono::steady_clock;
   struct Event
   {
-    size_t      slot;
-    std::string name;
-    double      ms;
+    size_t            slot;
+    std::string       name;
+    double            ms;
+    Clock::time_point start;
   };
   std::vector<Event> events;
   NSHashTable       *observed = [NSHashTable weakObjectsHashTable];
+  double             descriptionsMs = 0, blockPositionsMs = 0;
   size_t             count = 0, bytes = 0, peakCount = 0, peakBytes = 0;
 
   void loaded(size_t slot, std::string_view file, Clock::time_point start, MetalModel *model)
   {
     const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-    events.push_back({slot, std::string(file), ms});
+    events.push_back({slot, std::string(file), ms, start});
     for (ModelPart *mesh in model.parts)
       for (auto texture : {mesh.texture,
                            mesh.normalTexture,

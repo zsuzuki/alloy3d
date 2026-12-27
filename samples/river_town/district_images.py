@@ -5,7 +5,7 @@ from itertools import zip_longest
 from pathlib import Path
 import subprocess
 
-from district import WARMUP, summarize
+from district import WARMUP, active_cells, summarize
 from district_variants import verify_pack
 
 
@@ -15,6 +15,7 @@ def select_frames(rows, *, include_late=False):
     keep = {}
     previous = None
     moving = False
+    seen_cells = set()
     for row in rows:
         late = False
         if include_late and previous and int(row['frame']) >= WARMUP:
@@ -31,6 +32,12 @@ def select_frames(rows, *, include_late=False):
             moving = changed
         if late or not previous or row['building_levels'] != row['requested_levels']:
             keep[int(row['frame'])] = row
+        if row.get('area') == 'sweep' and len(seen_cells) < 64 and (
+                not previous or previous['building_levels'] != row['building_levels']):
+            active = active_cells(row['building_levels'])
+            if active - seen_cells:
+                keep[int(row['frame'])] = row
+                seen_cells.update(active)
         previous = row
     if previous:
         keep[int(previous['frame'])] = previous
@@ -111,6 +118,8 @@ def main():
                '--verify', '--world-shadows']
     if args.variants:
         command.extend(('--variants', args.variants))
+    if 'sweep' in run:
+        command.append('--sweep')
     args.out.mkdir(parents=True)
     # Complete one run before starting the other. Do not time either replay.
     shown = list(replay(command, args.out, frames, 'building_levels', reference=True))

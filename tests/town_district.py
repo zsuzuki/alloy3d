@@ -75,7 +75,10 @@ def check_visits(rows, missing=None):
             assert row['door_target_open'] == str(int(not closed and not half))
     overviews = [r for r in rows if r['area'] == 'overview' and r['passage'] == 'advance']
     on, off = '111011' if missing == 'equipment' else '111111', '000000'
-    assert [r['shop_lamps'] for r in overviews] == [on + off, on + on, off + on, off + off]
+    expected = [on + off, on + on, off + on, off + off]
+    if any(r['area'] == 'sweep' for r in rows):
+        expected.append(off + off)
+    assert [r['shop_lamps'] for r in overviews] == expected
     if missing == 'far':
         for r in overviews[:2]:
             assert int(r['failed']) and r['building_levels'][ids.index('herbs')] in '01'
@@ -126,13 +129,16 @@ assert conflict.returncode == 1 and 'occlusion requires' in conflict.stderr
 
 def check_timeline():
     assert 'cpu_begin_ms' not in filtered[0]
-    args = [exe, shaders, manifest, '--district', '2', '--stream', '--timeline']
+    args = [exe, shaders, manifest, '--district', '2', '--stream', '--timeline', '--sweep', '--hz', '1']
     refused = subprocess.run([*args, '--verify'], capture_output=True, text=True)
     assert refused.returncode == 1 and 'excludes readback' in refused.stderr
     result = subprocess.run(args, capture_output=True, text=True, check=True)
     timed = list(csv.DictReader(result.stdout.splitlines()))
     assert timed and timed[0]['origin_s'] and not any(r['origin_s'] for r in timed[1:])
     check_visits(timed)
+    sweep = [r for r in timed if r['area'] == 'sweep']
+    assert len(sweep) == 16 + 3 * 5 + 30 - 1 and all(r['shop_lamps'] == '0'*12 for r in sweep)
+    assert timed[-1]['area'] == 'overview' and timed[-1]['resident_bytes'] == timed[0]['resident_bytes']
     for i, row in enumerate(timed):
         assert not row['pixel_hash'] and 'target_ms' not in row
         cpu, begin, sent, gpu, end, collect, done = (
@@ -150,9 +156,22 @@ check_timeline()
 
 
 def check_streamed(side, work, missing=None, data=root, optimized=False):
-    flags = ['--occlusion', '--share-positions'] if optimized else []
+    report = work / 'stream.loads.json'
+    flags = ['--occlusion', '--share-positions', '--load-report', report] if optimized else []
     rows = replay(side, '--stream', *flags, data=data)
     if optimized:
+        usage = json.loads(report.read_text())
+        assert 0 < usage['descriptions_ms'] < float(rows[0]['init_ms'])
+        assert 0 < usage['hlod_positions_ms'] < float(rows[0]['init_ms'])
+        assert len(usage['start_ms']) == len(usage['events'])
+        assert usage['start_ms'][0] < 0 < usage['start_ms'][-1]
+        assert usage['final_textures'] == usage['final_texture_bytes'] == 0
+        assert usage['peak_textures'] == 5 and usage['peak_texture_bytes'] > 0
+        assert usage['metal_before_bytes'] > 0 and usage['metal_after_bytes'] > 0
+        assert {slot for slot, name, ms in usage['events'] if name == 'distant.glb'} == set(
+            range(4 * side * side))
+        assert any(name == 'interior.glb' for _, name, _ in usage['events'])
+        assert all(ms >= 0 for _, _, ms in usage['events'])
         assert any(int(r['hidden_placements']) for r in rows)
         assert 0 < int(rows[0]['shared_position_draws']) <= int(rows[0]['draws'])
         assert int(rows[0]['scenery_position_bytes']) > 0
@@ -195,6 +214,29 @@ with tempfile.TemporaryDirectory() as temp:
     compare(shared, flight)
     assert all(int(r['shared_position_draws']) > 0 for r in shared)
     assert 'shared_position_draws' not in flight[0]
+    # Reuse the v1 files as a second input directory to exercise the native
+    # pack dispatch without an optional producer or new images. Content
+    # validation, including distinct counts, belongs to the Python preflight.
+    pack = work / 'variants'
+    pack.mkdir()
+    (pack / '1').symlink_to(root.resolve(), target_is_directory=True)
+    (pack / 'variants.json').write_text(json.dumps(dict(version=1, kind='both', sets=2, id='b'*64)))
+    report = work / 'preload.loads.json'
+    variant = replay(2, '--variants', pack, '--load-report', report, *flags[:-2])
+    compare(variant, flight)
+    assert all(r['variant_id'] == 'b'*64 for r in variant)
+    usage = json.loads(report.read_text())
+    assert 0 < usage['descriptions_ms'] < float(variant[0]['init_ms'])
+    assert usage['hlod_positions_ms'] == 0
+    assert max(usage['start_ms']) < 0
+    assert usage['peak_textures'] == usage['final_textures'] == 5
+    assert usage['peak_texture_bytes'] == usage['final_texture_bytes'] > 0
+    assert len(usage['events']) == 4 * 4 * 6
+    original = report.read_bytes()
+    conflict = subprocess.run([exe, shaders, manifest, '--district', '2', '--load-report', report],
+                              capture_output=True, text=True)
+    assert conflict.returncode == 1 and 'new district load report' in conflict.stderr
+    assert report.read_bytes() == original
     # Sharing validated JSON must not share preloaded GLBs across cells.
     # Subtract the block mesh, which grows even with shared source geometry.
     def individual_bytes(row):

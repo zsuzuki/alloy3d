@@ -32,13 +32,19 @@ inline simd_float3 DistrictOffset(size_t cell, unsigned side)
 
 // A1, B1, A2, B2. Use the same visit markers as the single block. Connecting
 // camera flights lift clear of the trees and pass outside the 110 m LOD band.
-inline std::vector<WalkPoint> DistrictWalk(float duration, unsigned hz, unsigned side)
+inline std::vector<WalkPoint> DistrictWalk(float duration, unsigned hz, unsigned side,
+                                           bool sweep = false)
 {
   const auto             visits = ShopWalk(duration, hz, true, true);
   std::vector<WalkPoint> path;
   constexpr simd_float3  eye{-237, 180, 145}, target{0, 0, -DistrictPitch / 2};
   path.push_back({0, eye, target, -1, VisitArea::Flight});
-  auto fly = [&](simd_float3 to, simd_float3 look, float seconds, size_t cell, unsigned lap)
+  auto fly = [&](simd_float3 to,
+                 simd_float3 look,
+                 float       seconds,
+                 size_t      cell,
+                 unsigned    lap,
+                 VisitArea   area = VisitArea::Flight)
   {
     const auto a = path.back();
     const auto n = std::max(1u, unsigned(seconds * hz));
@@ -49,7 +55,7 @@ inline std::vector<WalkPoint> DistrictWalk(float duration, unsigned hz, unsigned
                       i == n ? to : a.eye + (to - a.eye) * t,
                       i == n ? look : a.target + (look - a.target) * t,
                       -1,
-                      VisitArea::Flight,
+                      area,
                       lap,
                       1,
                       cell});
@@ -85,6 +91,22 @@ inline std::vector<WalkPoint> DistrictWalk(float duration, unsigned hz, unsigned
                                  [lap](const WalkPoint &p)
                                  { return p.visit == lap && p.area == VisitArea::Bank; })
                 ->time;
+  }
+  if (sweep)
+  {
+    // Leave all 24 visits and their checkpoints intact. Pass over the cluster
+    // of six shops in each tile, travelling 125 m in 5 seconds between them.
+    // The camera never operates a door or changes a lamp on this leg.
+    for (unsigned row = 0; row < side; ++row)
+      for (unsigned column = 0; column < side; ++column)
+      {
+        const float       x = float(row % 2 ? side - 1 - column : column) - float(side / 2);
+        const float       z = float(side / 2) - 1 - float(row);
+        const simd_float3 to{DistrictPitch * x + 11, 24, DistrictPitch * z};
+        fly(to, to + simd_float3{9, -22, -6}, row || column ? 5.f : 16.f, 0, 0, VisitArea::Sweep);
+      }
+    fly(eye, target, 30, 0, 0, VisitArea::Sweep);
+    path.back().area = VisitArea::Overview;
   }
   return path;
 }

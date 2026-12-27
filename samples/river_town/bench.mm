@@ -99,7 +99,7 @@ struct BuildingRun
   unsigned                    grid     = 0;
   bool                        district = false, allPlacements = false;
   bool                        timeline = false, occlusion = false;
-  bool                        sharePositions = false;
+  bool                        sharePositions = false, sweep = false;
   bool                        separate = false, pace = false;
   bool                        prioritize = false, adaptive = false;
   bool                        distanceLimit = false;
@@ -164,7 +164,7 @@ BuildingRun ParseBuilding(int argc, char **argv)
                 flag == "--lod-reference" || flag == "--capture" || flag == "--stream" ||
                 flag == "--pace" || flag == "--settle" || flag == "--all-placements" ||
                 flag == "--timeline" || flag == "--occlusion" || flag == "--share-positions" ||
-                flag == "--variants" || flag == "--load-report",
+                flag == "--variants" || flag == "--load-report" || flag == "--sweep",
             "unexpected district option");
     if (flag == "--verify" && !run.verify)
       run.verify = true;
@@ -176,6 +176,8 @@ BuildingRun ParseBuilding(int argc, char **argv)
       run.sharePositions = true;
     else if (run.district && flag == "--timeline" && !run.timeline)
       run.timeline = true;
+    else if (run.district && flag == "--sweep" && !run.sweep)
+      run.sweep = true;
     else if (run.district && flag == "--variants" && run.variants.empty() && i + 1 < argc)
     {
       run.variants = argv[++i];
@@ -1088,6 +1090,7 @@ struct BuildingBlock
   BuildingBlock(Harness &h, NSDictionary *town, const Building::Scene &base, const BuildingRun &run,
                 river_town::EquipmentState &state, river_town::BuildingLoads *loads)
   {
+    const auto                    started = loads ? Clock::now() : Clock::time_point{};
     NSArray                      *items = town[@"placements"];
     std::set<void *>              resident;
     const size_t                  types = 1 + run.additions.size();
@@ -1179,6 +1182,9 @@ struct BuildingBlock
           }
         }
       }
+    if (loads)
+      loads->descriptionsMs =
+          std::chrono::duration<double, std::milli>(Clock::now() - started).count();
     // Each slot still has its own model map or independent streaming keys.
     for (size_t slot = 0; slot < assets.size(); ++slot)
       assets[slot].prepare(h, run, sources[slot], resident, residentBytes, loads, slot);
@@ -1250,13 +1256,14 @@ struct BuildingBlock
     if (run.hlod)
       @autoreleasepool
       {
-        prepareBlocks(items, resident, run);
+        prepareBlocks(items, resident, run, loads);
         Check(run.distant == DistantEquipment::Live || !hlods.empty(),
               "distant experiment requires compatible HLOD");
       }
   }
 
-  void prepareBlocks(NSArray *items, std::set<void *> &resident, const BuildingRun &run)
+  void prepareBlocks(NSArray *items, std::set<void *> &resident, const BuildingRun &run,
+                     river_town::BuildingLoads *loads)
   {
     if (buildings.size() != cellSize * run.cells())
       return;
@@ -1323,7 +1330,13 @@ struct BuildingBlock
     hlods             = std::move(result);
     members           = std::move(ids);
     if (run.sharePositions)
+    {
+      const auto started = loads ? Clock::now() : Clock::time_point{};
       blockPositionBytes = PreparePositions(hlods, true);
+      if (loads)
+        loads->blockPositionsMs =
+            std::chrono::duration<double, std::milli>(Clock::now() - started).count();
+    }
     const auto before = stream ? stream->snapshot().bytes : residentBytes;
     for (size_t i = 0; i < (run.separate ? hlods.size() : 1); ++i)
     {
@@ -1631,17 +1644,25 @@ size_t VerifyEquipment(MetalModel *m, const river_town::BuildingState &building,
 }
 
 void WriteLoads(const Path &path, const river_town::BuildingLoads &loads, size_t initialMetal,
-                size_t finalMetal)
+                size_t finalMetal, Clock::time_point routeStart)
 {
-  auto rows = [NSMutableArray arrayWithCapacity:loads.events.size()];
+  auto rows   = [NSMutableArray arrayWithCapacity:loads.events.size()];
+  auto starts = [NSMutableArray arrayWithCapacity:loads.events.size()];
   for (const auto &e : loads.events)
+  {
     [rows addObject:@[ @(e.slot), [NSString stringWithUTF8String:e.name.c_str()], @(e.ms) ]];
+    const auto offset = std::chrono::duration<double, std::milli>(e.start - routeStart).count();
+    [starts addObject:@(offset)];
+  }
   NSArray *textures = loads.observed.allObjects;
   size_t   live     = 0;
   for (id<MTLTexture> texture in textures)
     live += texture.allocatedSize;
   auto report = @{
     @"events" : rows,
+    @"start_ms" : starts,
+    @"descriptions_ms" : @(loads.descriptionsMs),
+    @"hlod_positions_ms" : @(loads.blockPositionsMs),
     @"peak_textures" : @(loads.peakCount),
     @"peak_texture_bytes" : @(loads.peakBytes),
     @"final_textures" : @(loads.count),
@@ -1769,10 +1790,10 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
                         Vector(f[@"target"]),
                         run.holdHalf ? duration * .5f : time});
     }
-  auto                   path = run.district ? DistrictWalk(duration, run.hz, run.grid)
-                                : tour        ? ShopWalk(duration, run.hz, allBuildings)
-                                : run.visit ? VisitWalk(points, markers, duration, run.hz)
-                                            : Resample(points, run.hz);
+  auto                   path = run.district ? DistrictWalk(duration, run.hz, run.grid, run.sweep)
+                                : tour       ? ShopWalk(duration, run.hz, allBuildings)
+                                : run.visit  ? VisitWalk(points, markers, duration, run.hz)
+                                             : Resample(points, run.hz);
   std::vector<LodSample> reference;
   if (!run.reference.empty())
     reference = LodReference(
@@ -1908,8 +1929,15 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     std::cout << ',' << s.shadowBytes;
     if (run.visit)
     {
-      constexpr const char *areas[]   = {"street", "entrance", "inside", "exit", "bank",
-                                         "approach", "overview", "flight"};
+      constexpr const char *areas[]   = {"street",
+                                         "entrance",
+                                         "inside",
+                                         "exit",
+                                         "bank",
+                                         "approach",
+                                         "overview",
+                                         "flight",
+                                         "sweep"};
       constexpr const char *actions[] = {"advance", "wait", "blocked"};
       std::cout << ',' << point.visit << ',' << areas[size_t(point.area)] << ','
                 << actions[size_t(s.passage)] << ',' << s.targetOpen;
@@ -2000,7 +2028,6 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
       std::cout << ',';
       if (!i)
         std::cout << origin;
-      std::cout.precision(12);
       for (double stamp : {s.cpuBegin,
                            s.commitBegin,
                            s.commitEnd,
@@ -2254,7 +2281,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     // Cancelled requests can complete after pending drops to zero.
     // Join the loader before reading its events or enumerating weak textures.
     block.stream.reset();
-    WriteLoads(run.loadReport, *loads, initialMetal, h.device.currentAllocatedSize);
+    WriteLoads(run.loadReport, *loads, initialMetal, h.device.currentAllocatedSize, routeStart);
   }
 }
 
@@ -2678,7 +2705,7 @@ int main(int argc, char **argv)
             "[--no-cull] [--frames N] [--capture new-directory] OR shaders town_a.json "
             "--cargo-replay OR shaders town.json --equipment-replay OR shaders town.json "
             "--district 2|4|8 [--all-placements | --occlusion] [--share-positions] "
-            "[--variants directory] [--load-report new-file] "
+            "[--variants directory] [--load-report new-file] [--sweep] "
             "[--stream [--pace | --settle]] "
             "[--hz N] [--verify] "
             "[--timeline] [--world-shadows] [--lod-reference file] [--capture new-directory] "

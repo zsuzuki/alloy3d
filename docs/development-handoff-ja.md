@@ -2,9 +2,9 @@
 
 **まず[第5段階のゴールと達成状況](large-scene-plan-ja.md#第5段階のゴール)を確認する。** 目標は、広い景色から街に近づき、店に入り、別の街区を経て戻ったときに、表示も操作した状態も途切れないこと。今は[1km四方の統合試験](../samples/river_town/district-ja.md)で、画質・入退場・資源の解放・フレーム時間をまとめて判定できる。開発方針は [AGENTS.md](../AGENTS.md) を参照。
 
-**120fpsに向けた到達点**　[送信を終えたあとの長い待ち](../samples/river_town/gpu-wait-ja.md)には、Metalのドライバ処理中にメモリを固定する処理が集中する例があった。街路・店内ではCPU版Hi-Zで壁の奥を除外し、飛行中に多く見える樹木とHLODでは頂点の位置を共有した。[実時間の順逆比較](../samples/river_town/gpu-wait-ja.md#全経路の3条件を順逆で比較)で併用時のp99は4.884 / 4.979ms。先頭60枚を除く計35枚の8.33ms超過はいずれも単発で、16.67ms超は0枚。[起動直後](../samples/river_town/gpu-wait-ja.md#起動直後の60枚)には両走とも最初の3枚が遅れた。これはオフスクリーンの結果で、接続画面は60Hzまで。既定の描画は変えていない。
+**120fpsの判定**　CPU版Hi-Zと頂点共有を併用した[従来の順逆比較](../samples/river_town/gpu-wait-ja.md#全経路の3条件を順逆で比較)では合格したが、[外観とテクスチャの4条件を比べた8走](../samples/river_town/district-variants-ja.md#通常経路の120hz走行)では基準を含めて未達。外観256種類・画像320枚では全体p99が5.149 / 5.295ms、8.33ms以内が99.886 / 99.888%。連続超過と16.67ms超過が残った。計192回の入退場で待ちはなく、超過とLODの遅れを含む1,711視点の画像も一致した。オフスクリーンの結果で、実表示の120fpsは未確認。既定の描画は変えていない。
 
-**再開時**　[HLODとHi-Zの関係、次の優先順位](large-scene-plan-ja.md#hlodとhi-zの位置づけ)を参照。[街区の準備](../samples/river_town/district-ja.md#実行する)が済んでいれば、`python3 -B samples/river_town/district.py "$b" "$t" "$out/combined" --pace --timeline --occlusion --share-positions` で1走約13分。視錐台だけの基準から順逆で比較する場合は[6走行の手順](../samples/river_town/gpu-wait-ja.md#頂点共有の比較手順)を使う。次は実データの種類を増やしたときの読み込みと常駐量、対応画面がある場合は表示間隔を確認する。
+**再開時**　[HLODとHi-Zの関係](large-scene-plan-ja.md#hlodとhi-zの位置づけ)と[検証の区切り](large-scene-plan-ja.md#検証の区切り)を参照。並行作業中でも、制作側の確定版をコピーし、比較用の入力を[別の出力先に用意](../samples/river_town/district-variants-ja.md#入力を用意する)できる。通常経路は `python3 -B samples/river_town/district.py "$b" "$t" "$out/combined" --pace --occlusion --share-positions --variants "$out/packs/both"` で約13分。街全体の読み込みと解放を見る場合は[全64街区を通過](../samples/river_town/district-variants-ja.md#全64街区を通過する)する。合格するまで同じ走行を繰り返さない。
 
 ## 最初の10分
 
@@ -205,5 +205,5 @@ walk --hz 60 --level 0 > "$out/fixed2.csv"
 ### 次に何を測るか
 
 1. [街の計測](../samples/river_town/district-ja.md#遅れた場面の探し方)では `--timeline` を使い、全速の `--hz 120` と実時間の `--pace` を分ける。[3条件を順逆で比較](../samples/river_town/gpu-wait-ja.md#頂点共有の比較手順)する場合は `--compare-occlusion --compare-positions` を加える。`timeline.by_area` で飛行と街路・店内を分け、`largest_at_start` と `first_over_120` で超過の先頭を調べる。ドライバ処理、前のGPU実行との重なり、3枚後の再利用待ちを二重に数えない。旧ログの1,271枚の超過には時刻がなく、原因は未確定。入口の待ちが出た場合は対象部材の要求と到着を調べる。計測後、`district_images.py --include-late` で予算を超えた視点も画像比較する。
-2. 予算内なら、次の規模で増える要素を一つ変える。優先は異なる建物・テクスチャを使う街区での初回表示と最大常駐量。制作側に新しい出力がある場合だけ、既存街区と分けて照合する。[場面の設計](large-scene-samples-ja.md)・[資産の分担](river-town-assets-ja.md)
+2. 初期化は `descriptions_ms` と `hlod_positions_ms`、メモリは建物からの参照量と解放後にも生存するテクスチャ、プロセス全体の最大RSSを分けて見る。制作側に新しい出力がある場合は既存街区と分けて照合する。[場面の設計](large-scene-samples-ja.md)・[資産の分担](river-town-assets-ja.md)
 3. GPU選別、永続配置、影の分離、GPU版Hi-Zは、対応する区間が予算を超える場合に比較する。GPU版Hi-Zは深度の保存・縮小、判定と間接描画を含めてCPU版と比べる。街区ID、扉、距離のしきい値はサンプル側に残す。一般のGLB読み込みに街固有の設定や外部資産を要求しない。

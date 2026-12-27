@@ -59,9 +59,13 @@ def timeline_spans(row, previous_end, paced):
         float(row[k + '_ms']) for k in ('cpu_begin', 'commit_begin', 'commit_end', 'gpu_begin',
                                         'gpu_end', 'collect_begin', 'collect_end'))
     start = float(row['target_ms']) if paced else previous_end
+    # Older 12-digit CSVs round timestamps to 0.00001 ms after 1,000 seconds.
+    # Allow for conversion to float at both endpoints of the duration check.
+    # Frame budgets below still use the original timestamps.
+    duration_tol = 1e-5 + 2 * math.ulp(end)
     if not (0 <= cpu <= begin <= sent <= collect <= done < math.inf and
             begin <= gpu < end <= done and 0 <= previous_end <= end and 0 <= start <= end and
-            math.isclose(end - gpu, float(row['gpu_ms']), rel_tol=1e-5, abs_tol=1e-5)):
+            math.isclose(end - gpu, float(row['gpu_ms']), rel_tol=1e-5, abs_tol=duration_tol)):
         raise ValueError(f"invalid command timeline at frame {row['frame']}")
     budget = 'target_to_end_ms' if paced else 'gpu_interval_ms'
     result = {budget: end - start, 'commit_call_ms': sent - begin,
@@ -109,10 +113,11 @@ def stability_checks(timeline):
     """Evaluate one paced run after warmup. Never pool the two orders."""
     total = timeline['all']['target_to_end_ms']
     sections = timeline['by_area']
+    areas = AREAS + (('sweep',) if 'sweep' in sections else ())
     # Use counts, not the rounded percentage or a rounded 8.33 ms.
     checks = dict(
         area_p99_120=all(area in sections and
-                         sections[area]['target_to_end_ms']['p99'] <= 1000/120 for area in AREAS),
+                         sections[area]['target_to_end_ms']['p99'] <= 1000/120 for area in areas),
         at_least_99_9_percent=total['over_120'] * 1000 <= total['count'],
         no_consecutive_over_120=timeline['longest_over_120'] <= 1,
         minimum_60=total['over_60'] == 0)
@@ -130,6 +135,12 @@ def load_summary(raw, stream, variants=None):
             data['final_texture_bytes'] > data['peak_texture_bytes'] or
             (stream and (data['final_textures'] or data['final_texture_bytes']))):
         raise ValueError('invalid building texture accounting')
+    for key in ('descriptions_ms', 'hlod_positions_ms'):
+        if key in raw:
+            ms = raw[key]
+            if type(ms) not in (int, float) or not 0 <= ms < math.inf:
+                raise ValueError(f'invalid {key}')
+            data[key] = ms
     groups = {name: [] for name in COMPONENTS}
     slots = {name: set() for name in COMPONENTS}
     cells, near, shells = set(), set(), set()
@@ -163,10 +174,26 @@ def load_summary(raw, stream, variants=None):
         return dict(count=count, total=sum(values), median=mid, p95=p95, p99=p99, maximum=peak)
 
     data['components_ms'] = {k: stats(v) for k, v in groups.items() if v}
+    if 'start_ms' in raw:
+        starts = raw['start_ms']
+        if (len(starts) != len(raw['events']) or
+                not all(type(t) in (int, float) and math.isfinite(t) for t in starts) or
+                any(a > b for a, b in zip(starts, starts[1:]))):
+            raise ValueError('invalid building load start times')
+        runtime = [event[2] for start, event in zip(starts, raw['events']) if start >= 0]
+        if bool(runtime) != stream:
+            raise ValueError('unexpected runtime building loads')
+        if stream:
+            data['runtime_ms'] = timings(runtime)
     data['non_distant_ms'] = stats([ms for k, values in groups.items() if k != 'distant'
                                    for ms in values])
     data.update(non_distant_cells=len(cells), non_distant_types=len(near), shell_types=len(shells))
     return data
+
+
+def active_cells(levels):
+    """Each of the six buildings has left the static, distant exterior."""
+    return {i // 6 for i in range(0, len(levels), 6) if '3' not in levels[i:i+6]}
 
 
 def summarize(rows, stream, paced):
@@ -195,6 +222,7 @@ def summarize(rows, stream, paced):
     shared_draws = []
     occlusion_peak = 0
     overviews = []
+    sweep_start, sweep_cells = None, set()
     for i, r in enumerate(rows):
         if (int(r['frame']) != i or int(r['sample']) != point or r['pixel_hash'] or
                 r.get('failed', '0') != '0' or r['passage'] not in ('advance', 'wait') or
@@ -229,6 +257,20 @@ def summarize(rows, stream, paced):
             if i >= WARMUP:
                 shared_draws.append(count)
         area = r['area']
+        if area == 'sweep':
+            if (len(overviews) != 4 or r['shop_lamps'] != '0'*12 or
+                    r['passage'] != 'advance'):
+                raise ValueError('invalid district sweep')
+            if sweep_start is None:
+                if (prev['area'] != 'overview' or prev['resident_bytes'] != first['resident_bytes'] or
+                        prev['building_levels'] != '3'*384):
+                    raise ValueError('sweep started before the ordinary route ended')
+                sweep_start = point
+                samples['sweep'] = {}
+            if r['building_levels'] != prev['building_levels']:
+                sweep_cells.update(active_cells(r['building_levels']))
+        elif sweep_start is not None and area != 'overview':
+            raise ValueError('ordinary visit after district sweep')
         if r['passage'] == 'advance':
             point += 1
             if area in passed:
@@ -298,7 +340,7 @@ def summarize(rows, stream, paced):
             if 'draws' in r:
                 draws.append(int(r['draws']))
             groups = ['all']
-            if area in AREAS:
+            if area in AREAS or area == 'sweep':
                 groups.append(area)
             if r['building_levels'] != prev['building_levels']:
                 groups.append('switch')
@@ -321,9 +363,15 @@ def summarize(rows, stream, paced):
                     # Reuse of the same in-flight slot waits for GPU completion.
                     slowest['commit_interval_3_later_ms'] = float(r['commit_interval_ms'])
         prev = r
+    expected = ['111111000000', '1'*12, '000000111111', '0'*12]
+    if sweep_start is not None:
+        expected.append('0'*12)
+        if len(sweep_cells) != 64:
+            raise ValueError(f'sweep displayed all six individual buildings in {len(sweep_cells)}/64 '
+                             'cells; check loading delays or use --pace for real-time loading')
     if (not prev or point - WARMUP < 1800 or prev['area'] != 'overview' or
             prev['passage'] != 'advance' or any(v != VISITS for v in passed.values()) or
-            overviews != ['111111000000', '1'*12, '000000111111', '0'*12]):
+            overviews != expected):
         raise ValueError('incomplete district route or insufficient samples')
     if (prev['building_levels'] != '3'*384 or
             prev['resident_bytes'] != first['resident_bytes'] or (stream and (
@@ -338,6 +386,9 @@ def summarize(rows, stream, paced):
                   first_frame_ms=float(first['first_frame_ms']),
                   initial_bytes=int(first['resident_bytes']), peak_bytes=peak,
                   peak_rss_bytes=int(prev['peak_rss_bytes']), times=stats)
+    if sweep_start is not None:
+        result['sweep'] = dict(first_sample=sweep_start, cells=len(sweep_cells),
+                               samples=point - sweep_start)
     if draws:
         result['median_draws'] = median(draws)
     if 'variant_id' in first:
@@ -400,7 +451,7 @@ def report_latency(timeline):
           f" over 16.67ms={elapsed['over_60']}")
     print(f"  commit to GPU p99={waiting['p99']:.3f}ms max={waiting['maximum']:.3f}ms,"
           f" late runs={sum(heads.values())}, longest span at start={heads}")
-    for area in AREAS:
+    for area in (*AREAS, 'sweep'):
         section = timeline['by_area'].get(area)
         if section:
             total = section['target_to_end_ms']
@@ -468,7 +519,10 @@ def main():
     packs.add_argument('--compare-variants', type=Path,
                        help='baseline, buildings, textures, both and reverse (~102 min with --pace)')
     parser.add_argument('--profile-loads', action='store_true',
-                        help='measure GLB reads and textures (automatic for variant runs)')
+                        help='measure GLB reads and textures (automatic with variants or sweep)')
+    parser.add_argument('--sweep', action='store_true',
+                        help='append a low flight across all 64 cells (361 additional seconds, '
+                             'use --pace to allow time for streaming)')
     parser.add_argument('--timeline', action='store_true',
                         help='align CPU, driver and GPU timestamps and report deadline misses')
     rate = parser.add_mutually_exclusive_group()
@@ -493,17 +547,20 @@ def main():
                args.town / 'assets/town.json', '--district', '8', '--hz', str(hz)]
     if args.pace:
         command.append('--pace')
+    if args.sweep:
+        command.append('--sweep')
     if timeline:
         command.append('--timeline')
     args.out.mkdir(parents=True)
     runs = {}
+    profile_loads = args.profile_loads or args.sweep or bool(profiles)
     for i, (mode, options) in enumerate(order):
         path = args.out / f'{i+1}-{mode}.csv'
         stream = mode.endswith('stream')
         flags = (['--stream'] if stream else []) + list(options)
         profile = profiles[flags[flags.index('--variants')+1]] if '--variants' in flags else None
         log = path.with_suffix('.loads.json')
-        if args.profile_loads or profiles:
+        if profile_loads:
             flags.extend(('--load-report', log))
         with path.open('x') as output:
             status = subprocess.run(command + flags, stdout=output,
@@ -514,6 +571,8 @@ def main():
             run = summarize(csv.DictReader(source), stream, args.pace)
         if timeline and 'timeline' not in run:
             raise ValueError('missing command timeline')
+        if args.sweep != ('sweep' in run):
+            raise ValueError('unexpected district route')
         if ('--occlusion' in flags) != ('occlusion' in run):
             raise ValueError('unexpected occlusion data')
         if ('--share-positions' in flags) != ('shared_positions' in run):
@@ -522,8 +581,10 @@ def main():
             raise ValueError('unexpected district variant')
         if profile:
             run['variants'] = profile
-        if args.profile_loads or profiles:
+        if profile_loads:
             load = run['loading'] = load_summary(json.loads(log.read_text()), stream, profile)
+            if args.sweep and load['non_distant_cells'] != 64:
+                raise ValueError('sweep did not load all 64 cells')
             timing = load['non_distant_ms']
             print(f"  {timing['count']} non-distant reads {timing['total']:.1f}ms"
                   f" p99={timing['p99']:.3f}ms, peak {load['peak_textures']} active textures,"

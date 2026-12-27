@@ -20,7 +20,8 @@ enum class VisitArea
   Bank,
   Approach,
   Overview,
-  Flight
+  Flight,
+  Sweep
 };
 inline bool NeedsInterior(VisitArea area)
 {

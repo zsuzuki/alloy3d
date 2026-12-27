@@ -698,6 +698,37 @@ void CheckDistrict()
     }
     Check(visits == 4 && std::ranges::all_of(doors, [](float t) { return t == 0; }),
           "district did not return to its initial state");
+    if (!hz)
+      continue;
+    const auto extended = DistrictWalk(.9f, hz, 8, true);
+    Check(extended.size() == path.size() + 361 * hz, "wrong district sweep duration");
+    for (size_t i = 0; i < path.size(); ++i)
+      Check(path[i].time == extended[i].time && path[i].area == extended[i].area &&
+                simd_equal(path[i].eye, extended[i].eye) &&
+                simd_equal(path[i].target, extended[i].target),
+            "sweep changed the original visits");
+    for (size_t i = path.size(); i < extended.size(); ++i)
+    {
+      const auto &p = extended[i];
+      Check(p.time > extended[i - 1].time && p.doorTime < 0 &&
+                p.area == (i + 1 == extended.size() ? VisitArea::Overview : VisitArea::Sweep) &&
+                simd_length_squared(simd_cross(p.target - p.eye, simd_float3{0, 1, 0})) > 1e-8f,
+            "invalid district sweep point");
+    }
+    uint64_t covered = 0;
+    for (size_t i = 0; i < 64; ++i)
+    {
+      const auto j = path.size() - 1 + (16 + 5 * i) * hz;
+      if (i)
+        Check(simd_distance(extended[j].eye, extended[j - 5 * hz].eye) == DistrictPitch,
+              "sweep skipped a neighbouring cell");
+      for (size_t cell = 0; cell < 64; ++cell)
+        if (simd_equal(extended[j].eye, DistrictOffset(cell, 8) + simd_float3{11, 24, 0}))
+          covered |= uint64_t{1} << cell;
+    }
+    Check(covered == UINT64_MAX && simd_equal(extended.back().eye, path.front().eye) &&
+              simd_equal(extended.back().target, path.front().target),
+          "district sweep missed a cell or failed to return to the overview");
   }
 }
 
