@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="ja"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>波音大通り ｜ 配送車のヘッドライト</title>
+<style>
+:root{color-scheme:dark;--bg:#0a1018;--panel:#111c28;--line:#293948;--fg:#f4f6f8;--sub:#aabccf;--a:#6cdbd0;--b:#ffbf70;--cut:44%}
+*{box-sizing:border-box}
+body{margin:0;color:var(--fg);background:var(--bg);font:14px/1.6 -apple-system,BlinkMacSystemFont,"Hiragino Sans",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1360px;margin:auto;padding:26px 32px 64px}
+h1,h2,p,figure,fieldset{margin:0}
+h1{font-size:clamp(21px,2.25vw,32px);line-height:1.4;letter-spacing:.015em}
+h2{font-size:18px}
+button,select,a.control{cursor:pointer;font:inherit;min-height:38px;padding:7px 14px;border:1px solid #3b4d60;color:var(--fg);background:#1a2837;border-radius:7px;text-decoration:none;white-space:nowrap}
+button:hover,select:hover,a.control:hover{background:#283c51}
+button[aria-pressed=true],button.primary{color:#12191f;border-color:var(--b);background:var(--b);font-weight:650}
+button:disabled{opacity:.4;cursor:default}
+select{width:100%;padding-right:22px}
+:focus-visible{outline:3px solid var(--a);outline-offset:3px}
+header,.row,.title,.transport,.legend,.stats,.summary,.rail{display:flex;align-items:center;gap:10px}
+header,.title,.rail,.stats{justify-content:space-between}
+header{margin-bottom:20px}
+header span{display:inline-block;letter-spacing:.14em;font:600 11px ui-monospace,monospace;color:var(--a);margin-bottom:6px}
+header a{margin-left:6px}
+.work{display:grid;grid-template-columns:minmax(0,1fr) 318px;gap:20px;align-items:start}
+.panel{border:1px solid var(--line);border-radius:12px;background:var(--panel);padding:18px;min-width:0}
+.note,.tag,small{color:var(--sub);font-size:12.5px;line-height:1.65}
+small{display:block}
+.tag{display:inline-flex;gap:8px;align-items:center}
+.tag::before,.key::before{content:"";display:inline-block;width:10px;height:3px;border-radius:3px;background:var(--t);vertical-align:middle}
+.a{--t:var(--a)}
+.b{--t:var(--b)}
+.tag.a,.tag.b,.key{color:var(--t);font-weight:600}
+.key::before{margin-right:7px}
+.stage{position:relative;overflow:hidden;isolation:isolate;border-radius:11px;aspect-ratio:16/9;background:#060a10;border:1px solid #304152;touch-action:none;cursor:ew-resize}
+.stage canvas,.stage .image{position:absolute;inset:0;width:100%;height:100%}
+.stage .image:nth-of-type(2){clip-path:inset(0 0 0 var(--cut))}
+.stage.together .image:nth-of-type(2){clip-path:none}
+.stage.together{cursor:default}
+.stage.together #edge,.stage.together #captionA{display:none}
+.stage.zoom canvas{transform:scale(2.1);transform-origin:44% 47%}
+.corner{position:absolute;top:12px;padding:6px 11px;background:#081019e8;border-radius:5px;border-left:3px solid var(--t);font-size:12px;font-weight:600;pointer-events:none}
+#captionA{left:12px}
+#captionB{right:12px}
+#edge{position:absolute;top:0;bottom:0;width:2px;background:#fff9eb;box-shadow:0 0 8px #000;left:var(--cut);transform:translateX(-50%)}
+#edge b{display:grid;place-items:center;position:absolute;left:-16px;top:65%;width:34px;height:34px;border-radius:50%;background:#fff9eb;color:#0b1520;font-size:17px}
+#notice{position:absolute;inset:40% 5% auto;text-align:center;color:var(--fg);text-shadow:0 1px 6px black}
+.rail{margin:12px 0;flex-wrap:wrap}
+.rail .row{gap:6px}
+.rail button{font-size:13px;min-height:35px;padding:6px 12px}
+.clock{font:14px ui-monospace,Menlo,monospace;color:#d4e0ec}
+.clock strong{color:var(--b);font-size:16px}
+.transport{gap:5px}
+.transport button{padding:5px 11px;font-size:13px}
+#play{width:108px}
+.transport output{white-space:nowrap}
+.chart{position:relative;cursor:crosshair;touch-action:none;background:linear-gradient(#9ab4d40e 1px,transparent 1px);background-size:100% 25%;margin:11px 4px 0}
+.chart svg{width:100%;height:84px;display:block;overflow:visible}
+polyline{stroke:var(--t);fill:none;stroke-width:2;stroke-linejoin:round;vector-effect:non-scaling-stroke}
+line{stroke:#fff;vector-effect:non-scaling-stroke}
+input[type=range]{display:block;width:100%;margin:0;accent-color:var(--b);cursor:pointer}
+.ticks{display:flex;justify-content:space-between;color:var(--sub);font:11px ui-monospace,monospace;margin:5px 2px 0}
+.chartPanel{padding:14px 16px}
+.chartPanel .title{flex-wrap:wrap;gap:5px}
+#measure{width:auto;font-size:13px;min-height:30px;padding:4px 12px}
+#truth{stroke:#c2d2e9;stroke-width:1.5;stroke-dasharray:3 3}
+.legend{font-size:12px;flex-wrap:wrap}
+.legend .key{font-family:ui-monospace,monospace}
+aside h2{margin-bottom:12px}
+aside label{display:block;margin:11px 0}
+aside label span{margin-bottom:5px}
+.quick{display:grid;grid-template-columns:repeat(3,1fr);gap:5px;margin:15px 0 17px}
+.quick button{padding:6px 3px;font-size:12px;min-height:32px}
+.stats{border-top:1px solid var(--line);padding:11px 0;align-items:baseline}
+.stats strong{font-size:17px;font-weight:600;color:var(--b);white-space:nowrap}
+.launch{display:grid;grid-template-columns:repeat(13,minmax(0,1fr));gap:4px;margin:10px 0 18px;font-size:12px;color:var(--sub);text-align:center}
+.launch .pair{height:72px;display:flex;align-items:end;justify-content:center;gap:2px;border-bottom:1px solid #496075;background:linear-gradient(transparent 49%,#253948 50%,transparent 51%)}
+.launch i{display:block;width:28%;max-width:17px;background:var(--t);border-radius:2px 2px 0 0}
+.launch span{display:block;margin-top:3px}
+.stats small{font-size:13px}
+#explain{margin:10px 0 0;font-size:13px;color:#dbe4ec}
+.summary{margin-top:18px;gap:14px;padding:15px 18px;border-radius:9px;border-left:3px solid var(--a);background:#11242c}
+.summary b{white-space:nowrap;color:var(--a)}
+.results{margin-top:24px}
+.scroll{overflow-x:auto;margin:10px 0 12px}
+table{border-collapse:collapse;text-align:right;width:100%;white-space:nowrap;font-size:13px}
+td,th{padding:10px 12px;border-bottom:1px solid #293947}
+th:first-child,td:first-child{text-align:left}
+th{font-size:12px;color:var(--sub);font-weight:500}
+td:first-child{font-weight:600}
+tr.selected{background:#3a3229;color:#ffdaa8}
+footer{padding:22px 6px 8px}
+details{margin-top:16px}
+summary{cursor:pointer}
+details p{margin:8px 0}
+dialog{padding:14px;background:var(--panel);color:var(--fg);border:1px solid #486174;border-radius:10px;width:min(94vw,1220px)}
+dialog::backdrop{background:#02060dd9}
+dialog video{display:block;width:100%;max-height:75vh;background:black;margin-top:12px}
+dialog h2{font-size:16px}
+@media(max-width:1050px){main{padding:18px}.work{grid-template-columns:minmax(0,1fr) 284px;gap:12px}.panel{padding:14px}.stats{padding:9px 0}.note{font-size:12px}}
+@media(max-width:840px){main{padding:14px}.work{grid-template-columns:1fr}header{margin-bottom:14px}aside{display:grid;grid-template-columns:1fr 1fr;column-gap:14px}aside h2,.quick,#explain,aside>small{grid-column:1/-1}aside h2{margin-bottom:0}.stats{flex-wrap:wrap;gap:4px}header a.control{display:none}.rail{gap:8px}.summary{align-items:flex-start;flex-direction:column;gap:5px}}
+@media(max-width:560px){main{padding:12px 10px 28px}header button{font-size:12px;min-height:34px;padding:5px 9px}header span{font-size:9px}h1{font-size:18px}.panel{padding:12px}.rail button{font-size:12px;padding:6px 9px}.rail .row{order:1}.transport{width:100%;justify-content:space-between}.clock{font-size:12px}.corner{font-size:10px;padding:4px 6px;top:7px}#captionA{left:7px}#captionB{right:7px}.chartPanel .title{flex-wrap:wrap;gap:4px}.chart svg{height:63px}aside{column-gap:9px}aside select{font-size:12px;padding:6px 2px}aside label{min-width:0}.quick{margin:2px 0 12px}.stats{display:block}.stats strong{font-size:16px}.stats small{font-size:11px}.results .title{flex-wrap:wrap}.summary{font-size:13px}.note{font-size:11px}}
+</style></head>
+<body><main>
+<header>
+<div><span>ALLOY3D　/　波音大通り　　西側横断歩道</span><h1>配送車のヘッドライトと間接光</h1></div>
+<div><button id="film" class="primary">▶ 動画 15秒</button><a class="control" href="{{MOVIE}}">MP4 を開く</a></div>
+</header>
+<div class="work">
+<section>
+<figure class="stage" id="stage" aria-label="左右の照明を比較。境界を動かすにはドラッグか左右キーを使用">
+<div class="image"><canvas id="left"></canvas></div><div class="image"><canvas id="right"></canvas></div>
+<div class="corner a" id="captionA"></div><div class="corner b" id="captionB"></div>
+<div id="edge" tabindex="0" role="slider" aria-label="比較境界" aria-valuemin="0" aria-valuemax="100" aria-valuenow="44"><b>↔</b></div>
+<div id="notice" role="status">描画結果を読み込み中…</div>
+</figure>
+<div class="rail">
+<div class="row"><button id="diff" aria-pressed="false">差分 ×16</button><button id="zoom" aria-pressed="false">運転席を拡大</button><button id="swap">左右入替</button></div>
+<div class="transport"><button id="prev" aria-label="1フレーム戻る">◀</button><button id="play">▶ 1/8 倍速</button><button id="next" aria-label="1フレーム進む">▶</button><output id="time" class="clock"></output></div>
+</div>
+<div class="panel chartPanel">
+<div class="title"><select id="measure" aria-label="間接光の測定位置"><option value="stripe">白線付近の間接光</option><option value="cab">車体正面の照り返し</option></select><div class="legend"><span class="key a" id="vA"></span><span class="key b" id="vB"></span><span class="note" id="scale"></span></div></div>
+<div class="chart" id="chart"><svg viewBox="0 0 359 100" preserveAspectRatio="none" aria-label="測定位置での反射光の強さ"><polyline id="truth"/><polyline class="a" id="lineA"/><polyline class="b" id="lineB"/><line id="cursor" y1="0" y2="100"/></svg></div>
+<input id="timeline" min="0" max="359" value="193" type="range" aria-label="走行フレーム">
+<div class="ticks"><span>0.0 s</span><span>1.0 s</span><span>2.0 s</span><span>3.0 s</span></div>
+</div>
+</section>
+<aside class="panel">
+<h2>同じ瞬間を比較</h2>
+<label><span class="tag a">左側</span><select id="modeA"></select></label>
+<label><span class="tag b">右側</span><select id="modeB"></select></label>
+<div class="quick"><button id="reflection">反射を見る</button><button id="accuracy">精度を見る</button><button id="delay">遅れを見る</button></div>
+<small>右側の方式</small>
+<div class="stats"><small>最新の入力から描画まで</small><strong id="age"></strong></div>
+<div class="stats"><small>光源位置のずれ</small><strong id="shift"></strong></div>
+<div class="stats"><small>基準との格子誤差</small><strong id="err"></strong></div>
+<div class="stats"><small>更新1回の中央値</small><strong id="job"></strong></div>
+<div class="stats"><small>描画を含む処理の中央値</small><strong id="cost"></strong></div>
+<div class="stats"><small>間接光の GPU 時間</small><strong id="gpu"></strong></div>
+<small>上の2項目は表示中の時点の値です。最新の入力から描画までの時間は120 Hz換算です。間接光のGPU時間は更新しないフレームを含む平均です。</small>
+<p id="explain"></p>
+</aside>
+</div>
+<div class="summary"><b>見どころ</b><span>車が白線に近づくと、反射光が車体の正面と運転席を照らします。画像の境界を左右に動かすか、「差分 ×16」で光が戻る場所を確認できます。</span></div>
+<section class="panel results">
+<div class="title"><h2>処理時間と画質</h2><span class="note">Apple M3 Ultra　／　1,280 × 720　／　120 Hz 間隔　／　各 1,440 フレーム</span></div>
+<div class="scroll"><table><thead><tr><th>方式</th><th>処理 p50</th><th>完了 p95</th><th>完了 p99</th><th>8.33 ms 超</th><th>CPU 平均</th><th>間接光 GPU 平均</th><th>格子誤差</th><th>画像誤差</th></tr></thead><tbody id="rows"></tbody></table></div>
+<p class="note">時間の単位は ms。更新は依頼から格子の準備まで。処理時間は起床から描画の GPU 完了待ちまで、完了時間は起床の遅れも含みます。CPU は全スレッドの合計。異なるキューで並行しているため、各時間は足し合わせられません。実画面への表示は含みません。</p>
+<p class="note" id="pixelNote"></p>
+<details open><summary>30 Hz にそろえた追加比較</summary>
+<p class="note">描画は120 Hz 間隔のまま、どの方式も4フレームに1回、先読みして中間を補間。上の表と別の走行で各1,440フレームを計測しました。</p>
+<div class="scroll"><table><thead><tr><th>間接光の計算</th><th>処理 p50</th><th>完了 p95</th><th>完了 p99</th><th>CPU 平均</th><th>間接光 GPU 平均</th><th>格子誤差</th></tr></thead><tbody id="matched"></tbody></table></div>
+</details>
+<details open><summary>反射光の遅れと急発進</summary>
+<p id="centroid"></p>
+<p class="note">同期 ANE を基準に、各時点の明るさを重みにした平均時刻の差を算出。正なら遅れ、負なら先行です。3秒間の波形をまとめた値で、各フレームの遅れや画面への表示遅延は別です。</p>
+<p id="restart"></p>
+<div class="legend"><b>光源位置のずれ</b><span class="key b">30 Hz ＋ 先読み</span><span class="key a">発進時に追加更新</span><span class="note">横軸は発進からの経過時間（ms）</span></div>
+<div id="launch" class="launch"></div>
+</details>
+<details open><summary>消費電力</summary>
+<p id="energy"></p>
+<div class="scroll"><table><thead><tr><th>電力の別走行</th><th>ANE 推定 mW</th><th>GPU 推定 W（順 / 逆）</th><th>CPU 推定 W（順 / 逆）</th></tr></thead><tbody id="energyRows"></tbody></table></div>
+<p class="note">各方式を順逆に1回ずつ測り、各8秒間を集計。末尾の2行は32方向と ANE だけで再計測。ANE は2走行の平均です。全体の CPU 電力は別の処理にも左右されます。アプリの CPU 負荷は上の表の CPU 時間で比較してください。</p>
+</details>
+<details><summary>比較条件と限界</summary>
+<p>雨宿り横丁・波音荘で学習した共通モデルをそのまま使い、Metal で形状・直射光と8方向の反射を取得して Core ML で補完しました。基準は各位置で計131,072方向を使った1回の拡散反射です。</p>
+<p>格子誤差は同じ8ビット変換後、全地点・全格子の RGB 絶対差の総和を基準の総和で割った値です。白線付近のグラフは96点の平均輝度です。ピークは基準で191フレーム、同期ANEで194フレーム。モデル自体もピークの位置や強さを変えます。</p>
+<p>車体正面のグラフは塗装面に戻る拡散反射の赤成分です。破線は車体表面で直接求めた値、実線は描画に使った格子から同じ位置で推定した値です。基準の13万方向にも格子化による誤差が残ります。露出やブルームを加える前の比較です。</p>
+<p>入力の経過時間は、使用した最新の結果の依頼から描画までを120 Hzのシミュレーション時刻で表します。位置ずれは直射光に使う車両位置と、表示中の反射光を求めた位置の差です。予測した光を補間する場合は同じ重みで位置を補間しています。入力が何 ms 前でも、一定速度での先読みでは位置が合う場合があります。</p>
+<p>左右の画像は表示用に別走行で記録した格子を使って Alloy3D で描画しました。差分は最終画素の RGB 絶対差を16倍。スポットライトによる直射には影がなく、反射の計算では遮蔽を考慮しています。バスを区間外に置き、他の動的な遮蔽物を省いています。</p>
+</details>
+</section>
+<footer class="note">波音大通り　／　波音小包便　　西行き 30 m ・ 時速 36 km　　Alloy3D　／　Metal + Core ML</footer>
+<dialog id="dialog"><div class="title"><h2>横断歩道を通過する配送車</h2><button id="close">閉じる</button></div><video id="movie" controls muted playsinline preload="none" src="{{MOVIE}}"></video><a href="{{MOVIE}}">動画ファイルを開く</a></dialog>
+</main>
+<script>
+'use strict'
+const D={{DATA}}, P=D.quality.packed, {w,h,ticks}=D, ids=D.images.methods, $=id=>document.getElementById(id)
+const labels={
+  direct:'直射光まで',reference:'基準・13万方向',
+  'ane-120-sync':'ANE 同期 120 Hz', 'ane-120-hold':'ANE 120 Hz',
+  'ane-30-hold':'ANE 30 Hz','ane-120-lead':'ANE 120 Hz ＋ 先読み',
+  'ane-30-lead':'ANE 30 Hz ＋ 先読み','blur-120-lead':'GPU 256方向 ＋ 先読み',
+  'blur32-120-lead':'GPU 32方向 ＋ 先読み','keys-120-sync':'経路を1 mごとに保存'
+}
+const hints={
+  direct:'街の照明とヘッドライトは点灯中です。白線に当たった光はここで止まります。',
+  reference:'独立した2回のレイトレーシングの平均です。事前に時間をかけて計算しました。',
+  'ane-120-sync':'現フレームの推論が終わるのを待ち、その結果を使って描画します。',
+  'ane-120-hold':'毎フレーム推論を依頼し、その時点で使える最新の反射光を表示します。',
+  'ane-30-hold':'4フレームに1回推論します。車が先に進み、反射光の位置が最大約33 cm遅れます。',
+  'ane-120-lead':'現在の速度から次のフレームの位置を予測し、描画と並行して推論します。',
+  'ane-30-lead':'4フレーム先の位置を予測し、2回分の結果を補間します。直進中の位置ずれをほぼ解消できます。',
+  'keys-120-sync':'31地点の反射光を保存し、現在位置を挟む2地点の値を補間します。約2.9 MiB で、走路と遮蔽物が固定できる場合に向きます。'
+}
+const fmt=(n,k=2)=>Number(n).toFixed(k)
+const ms=n=>fmt(n)+' ms', percent=n=>fmt(n*100,1)+'%'
+const {modeA,modeB}=Object.fromEntries(['modeA','modeB'].map(id=>[id,$(id)]))
+for(const select of [modeA,modeB])for(const id of ids)select.add(new Option(labels[id],id))
+modeA.value='direct'
+modeB.value='ane-30-lead'
+const zero=Array(ticks).fill(0)
+const onCab=()=>$('measure').value==='cab'
+const curve=k=>k==='direct'?zero:(onCab()?D.cab[k].curve:P[k].pulse)
+let peak
+const stage=$('stage'), time=$('timeline'), source=$('left'), target=$('right')
+const tmp=document.createElement('canvas')
+for(const c of [source,target,tmp]){c.width=w;c.height=h}
+const ctx=tmp.getContext('2d',{willReadFrequently:true})
+function image(src){
+  return new Promise((ok,fail)=>{
+    const im=new Image()
+    im.onload=()=>ok(im)
+    im.onerror=()=>fail(new Error('WebP を開けませんでした'))
+    im.src='data:image/webp;base64,'+src
+  })
+}
+function pixels(im,i){
+  ctx.drawImage(im,0,i*h,w,h,0,0,w,h)
+  return ctx.getImageData(0,0,w,h)
+}
+function message(text){$('notice').textContent=text}
+let base, last, modeLeft, modeRight, current=-1, request=-1, timer=0, diff=false, busy=false
+function writeView(){
+  if(!last)return
+  const a=modeA.value,b=modeB.value
+  if(modeLeft!==a||modeRight!==b){
+    const direct=pixels(last,0).data
+    for(let k=0;k<direct.length;k++)direct[k]=(direct[k]+base[k])&255
+    const make=id=>{
+      const i=ids.indexOf(id), out=pixels(last,i), bytes=out.data
+      for(let k=0;k<bytes.length;k+=4){
+        for(let c=k;c<k+3;c++)bytes[c]=(direct[c]+(i?bytes[c]:0))&255
+        bytes[k+3]=255
+      }
+      return out
+    }
+    const A=make(a),B=make(b)
+    source.getContext('2d').putImageData(A,0,0)
+    if(diff){
+      for(let i=0;i<B.data.length;i+=4)
+        for(let j=i;j<i+3;j++)B.data[j]=Math.abs(B.data[j]-A.data[j])*16
+    }
+    target.getContext('2d').putImageData(B,0,0)
+    modeLeft=a
+    modeRight=b
+  }
+  const val=k=>curve(k)[current]/peak
+  $('captionA').textContent=labels[a]
+  $('captionB').textContent=diff?'左右の絶対差 × 16':labels[b]
+  $('time').innerHTML='<strong>'+fmt(current/120,3)+' s</strong>　#'+String(current).padStart(3,'0')
+  $('cursor').setAttribute('x1',current)
+  $('cursor').setAttribute('x2',current)
+  $('vA').textContent='左 '+percent(val(a))
+  $('vB').textContent='右 '+percent(val(b))
+  const dx=D.dx[b]
+  $('shift').textContent=dx?fmt(Math.abs(dx[current]),1)+' cm': '—'
+  $('age').textContent=D.ages[b]&&!b.startsWith('keys')?ms(D.ages[b][current]):'—'
+}
+function metrics(){
+  const b=modeB.value, stats=D.bench['van-'+(b==='direct'?'base-120-sync':b)]
+  const truth=onCab()?D.cab.surface.curve:curve('reference')
+  const aLine=curve(modeA.value), bLine=curve(b)
+  peak=Math.max(...truth)
+  const top=Math.max(peak,...aLine,...bLine)
+  for(const [id,y] of [['truth',truth],['lineA',aLine],['lineB',bLine]])
+    $(id).setAttribute('points',y.map((v,i)=>i+','+(98-93*v/top)).join(' '))
+  $('scale').textContent=onCab()?'破線は車体表面'+D.cab.count+'点の平均・ピーク100%':'破線は基準・ピーク100%'
+  $('cost').textContent=stats?ms(stats.frame_ms[0]):'事前計算'
+  $('job').textContent=stats?.ready_ms?ms(stats.ready_ms[0]):'—'
+  $('gpu').textContent=stats?ms(stats.input_per_frame_ms||0):'—'
+  $('err').textContent=percent(P[b]?.l1??1)
+  $('explain').textContent=hints[b]||'GPU で反射を計算し、近くの値を使ってノイズを抑えます。次の位置を予測して描画と並行に処理します。'
+  for(const tr of $('rows').rows)tr.classList.toggle('selected',tr.dataset.mode===b)
+  writeView()
+}
+function pause(){
+  clearTimeout(timer)
+  timer=0
+  $('play').textContent='▶ 1/8 倍速'
+}
+function fail(){
+  busy=false
+  pause()
+  message('比較画像を開けません。index.html と frames フォルダを一緒に置いてください。')
+}
+function seek(i){
+  request=Math.min(ticks-1,Math.max(0,Math.round(i)))
+  time.value=request
+  if(!base||busy||current===request)return
+  busy=true
+  const loader=document.createElement('script')
+  loader.src='frames/'+request+'.js'
+  loader.onerror=fail
+  loader.onload=()=>loader.remove()
+  document.head.appendChild(loader)
+}
+window.frameReady=async function(i,content){
+  try{
+    const stamp=performance.now()
+    if(i===request){
+      const im=await image(content)
+      if(im.width!==w||im.height!==h*ids.length)throw new Error('size')
+      if(i===request){
+        last=im
+        current=i
+        modeLeft=null
+        message('')
+        writeView()
+      }
+    }
+    busy=false
+    if(current!==request){seek(request);return}
+    if(timer)timer=setTimeout(advance,Math.max(0,1000/15-performance.now()+stamp))
+  }catch(e){fail()}
+}
+function advance(){
+  if(current>=ticks-1){pause();return}
+  seek(current+1)
+}
+$('play').onclick=()=>{
+  if(timer){pause();return}
+  timer=-1
+  $('play').textContent='Ⅱ 停止'
+  if(!busy)seek(current>=ticks-1?0:current+1)
+}
+function userSeek(i){pause();seek(i)}
+time.oninput=()=>userSeek(+time.value)
+$('prev').onclick=()=>userSeek(request-1)
+$('next').onclick=()=>userSeek(request+1)
+function drag(el,fn){
+  const at=e=>{const r=el.getBoundingClientRect();fn((e.clientX-r.left)/r.width)}
+  el.onpointerdown=e=>{el.setPointerCapture(e.pointerId);at(e)}
+  el.onpointermove=e=>{if(el.hasPointerCapture(e.pointerId))at(e)}
+}
+function cut(n){
+  const v=Math.max(0,Math.min(100,n))
+  stage.style.setProperty('--cut',v+'%')
+  $('edge').setAttribute('aria-valuenow',Math.round(v))
+}
+drag(stage,n=>{if(!diff)cut(n*100)})
+drag($('chart'),n=>userSeek(n*(ticks-1)))
+document.onkeydown=e=>{
+  if($('dialog').open||e.target.matches('select,input')||e.metaKey||e.ctrlKey||e.altKey)return
+  if(['ArrowRight','ArrowLeft'].includes(e.key)){
+    const step=e.key==='ArrowRight'?1:-1
+    e.preventDefault()
+    if(e.target.id==='edge')cut(+$('edge').getAttribute('aria-valuenow')+step*3)
+    else userSeek(request+step)
+  }
+}
+function setDiff(v){
+  diff=v;modeRight=null
+  stage.classList.toggle('together',v)
+  $('diff').setAttribute('aria-pressed',String(v))
+  writeView()
+}
+$('zoom').onclick=()=>{$('zoom').setAttribute('aria-pressed',String(stage.classList.toggle('zoom')))}
+$('diff').onclick=()=>setDiff(!diff)
+for(const el of [modeA,modeB,$('measure')])el.onchange=metrics
+$('swap').onclick=()=>{const a=modeA.value;modeA.value=modeB.value;modeB.value=a;metrics()}
+function preset(a,b,delta,tick){
+  modeA.value=a;modeB.value=b
+  cut(44);setDiff(delta);metrics();userSeek(tick)
+}
+$('reflection').onclick=()=>preset('direct','ane-30-lead',false,193)
+$('accuracy').onclick=()=>preset('reference','ane-120-sync',true,191)
+$('delay').onclick=()=>preset('ane-120-sync','ane-30-hold',true,212)
+$('film').onclick=()=>{pause();$('dialog').showModal();$('movie').play().catch(()=>{})}
+$('close').onclick=()=>$('dialog').close()
+$('dialog').onclose=()=>$('movie').pause()
+function report(){
+  const more={'blur-120-sync':'GPU 256方向・同期','ane-60-hold':'ANE 60 Hz',
+              'ane-60-lead':'ANE 60 Hz ＋ 先読み','cpu-120-lead':'CPU 限定 120 Hz ＋ 先読み'}
+  for(const [key,a] of Object.entries(D.bench)){
+    if(!key.startsWith('van-'))continue
+    const k=key==='van-base-120-sync'?'direct':key.slice(4)
+    const row=$('rows').insertRow()
+    row.dataset.mode=k
+    const err=P[k]?percent(P[k].l1):(k==='direct'?'100%':'—')
+    const error=ids.includes(k)?fmt(D.images.mae[ids.indexOf(k)],4):'—'
+    const numbers=[labels[k]||more[k],fmt(a.frame_ms[0]),fmt(a.complete_ms[1]),fmt(a.complete_ms[2]),
+                   a.miss8,fmt(a.cpu_ms),fmt(a.input_per_frame_ms||0),err,error]
+    for(const str of numbers)row.insertCell().textContent=str
+  }
+  $('pixelNote').textContent='画像誤差は 1,024 × 576 の全360地点で、基準との RGB 差の絶対値を平均したものです（0〜255）。直射光までの画像に基準の間接光を加えたとき、いずれかの成分が5以上変わる画素は平均 '+fmt(D.images.changed*100)+'% でした。'
+  const methods={'blur32-30-lead':'GPU 32方向','ane-30-lead':'ANE ＋ 8方向','blur-30-lead':'GPU 256方向'}
+  for(const [k,s] of Object.entries(D.matched)){
+    const row=$('matched').insertRow()
+    for(const str of [methods[k],ms(s.frame_ms[0]),ms(s.complete_ms[1]),ms(s.complete_ms[2]),
+                      ms(s.cpu_ms),fmt(s.input_per_frame_ms,3)+' ms',percent(s.l1)])row.insertCell().textContent=str
+  }
+  const shift=d=>ms(d['ane-30-hold'])+' → '+ms(d['ane-30-lead'])
+  $('centroid').textContent='ANE の更新を30 Hz にして先読みを入れると、間接光の平均時刻のずれは白線付近で '+shift(D.delays.stripe)+'、車体正面で '+shift(D.delays.cab)+' になりました。'
+  const r=D.restart['stop-ane-30-lead'],v=D.restart['stop-ane-30-adaptive']
+  for(let t=0;t<D.launch[0].length;t++){
+    const item=document.createElement('div'),bars=document.createElement('div')
+    bars.className='pair'
+    bars.title=D.launch.map(x=>fmt(x[t],1)+' cm').join(' ／ ')
+    for(const k of [0,1]){
+      const bar=document.createElement('i')
+      bar.className=k?'a':'b'
+      bar.style.height=(100*D.launch[k][t]/35)+'%'
+      bars.appendChild(bar)
+    }
+    const label=document.createElement('span')
+    label.textContent=Math.round(t*1000/120)
+    item.append(bars,label)
+    $('launch').appendChild(item)
+  }
+  $('restart').textContent='30 Hz で更新したとき、停止から急発進した直後の位置ずれは最大 '+fmt(r.restart_cm[3],1)+' cm。発進時に3回だけ更新を追加すると、最大 '+fmt(v.restart_cm[3],1)+' cm になりました。'
+  const mean=(k,name)=>D.power[k].reduce((x,r)=>x+r[name],0)/D.power[k].length
+  const power=k=>fmt(mean(k,'ane_power'),1)
+  for(const k of Object.keys(D.power)){
+    const row=$('energyRows').insertRow()
+    const name=k.endsWith('-pair')?'再計測　'+labels[k.slice(0,-5)]:labels[k]||more[k]||'直射光まで'
+    const watts=field=>D.power[k].map(v=>fmt(v[field]/1000)).join(' / ')
+    for(const str of [name,power(k),watts('gpu_power'),watts('cpu_power')])row.insertCell().textContent=str
+  }
+  $('energy').textContent='非同期で先読みしたときの ANE 推定電力は120 Hz で '+power('ane-120-lead')+' mW、30 Hz で '+power('ane-30-lead')+' mW。直射のみの対照は '+power('base-120-sync')+' mW です。Mac 全体の ANE の値で、個別アプリの使用率は分かりません。'
+}
+report()
+metrics()
+image('{{ANCHOR}}').then(im=>{base=pixels(im,0).data;seek(+time.value)}).catch(fail)
+</script></body></html>
