@@ -9,6 +9,7 @@
 | 場面と困りごと | 公開APIで使える機能 | ゲーム側で試すこと・注意点 |
 | --- | --- | --- |
 | 森林・草原で同じ木や岩を大量に描く | [`DrawModelInstances3D`](model-instances-ja.md#同じ姿勢をまとめて描く) で同じモデル・姿勢の配置をまとめる | [森林の例](../samples/forest/main.cpp)のように種類とLODで分ける。半透明は描画順を保つ。個別に動く人物には [`CreateModelInstance`](model-instances-ja.md#異なる姿勢で描くモデルを複製する) を使う |
+| 葉の多い木の下で近景が重い | 同じ枝モデルでも `ModelInstance::coverage` が全域の配置とディザ切替中の配置を別々に送る | [三日月橋の街区の分離版](../samples/river_town/foliage/split-ja.md)では通常の枝に不透明面用の処理を使える。描画回数は増えるため、見上げと普段の歩行でそれぞれ比べる |
 | 遠くの木や建物が小さくなっても描画が重い | [`ProjectedHeight3D` と `SelectLod3D`](lod-ja.md) で画面上の大きさから詳細度（LOD）を選ぶ | [木の例](../samples/open_world/tree_lod.h)のように詳細・簡略モデルと切替位置を用意する。ディザ切替中は両方を描く。輪郭や透けを確認する |
 | 橋や上空から街や谷全体を見渡す | [`Frustum3D`](visibility-ja.md) で区画を絞り、遠景用のGLBを描く | [静的な遠景を区画ごとにまとめる（HLOD）](../samples/river_town/block_hlod.h)。開扉・点灯中の建物は個別に描く。[谷の実測](open-world-ja.md#谷の比較結果)では細かく分けすぎるとCPUの命令登録が増えた |
 | 市街地・屋内で壁の裏まで描いている | [`SetFrustumCulling3D(true)`](visibility-ja.md) で画面外のモデルを本描画から外す | 視野内でも完全に隠れる物が多ければ[`OcclusionCulling3D`](visibility-ja.md#cpu版hi-zで壁の奥を省く) を使う。候補が少ないときは深度マップの作成を省き、影と反射は別に判定する |
