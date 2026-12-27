@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>道具屋の間接光 ｜ 三日月橋・Alloy3D</title>
+<style>
+:root{color-scheme:light;--ink:#142f34;--muted:#586968;--fine:#d5d9d1;--main:#0a645d;--paper:#f5f4ef}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.7 -apple-system,BlinkMacSystemFont,"Hiragino Sans",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1536px;margin:auto;padding:0 clamp(15px,3.2vw,52px) 60px}
+header,footer,.bar,.row,.edges{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{padding:21px 0 19px}
+h1,h2,h3,p{margin:0}
+h1,h2{font-family:"Hiragino Mincho ProN","Yu Mincho",serif;font-weight:600;letter-spacing:.045em;line-height:1.4}
+h1{font-size:clamp(24px,2.4vw,36px)} h1 span{font:500 13px/1.2 -apple-system,sans-serif;letter-spacing:.1em;display:block;color:var(--main);margin-bottom:6px}
+h2{font-size:clamp(21px,2vw,28px)}
+h3{font-size:15px;margin:19px 0 5px}
+small,footer,p,.note{color:var(--muted)}
+small,footer,.note{font-size:13px}
+header small{letter-spacing:.04em;text-align:right}
+button,select{font:inherit;font-size:14px;color:var(--ink);background:#fff;border:1px solid var(--fine);border-radius:7px;padding:7px 10px;cursor:pointer}
+button:hover,select:hover{border-color:var(--main)}
+button[aria-pressed=true]{background:var(--main);border-color:var(--main);color:#fff}
+button:focus-visible,a:focus-visible,select:focus-visible{outline:3px solid #cc8225;outline-offset:2px}
+a{color:var(--main);text-underline-offset:4px}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) 304px;gap:20px;align-items:start}
+#stage{position:relative;width:100%;aspect-ratio:8/5;background:#172926;overflow:hidden;border-radius:12px;--split:50%;user-select:none;isolation:isolate}
+#stage:focus-within{outline:2px solid #d79537;outline-offset:2px}
+#pair,#stage img,#cut{position:absolute;inset:0;width:100%;height:100%}
+#stage img{pointer-events:none}
+#leftImg{clip-path:inset(0 calc(100% - var(--split)) 0 0)}
+#stage.diff #pair{isolation:isolate;filter:brightness(12)}
+#stage.diff #leftImg{clip-path:none;mix-blend-mode:difference}
+#cut{opacity:0;margin:0;cursor:ew-resize}
+#divider{pointer-events:none;position:absolute;width:2px;top:0;bottom:0;left:var(--split);background:white;transform:translateX(-50%);box-shadow:0 0 6px #0006}
+#divider::after{content:'‹　›';font:600 18px/33px system-ui;text-align:center;position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:40px;height:34px;background:#fff;border-radius:25px;box-shadow:0 1px 7px #0004}
+.diff #cut,.diff #divider,.diff #rightName{display:none}
+.badge{pointer-events:none;position:absolute;top:12px;background:#0c2023e0;color:white;font-size:13px;font-weight:500;padding:4px 11px;border-radius:5px}
+#leftName{left:12px} #rightName{right:12px}
+.bar{padding:12px 0 0;font-size:13px;color:var(--muted)}
+.bar>div{display:flex;align-items:center;gap:13px}
+aside{background:#fff;border:1px solid var(--fine);border-radius:12px;padding:18px 17px;font-size:14px}
+aside h3{margin:0 0 9px;font-weight:600}
+hr{border:0;border-top:1px solid var(--fine);margin:16px 0}
+.group{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+#sun{grid-template-columns:repeat(3,1fr)}
+.group button{padding-inline:3px}
+label{display:flex;align-items:center;gap:12px;margin-top:8px}
+select{flex:1;min-width:0}
+#quick{display:grid;gap:6px;margin-top:12px}
+#quick button{font-size:13px;padding:5px 4px}
+.edges{font-size:12px;margin-top:5px;color:var(--muted)}
+#sceneStat{font-size:13px;line-height:1.65;margin-top:10px;min-height:42px}
+section{border-top:1px solid #bac6bd;margin-top:32px;padding-top:26px}
+section p{max-width:84em;margin-top:9px}
+.scroll{overflow:auto;margin:13px 0 7px;border:1px solid var(--fine);border-radius:10px;background:#fff}
+table{border-collapse:collapse;width:100%;text-align:right;white-space:nowrap;font-size:14px}
+th,td{padding:10px 14px;font-weight:400;border-top:1px solid #e0e5df}
+thead th{border-top:0;font-size:13px;color:var(--muted);background:#f0f1eb}
+th:first-child{text-align:left}
+tbody th{font-weight:600} tbody tr.neural{background:#e5f2ed;color:#09554a}
+tbody tr:hover{background:#faf4df}
+.grid{display:grid;grid-template-columns:1.3fr 1fr;gap:20px}
+#speed{display:flex;gap:6px}
+footer{margin-top:36px;padding-top:15px;border-top:1px solid var(--fine)}
+details{margin-top:16px;color:var(--muted);font-size:14px}
+summary{cursor:pointer;color:var(--main)}
+ul{padding-left:1.5em}
+#stage[data-loading=true] #pair{opacity:.42}
+#strip{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-top:16px}
+#strip button{text-align:left;padding:0;overflow:hidden}
+#strip img{display:block;aspect-ratio:8/5;width:100%}
+#strip span{display:flex;justify-content:space-between;align-items:center;padding:9px 13px;flex-wrap:wrap}
+@media(max-width:690px){#strip{gap:5px}#strip span{padding:6px;font-size:12px}#strip small{font-size:11px}}
+@media(max-width:1000px){.grid{display:block}.layout{grid-template-columns:1fr 260px;gap:12px}aside{padding:12px}.bar{gap:6px}.bar .note{display:none}}
+@media(max-width:800px){.layout{grid-template-columns:1fr}aside{display:grid;grid-template-columns:1fr 1fr;gap:15px}aside hr{display:none}aside>div:last-child{grid-column:1/-1}#quick{grid-template-columns:1fr 1fr}header small{display:none}h1 span{font-size:12px}th,td{padding:9px}section{margin-top:22px}}
+@media(max-width:510px){aside{display:block}aside hr{display:block;margin:12px 0}#views{grid-template-columns:repeat(4,1fr)}#sun{grid-template-columns:repeat(6,1fr)}.group button{font-size:12px;padding:7px 0}.badge{font-size:11px;padding:3px 7px;top:8px}.bar button{font-size:13px;padding:6px 10px}.bar>div{gap:9px}}
+</style>
+<main>
+<header>
+  <h1><span>ALLOY3D　/　三日月橋</span>道具屋の間接光</h1>
+  <small id="device"></small>
+</header>
+<div class="layout">
+  <div>
+    <div id="stage">
+      <div id="pair"><img id="rightImg" alt="右側の描画"><img id="leftImg" alt="左側の描画"></div>
+      <span id="leftName" class="badge"></span><span id="rightName" class="badge"></span>
+      <div id="divider"></div>
+      <input id="cut" type="range" min="0" max="100" step=".1" value="50" aria-label="左右の境界">
+    </div>
+    <div class="bar">
+      <div><button id="diff" aria-pressed="false">差分 ×12</button><button id="swap">左右を交換</button></div>
+      <span id="hint" class="note">境界をドラッグして見比べる</span>
+      <div><a id="openA" target="_blank" rel="noopener">左の原寸</a><a id="openB" target="_blank" rel="noopener">右の原寸</a></div>
+    </div>
+  </div>
+  <aside>
+    <div>
+      <h3>視点</h3><div id="views" class="group"></div>
+      <p id="sceneStat" aria-live="polite"></p>
+    </div>
+    <hr>
+    <div>
+      <h3>太陽の位置　<small id="tick"></small></h3><div id="sun" class="group"></div>
+      <div class="edges"><span>東</span><span>西</span></div>
+    </div>
+    <hr>
+    <div>
+      <h3>比較する方式</h3>
+      <label>左<select id="a"></select></label><label>右<select id="b"></select></label>
+      <div id="quick"><button id="showEffect">現行と ANE を比較</button><button id="showError">ANE と基準を比較</button></div>
+    </div>
+  </aside>
+</div>
+<div id="strip" aria-label="同じ視点の3方式。クリックすると基準画像と比較します"></div>
+<p class="note">各画像を選ぶと、上のスライダーでその方式と基準画像を比較できます。画像下の数値は基準との誤差です。</p>
+<section>
+  <h2>反射光はどこに出るか</h2>
+  <p>軒下や鍵の看板、店内から見た入口に注目してください。直射光、影、環境光、SSAO、店の照明は左右で共通です。基準画像には、その太陽の向きでレイを飛ばして計算した 1 回分の拡散反射を加えました。</p>
+  <div class="grid">
+    <div><h3>基準画像との誤差</h3><div class="scroll" id="quality"></div>
+      <p class="note">学習と補間に使わなかった 64 時刻を、各 4 視点で描画。数値は最終画像の RGB 値（0〜255）の RMSE で、小さいほど基準に近くなります。「変化部」は現行と基準でいずれかのチャンネルが 2 以上変わった画素です。</p>
+    </div>
+    <div><h3>道具屋に必要な追加データ</h3><div class="scroll" id="storage"></div>
+      <p class="note">Core ML はコンパイル済みモデルと各地点の特徴量の合計。圧縮はファイルを連結して zlib レベル 6 を適用した参考値です。描画時は展開済みのデータを使いました。</p>
+    </div>
+  </div>
+  <p id="confirm" hidden></p>
+  <details><summary>各視点の誤差を表示</summary><div id="byView" class="scroll"></div></details>
+</section>
+<section>
+  <div class="row"><h2>店に入って出るまでの 10 秒間</h2><div id="speed" role="group" aria-label="反射光の更新頻度"><button data-speed="walk">10 Hz 更新</button><button data-speed="stress">120 Hz 更新</button></div></div>
+  <p id="speedNote"></p>
+  <h3>描画とフレームの遅れ　<small>ms</small></h3><div class="scroll" id="drawing"></div>
+  <p class="note">描画 GPU は Metal コマンドの実行時間。完了時間は各フレームの開始予定から GPU 完了までで、起床の遅れと CPU 処理を含みます。120 Hz の間隔でオフスクリーン描画した結果です。ディスプレイの表示 fps は測っていません。</p>
+  <h3>描画中の間接光の更新　<small>ms</small></h3><div class="scroll" id="update"></div>
+  <p class="note">1 回先の反射光を非同期で作成。更新時間にはキューの待ち時間、補間または Core ML の推論、テクスチャ用のデータ変換を含みます。描画側の転送処理は別計測です。比較用の再生では結果が遅れた場合だけ、時刻を合わせるために待ちます。</p>
+  <details><summary>描画に使った CPU 時間、完了間隔とメモリ</summary><div class="scroll" id="other"></div>
+  <p class="note">CPU は表示待ちを除いた命令登録まで。完了間隔は連続する GPU 完了の差です。最大 RSS は各プロセス全体のピークで、GPU 専用のメモリ使用量とは異なります。ロードは各回の計測前に行いました。</p></details>
+</section>
+<section>
+  <h2>Neural Engine の動作確認</h2>
+  <p id="trace"></p>
+  <h3>単独実行　<small>各 1,000 回、ms</small></h3><div class="scroll" id="solo"></div>
+  <p id="cpuStory"></p>
+  <p class="note">プロセスの CPU 時間はデータ変換を含む全スレッドの合計を更新回数で割った値です。複数スレッドが動くと経過時間を超える場合があります。推論は Core ML の呼び出し側で測定した時間で、位相の入力と出力の取得を含みます。Neural Engine 内部の時間と稼働率は計測できていません。CPU＋ANE と CPU＋GPU ではどちらも CPU の使用が許可されます。</p>
+  <details><summary>測定条件と適用範囲</summary>
+    <ul>
+      <li>25 cm 間隔で 48 × 24 × 48 地点。12 × 6 × 12 m の範囲に限定し、端で効果を弱めます。各地点の入射光 RGB と輝度の一次モーメントを 2 枚分の RGBA8 グリッドに格納します。</li>
+      <li>1 地点 4,096 方向、最長 24 m。建物、地面、樹木による遮蔽を考慮。太陽は東側から西側に移動させたテスト用の設定で、空と環境マップは固定です。深い多重反射や動く遮蔽物は含みません。</li>
+      <li>65 時刻から、地点ごとに 32 個の特徴量と 14,272 パラメータのネットワークを学習。9 時刻は非圧縮容量が近い比較、65 時刻は学習用に渡した時刻数と同じ比較です。基準は同じグリッドで直接計算した結果で、画素ごとのパストレーシング画像とは異なります。</li>
+      <li>画像は 1,600 × 1,000 で Metal 検証を有効化。ページ上では 64 時刻のうち 6 時刻を掲載。計測は Release、2,560 × 1,600、2× MSAA、影 4,096 角、最大 3 フレーム並行。検証、画像の読み戻し、Instruments は速度測定から除外しました。</li>
+      <li>各方式を順方向と逆方向で 1 回ずつ測定。毎回 60 フレームを除外し、1,200 フレームを記録。p50 は中央値、p95 と p99 はそれぞれ全体の 95% と 99% が収まる値です。</li>
+    </ul>
+  </details>
+</section>
+<footer><span>Alloy3D　/　三日月橋　道具屋周辺</span><span>ローカルの Metal 描画と Core ML の測定結果</span></footer>
+</main>
+<script>
+const data = /*RESULTS*/;
+const el = id => document.getElementById(id)
+const views = {outfitter:'店先',key:'鍵の看板',supply:'店内の棚',doorway:'出入口'}
+const names = {base:'現行',keys:'9 時刻補間',ane:'Core ML（CPU＋ANE）',dense:'65 時刻補間',reference:'基準（直接計算）',gpu:'Core ML（CPU＋GPU）',cpu:'Core ML（CPU）',auto:'Core ML（自動）'}
+const primary = ['base','keys','ane','dense']
+const methods = [...primary,'cpu','gpu']
+let view='outfitter', phase=87, diff=false, version=0
+const fmt=(n,d=3) => n == null ? '—' : n.toFixed(d)
+const mib=n=>fmt(n/(1024*1024),2)
+const mark=(id,test)=>el(id).querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',String(test(b))))
+function add(id,key,text,action){
+  const b=document.createElement('button')
+  b.textContent=text
+  b.dataset.key=key
+  b.onclick=()=>{action();refresh()}
+  el(id).append(b)
+}
+for(const key in views) add('views',key,views[key],()=>view=key)
+data.phases.forEach((t,i)=>add('sun',t,['東寄り','午前','昼頃','午後','西日','夕方'][i],()=>phase=t))
+for(const side of ['a','b']){
+  for(const tag of [...primary,'reference']) el(side).add(new Option(names[tag],tag))
+  el(side).onchange=refresh
+}
+function choose(a,b){
+  el('a').value=a
+  el('b').value=b
+  refresh()
+}
+function labels(){
+  el('stage').classList.toggle('diff',diff)
+  el('diff').setAttribute('aria-pressed',String(diff))
+  el('leftName').textContent=diff?'左右の差分 ×12':names[el('a').value]
+  el('rightName').textContent=names[el('b').value]
+  el('hint').textContent=diff?'各色の差の絶対値を 12 倍に拡大':'境界をドラッグして見比べる'
+}
+async function refresh(){
+  const token=++version
+  const a=el('a').value, b=el('b').value, paths=data.images[view][phase]
+  el('stage').dataset.loading='true'
+  mark('views',v=>v.dataset.key===view)
+  mark('sun',v=>Number(v.dataset.key)===phase)
+  el('tick').textContent=phase+' / 128'
+  const sample=data.screen.samples[view][phase]
+  const error=k=>fmt(Math.sqrt((sample.errors[k]?.sse||0)/(1600*1000*3)))
+  el('sceneStat').textContent='変化部は画面の '+fmt(sample.active/16000,1)+'%。基準との誤差は左 '+error(a)+'、右 '+error(b)+'。'
+  try{
+    const pair=await Promise.all([a,b].map(async k=>{
+      const img=new Image()
+      img.src=paths[k]
+      img.alt=views[view]+'　'+names[k]
+      await img.decode()
+      return img
+    }))
+    if(token!==version)return
+    pair[0].id='leftImg'
+    pair[1].id='rightImg'
+    el('pair').replaceChildren(pair[1],pair[0])
+    el('openA').href=paths[a]
+    el('openB').href=paths[b]
+    const cards=['base','keys','ane'].map(k=>{
+      const button=document.createElement('button')
+      const img=new Image()
+      img.src=paths[k]
+      img.alt=views[view]+'　'+names[k]
+      const line=document.createElement('span')
+      const small=document.createElement('small')
+      small.textContent='RMSE '+error(k)
+      line.append(k==='ane'?'Core ML ＋ ANE':names[k],small)
+      button.append(img,line)
+      button.title=names[k]+'を基準画像と比較'
+      button.onclick=()=>{
+        diff=false
+        choose(k,'reference')
+        el('stage').scrollIntoView({block:'start'})
+      }
+      return button
+    })
+    el('strip').replaceChildren(...cards)
+    el('stage').dataset.loading='false'
+    labels()
+  }catch(e){
+    if(token===version)el('hint').textContent='画像を読み込めません。frames フォルダを確認してください。'
+  }
+}
+el('cut').oninput=()=>el('stage').style.setProperty('--split',el('cut').value+'%')
+el('diff').onclick=()=>{diff=!diff;labels()}
+el('swap').onclick=()=>choose(el('b').value,el('a').value)
+el('showEffect').onclick=()=>{diff=false;choose('base','ane')}
+el('showError').onclick=()=>{diff=true;choose('ane','reference')}
+choose('base','ane')
+
+function table(id,columns,tags,cells,labels=names){
+  const tr=(row,head=false,neural=false)=>{
+    const r=document.createElement('tr')
+    if(neural)r.className='neural'
+    row.forEach((value,i)=>{
+      const c=document.createElement(head||!i?'th':'td')
+      if(head||!i)c.scope=head?'col':'row'
+      c.textContent=value
+      r.append(c)
+    })
+    return r
+  }
+  const t=document.createElement('table')
+  t.createTHead().append(tr(columns,true))
+  const body=t.createTBody()
+  for(const key of tags) body.append(tr([labels[key],...cells(key)],false,key==='ane'))
+  el(id).replaceChildren(t)
+}
+el('device').textContent=data.timing.walk.device+'　/　Metal  ·  Core ML'
+table('quality',['方式','画面全体','変化部','最大差'],primary,k=>{
+  const r=data.screen.overall[k]
+  return [fmt(r.rmse),fmt(r.active_rmse),r.peak]
+})
+if(data.confirmation){
+  el('confirm').hidden=false
+  el('confirm').textContent='レイを飛ばす向きを変え、基準だけを 4,096 方向から 16,384 方向に増やしても検証しました。画面全体の RMSE は '+
+    primary.map(k=>names[k]+' が '+fmt(data.confirmation[k].rmse)).join('、')+' でした。'
+}
+table('storage',['方式','展開時 MiB','圧縮 MiB'],primary,k=>{
+  const r=data.timing.storage[k]
+  return r?[mib(r.raw),mib(r.deflate)]:['0','0']
+})
+table('byView',['視点','変化部',...primary.map(k=>names[k])],Object.keys(views),k=>{
+  const d=data.screen.views[k]
+  return [fmt(100*d.active/d.pixels,2)+'%',...primary.map(m=>fmt(d[m].rmse))]
+},views)
+function timing(mode){
+  const run=data.timing[mode]
+  mark('speed',b=>b.dataset.speed===mode)
+  el('speedNote').textContent=(mode==='walk'?'12 フレームごとに太陽と反射光を更新し、間のフレームは影を再利用します。':'負荷試験として毎フレーム太陽を動かし、影と反射光を毎回更新します。')+
+    '各方式 '+run.base.frames.toLocaleString('ja-JP')+' フレーム、太陽の更新は '+run.base.updates.toLocaleString('ja-JP')+' 回です。'
+  const stats=(obj,key)=>obj[key].slice(0,3).map(n=>fmt(n))
+  table('drawing',['方式','GPU p50','GPU p95','GPU p99','完了 p50','完了 p95','完了 p99','8.33 ms 超','16.67 ms 超'],methods,k=>{
+    const r=run[k]
+    return [...stats(r,'gpu'),...stats(r,'latency'),r.over120+' 回',r.over60+' 回']
+  })
+  table('update',['方式','推論 p50','推論 p95','更新 p50','更新 p95','更新 p99','転送 p50','待ち発生'],methods.slice(1),k=>{
+    const r=run[k]
+    return [...(r.predict[0]?stats(r,'predict').slice(0,2):['—','—']),...stats(r,'work'),fmt(r.upload[0]),r.miss+' 回']
+  })
+  table('other',['方式','CPU p50','CPU p95','CPU p99','間隔 p50','間隔 p95','間隔 p99','最大 RSS MiB','ロード 1 / 2 回目 ms'],methods,k=>{
+    const r=run[k]
+    return [...stats(r,'cpu'),...stats(r,'interval'),mib(r.rss),r.load_ms.map(n=>fmt(n,2)).join(' / ')]
+  })
+}
+el('speed').querySelectorAll('button').forEach(b=>b.onclick=()=>timing(b.dataset.speed))
+timing('walk')
+const ops=data.plan.ane
+const traces=data.timing.traces
+el('trace').textContent='Core ML の実行計画では、定数以外の '+ops.length+' 演算のうち '+ops.filter(o=>o.preferred==='NeuralEngine').length+' 演算で Neural Engine が選ばれました。'+
+  (traces['stress-ane']&&traces['walk-cpu']?'Instruments の Time Profiler で、毎フレーム更新中の ANE 要求を含むサンプルが '+traces['stress-ane'].ane_request+' 件、完了待ちを含むサンプルが '+traces['stress-ane'].ane_completion+' 件ありました。CPU 限定の 10 Hz 走行での ANE 要求は '+traces['walk-cpu'].ane_request+' 件です。これはコールスタックの標本数で、推論回数を示す値ではありません。':'実行時の記録は別途必要です。')
+table('solo',['方式','推論 p50','推論 p95','推論 p99','変換込み p50','変換込み p95','変換込み p99','平均 CPU 時間'],['keys','dense','ane','cpu','gpu','auto'],k=>{
+  const r=data.solo[k]
+  return [...r.predict.slice(0,3).map(n=>n?fmt(n):'—'),...r.total.slice(0,3).map(n=>fmt(n)),fmt(r.process_cpu_mean)]
+})
+const cpu=data.solo.cpu.process_cpu_mean, ane=data.solo.ane.process_cpu_mean
+el('cpuStory').textContent='同じモデルを使ったとき、1 回あたりの平均 CPU 時間は、CPU 限定で '+fmt(cpu)+' ms、CPU＋ANE で '+fmt(ane)+' ms でした。CPU 限定に対する差は '+fmt(100*(ane/cpu-1),1)+'% です。'
+</script>
+</html>
