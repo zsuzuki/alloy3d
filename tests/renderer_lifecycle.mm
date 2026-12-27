@@ -26,12 +26,42 @@ class LifecycleLoop final : public alloy3d::ApplicationLoop
 {
 public:
   std::string textureFixtures;
+  std::string occlusionRoot;
+  alloy3d::ApplicationContext::OcclusionModelLoader loadWalls;
   alloy3d::ApplicationContext::ModelLoader loader;
   alloy3d::ApplicationContext::ModelPtr    loaded;
   alloy3d::ApplicationContext::SpritePtr sprite;
   void Start(alloy3d::ApplicationContext &ctx) override
   {
     loader = ctx.CreateModelLoader();
+    if (!occlusionRoot.empty())
+    {
+      using Source = alloy3d::OcclusionWalls3D::Source;
+      alloy3d::OcclusionWalls3D walls;
+      auto                      check = [&](std::string name, Source source, float extent = 0)
+      {
+        auto model = ctx.LoadModelWithOcclusion(occlusionRoot + "/" + name + ".glb", walls);
+        if (!model || model->IsLoaded() != (name != "absent") || walls.source != source ||
+            walls.faces.size() != (extent ? 1u : 0u) ||
+            (extent && walls.faces.front().points[0].x != -extent))
+          throw std::runtime_error("unexpected occlusion walls for " + name);
+      };
+      check("good", Source::Authored, 2);
+      for (auto name : {"missing",
+                        "stale",
+                        "tampered",
+                        "partial",
+                        "outside",
+                        "invalid",
+                        "unlisted",
+                        "separate"})
+        check(name, Source::Extracted, 3);
+      check("good", Source::Authored, 2); // Same GLB with geometry caching enabled.
+      check("absent", Source::None);
+      for (auto name : {"MASK", "BLEND", "animated"})
+        check(name, Source::None);
+      loadWalls = ctx.CreateOcclusionModelLoader(occlusionRoot + "/separate");
+    }
     if (!textureFixtures.empty())
     {
       const auto before   = alloy3d::GetModelTextureCacheStats();
@@ -118,6 +148,9 @@ int main(int argc, char **argv)
       throw std::runtime_error("invalid frame rate override handling");
     const int     frames = argc > 1 ? std::atoi(argv[1]) : 0;
     LifecycleLoop loop;
+    const bool occlusion = argc == 3 && std::string_view(argv[1]) == "--occlusion";
+    if (occlusion)
+      loop.occlusionRoot = argv[2];
     if (argc > 3)
     {
       loop.textureFixtures = argv[3];
@@ -152,7 +185,7 @@ int main(int argc, char **argv)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
       if (!loop.sprite->IsLoaded())
         throw std::runtime_error("sprite failed to load");
-      if (argc > 2)
+      if (argc > 2 && !occlusion)
       {
         // Start's stack-allocated context no longer exists here.
         std::thread load([&] { loop.loaded = loop.loader(argv[2]); });
@@ -195,7 +228,19 @@ int main(int argc, char **argv)
       // the semaphore before releasing it, even if no frames were submitted.
       [renderer release];
       [surface release];
-      if (argc > 2)
+      if (!loop.occlusionRoot.empty())
+      {
+        alloy3d::OcclusionWalls3D walls;
+        std::thread               load(
+            [&] { loop.loaded = loop.loadWalls(loop.occlusionRoot + "/separate.glb", walls); });
+        load.join();
+        if (!loop.loaded || !loop.loaded->IsLoaded() || walls.faces.size() != 1 ||
+            walls.source != alloy3d::OcclusionWalls3D::Source::Authored)
+          throw std::runtime_error("occlusion loader lost its device or directory");
+        loop.loaded.reset();
+        loop.occlusionRoot.clear();
+      }
+      if (argc > 2 && !occlusion)
       {
         std::thread load([&] { loop.loaded = loop.loader(argv[2]); });
         load.join();

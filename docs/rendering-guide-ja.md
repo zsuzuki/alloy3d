@@ -11,7 +11,7 @@
 | 森林・草原で同じ木や岩を大量に描く | [`DrawModelInstances3D`](model-instances-ja.md#同じ姿勢をまとめて描く) で同じモデル・姿勢の配置をまとめる | [森林の例](../samples/forest/main.cpp)のように種類とLODで分ける。半透明は描画順を保つ。個別に動く人物には [`CreateModelInstance`](model-instances-ja.md#異なる姿勢で描くモデルを複製する) を使う |
 | 遠くの木や建物が小さくなっても描画が重い | [`ProjectedHeight3D` と `SelectLod3D`](lod-ja.md) で画面上の大きさから詳細度（LOD）を選ぶ | [木の例](../samples/open_world/tree_lod.h)のように詳細・簡略モデルと切替位置を用意する。ディザ切替中は両方を描く。輪郭や透けを確認する |
 | 橋や上空から街や谷全体を見渡す | [`Frustum3D`](visibility-ja.md) で区画を絞り、遠景用のGLBを描く | [静的な遠景を区画ごとにまとめる（HLOD）](../samples/river_town/block_hlod.h)。開扉・点灯中の建物は個別に描く。[谷の実測](open-world-ja.md#谷の比較結果)では細かく分けすぎるとCPUの命令登録が増えた |
-| 市街地・屋内で壁の裏まで描いている | [`SetFrustumCulling3D(true)`](visibility-ja.md) で画面外のモデルを本描画から外す | 視野内でも完全に隠れる物が多ければ[街のCPU版Hi-Z](../samples/river_town/occlusion.h)を検討する。開口部や判定が曖昧な物は残し、影と反射は別に判定する |
+| 市街地・屋内で壁の裏まで描いている | [`SetFrustumCulling3D(true)`](visibility-ja.md) で画面外のモデルを本描画から外す | 視野内でも完全に隠れる物が多ければ[`OcclusionCulling3D`](visibility-ja.md#cpu版hi-zで壁の奥を省く) を使う。候補が少ないときは深度マップの作成を省き、影と反射は別に判定する |
 | 高速移動や急旋回で地形や外観が欠ける | [`CreateModelLoader` と `StreamingCache<T>`](open-world-ja.md#非同期ロードの責務) でバックグラウンド読み込みを行う | [谷の区画管理](../samples/open_world/world.h)を参考に近くの詳細を優先する。準備中・失敗時は遠景を残す。[予測位置](../samples/river_town/district.h)は要求に使い、表示は現在のカメラで決める |
 | 店に入り、別の地区から戻ってくる | `StreamingCache<T>` で部材を管理し、`CreateModelInstance` で同じ扉モデルを個別に動かす | [扉と灯火の状態](../samples/river_town/equipment_state.h)を配置IDごとに保持し、モデルを読み直したら反映する。[入退場の例](../samples/river_town/district-ja.md#非同期で出入りする)では内装がそろってから入場する |
 | 地区ごとに違う画像を使い、移動するうちにメモリが増える | [`GetModelResourceStats`](open-world-ja.md#メモリの見方と計測) で指定したモデルが参照するバッファとテクスチャを重複なく集計する | キャッシュだけが保持する画像は集計に含まれない。出発時・遠出後・帰着時のモデル参照量とプロセスのメモリを別々に追う |
@@ -19,7 +19,7 @@
 
 ## 実測を自分のプロジェクトに当てはめる
 
-以下はM3 Ultraでの「河岸の街」の測定例。画像キャッシュは公開APIの [`SetModelTextureCacheLimit`](api-ja.md#モデルの共有テクスチャキャッシュ) で設定できる。外部画像が欠けた詳細モデルへの切替は `Model::TextureLoadFailed()` で判断する。街区のHLOD生成、CPU版Hi-Z、頂点位置の共有は**サンプルや内部実装での試験**。例えばHLODは、制作時に遠景GLBを用意してゲーム側で切り替えれば、内部のMetalヘッダーに依存せずに使える。
+以下はM3 Ultraでの「河岸の街」の測定例。画像キャッシュは公開APIの [`SetModelTextureCacheLimit`](api-ja.md#モデルの共有テクスチャキャッシュ) で設定できる。外部画像が欠けた詳細モデルへの切替は `Model::TextureLoadFailed()` で判断する。CPU版Hi-Zは [`LoadModelWithOcclusion`](visibility-ja.md#壁面の選択) で制作時の壁面と自動抽出を使い分けられる。街区のHLOD生成と頂点位置の共有は**サンプルや内部実装での試験**。例えばHLODは、制作時に遠景GLBを用意してゲーム側で切り替えれば、内部のMetalヘッダーに依存せずに使える。
 
 | 判断したいこと | 測定例 | 自分のシーンで確認すること |
 | --- | --- | --- |

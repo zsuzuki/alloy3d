@@ -13,6 +13,7 @@
 #include <alloy3d/model_shader.h>
 #include <alloy3d/model_texture.h>
 #include <alloy3d/model_wind.h>
+#include <alloy3d/occlusion.h>
 #include <alloy3d/render_memory.h>
 #include <alloy3d/sprite.h>
 #include <memory>
@@ -21,6 +22,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace alloy3d
@@ -247,6 +249,23 @@ public:
   // Opt in for subsequent DrawModel3D calls. Only adjacent, compatible opaque
   // draws of the same single-part model are combined. No sorting.
   virtual bool SetOpaqueBatching3D(bool enabled) { return false; }
+
+  // Same lifetime and thread rules as CreateModelLoader. Use separate outputs
+  // per request. Empty directory looks beside the resolved GLB. Missing or
+  // stale AlloyModel panels fall back to extracting static opaque triangles.
+  using OcclusionModelLoader = std::function<ModelPtr(std::string, OcclusionWalls3D &)>;
+  virtual OcclusionModelLoader CreateOcclusionModelLoader(std::string wallsDirectory = {})
+  {
+    return {};
+  }
+  ModelPtr LoadModelWithOcclusion(std::string fname, OcclusionWalls3D &walls,
+                                  std::string wallsDirectory = {})
+  {
+    if (auto load = CreateOcclusionModelLoader(std::move(wallsDirectory)))
+      return load(std::move(fname), walls);
+    walls = {};
+    return LoadModel(std::move(fname));
+  }
 };
 
 //

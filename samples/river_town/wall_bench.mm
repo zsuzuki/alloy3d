@@ -2,18 +2,25 @@
 #include "render_harness.h"
 #include "occluding_walls.h"
 #include <alloy3d/visibility.h>
-#include <fstream>
 #include <iostream>
 #include <numbers>
 
 namespace
 {
 using namespace river_town;
-using Clock                  = std::chrono::steady_clock;
-using Path                   = std::filesystem::path;
-using Bounds                 = alloy3d::Bounds3D;
-constexpr int        Segment = 360, CitySegment = 160, Warmup = 60;
-constexpr std::array Names{"off", "current", "authored", "both"};
+using Clock           = std::chrono::steady_clock;
+using Path            = std::filesystem::path;
+using Bounds          = alloy3d::Bounds3D;
+constexpr int Segment = 360, CitySegment = 160, Warmup = 60;
+enum Mode
+{
+  Off,
+  Current,
+  Authored,
+  Both,
+  Adaptive
+};
+constexpr std::array Names{"off", "current", "authored", "both", "adaptive"};
 constexpr std::array Areas{"street", "entry", "inside", "upper", "high"};
 constexpr std::array CityAreas{"street", "corner", "lookup", "elevated", "high"};
 
@@ -84,30 +91,9 @@ alloy3d::CameraData Camera(int frame, float front)
   return camera;
 }
 
-std::vector<Wall> ReadWalls(const Path &file)
-{
-  std::ifstream input(file);
-  Check(input.good(), "missing authored walls");
-  std::vector<Wall> result;
-  while ((input >> std::ws) && !input.eof())
-  {
-    Wall w{};
-    for (auto &p : w.points)
-    {
-      float x, y, z;
-      Check(bool(input >> x >> y >> z) && std::isfinite(x) && std::isfinite(y) && std::isfinite(z),
-            "invalid wall");
-      p = {x, y, z};
-    }
-    result.push_back(w);
-  }
-  Check(input.eof() && !result.empty(), "empty or incomplete walls");
-  return result;
-}
-
 struct Faces
 {
-  std::vector<Wall> current, authored;
+  alloy3d::OcclusionWalls3D current, preferred;
 };
 
 struct Item
@@ -122,10 +108,12 @@ struct Sample
 {
   size_t candidates{}, hidden{}, draws{}, shadows{};
   double occlusion{}, cpu{}, gpu{}, interval{};
+  bool   skipped{};
 };
 
 struct Scene
 {
+  using Source = alloy3d::OcclusionWalls3D::Source;
   Harness             &h;
   MetalModel          *building = nil, *ground;
   Bounds               bounds;
@@ -138,6 +126,7 @@ struct Scene
     Draw
   };
   std::vector<Visibility> visible;
+  std::vector<size_t>     occluders;
   SceneryDepth            depth;
   float                   front;
   bool                    city;
@@ -147,9 +136,23 @@ struct Scene
 
   Scene(Harness &h, const Path &root, std::string name) : h(h), front(name == "clock" ? 3.8f : 4.8f)
   {
-    auto load = [&](std::string key)
+    auto load = [&](std::string key, Faces *faces = nullptr)
     {
-      auto model = [h.Load(root / (key + ".glb")) autorelease];
+      auto file  = root / (key + ".glb");
+      auto model = [[[MetalModel alloc] initWithFile:@(file.c_str())
+                                              device:h.device
+                                           occlusion:faces ? &faces->preferred : nullptr
+                                      wallsDirectory:nil] autorelease];
+      Check(model.loaded, "fixture failed to load");
+      if (faces)
+      {
+        const bool authored = std::filesystem::exists(root / (key + ".walls"));
+        Check(faces->preferred.source == (authored ? Source::Authored : Source::Extracted),
+              "incorrect occluder source");
+        AppendWalls(faces->current.faces, model, matrix_identity_float4x4);
+        faces->current.source = Source::Extracted;
+        Check(!faces->current.faces.empty(), "no current occluders");
+      }
       Check(!model.textureLoadFailed && ![model animationCount], "incomplete or animated fixture");
       return model;
     };
@@ -158,16 +161,17 @@ struct Scene
     if (city)
     {
       std::array<MetalModel *, 8> towers;
-      size_t                      extracted = 0, authored = 0;
+      size_t                      extracted = 0, preferred = 0, fallback = 0;
       for (size_t k = 0; k < towers.size(); ++k)
       {
         auto key  = name + std::to_string(k);
-        towers[k] = load(key);
-        AppendWalls(sources[k].current, towers[k], matrix_identity_float4x4);
-        sources[k].authored = ReadWalls(root / (key + ".walls"));
-        Check(!sources[k].current.empty() && sources[k].authored.size() == 8, "tower walls");
-        extracted += sources[k].current.size();
-        authored += sources[k].authored.size();
+        towers[k] = load(key, &sources[k]);
+        if (sources[k].preferred.source == Source::Authored)
+          Check(sources[k].preferred.faces.size() == 8, "tower walls");
+        else
+          ++fallback;
+        extracted += sources[k].current.faces.size();
+        preferred += sources[k].preferred.faces.size();
       }
       // Integer sequence shared by the two topologies and every run.
       uint32_t seed = 4107;
@@ -182,11 +186,13 @@ struct Scene
           items.push_back({towers[k], p, {box.min + p, box.max + p}, &sources[k]});
         }
       visible.resize(items.size());
+      occluders.reserve(items.size());
       std::cerr << name << " towers=" << items.size() << " prototypes=" << towers.size()
-                << " current=" << extracted << " authored=" << authored << '\n';
+                << " current=" << extracted << " preferred=" << preferred
+                << " fallback=" << fallback << '\n';
       return;
     }
-    building = load(name);
+    building = load(name, &sources.front());
     Check([building getBounds:&bounds] && bounds.isValid(), "invalid building");
     auto shop = load("exterior"), chair = load("chair"), lamp = load("lamp");
     auto place = [&](MetalModel *model, simd_float3 p)
@@ -209,18 +215,10 @@ struct Scene
     // Both sets stay resident, including in the control. Only the choice of
     // surfaces changes, not the time at which the visibility test runs.
     visible.resize(items.size());
-    auto &[current, authored] = sources.front();
-    const auto start          = Clock::now();
-    AppendWalls(current, building, matrix_identity_float4x4);
-    const double extraction = Ms(start);
-    Check(!current.empty(), "no current occluders");
-    const auto read      = Clock::now();
-    authored             = ReadWalls(root / (name + ".walls"));
-    const double loading = Ms(read);
+    const auto &[current, authored] = sources.front();
     std::cerr << name << " parts=" << building.parts.count << " scenery=" << items.size()
-              << " current=" << current.size() << " authored=" << authored.size()
-              << " bytes_per_wall=" << sizeof(Wall) << " extract_ms=" << extraction
-              << " read_ms=" << loading << '\n';
+              << " current=" << current.faces.size() << " authored=" << authored.faces.size()
+              << " bytes_per_wall=" << sizeof(Wall) << '\n';
   }
 
   Sample encode(int slot, int frame, int mode)
@@ -230,34 +228,10 @@ struct Scene
     Sample                   s;
     const auto               start = Clock::now();
     const alloy3d::Frustum3D frustum(camera);
-    bool                     started = false;
-    const auto               eye     = camera.getEyePosition();
-    auto                     nearby  = [&](const Bounds &box)
+    const auto               eye    = camera.getEyePosition();
+    auto                     nearby = [&](const Bounds &box)
     { return simd_distance_squared(eye, simd_clamp(eye, box.min, box.max)) <= 32 * 32; };
-    auto add = [&](const Faces &faces, simd_float3 p)
-    {
-      if (!started)
-      {
-        depth.begin(camera);
-        started = true;
-      }
-      auto submit = [&](const auto &walls)
-      {
-        for (auto w : walls)
-        {
-          if (city)
-            for (auto &point : w.points)
-              point += p;
-          depth.add(w);
-        }
-      };
-      if (mode & 1)
-        submit(faces.current);
-      if (mode & 2)
-        submit(faces.authored);
-    };
-    if (mode && building && nearby(bounds) && frustum.intersects(bounds))
-      add(sources.front(), {});
+    occluders.clear();
     std::fill(visible.begin(), visible.end(), Outside);
     for (size_t i = 0; i < items.size(); ++i)
     {
@@ -267,8 +241,7 @@ struct Scene
       if (items[i].faces && nearby(box))
       {
         visible[i] = Draw;
-        if (mode)
-          add(*items[i].faces, items[i].position);
+        occluders.push_back(i);
       }
       else
       {
@@ -276,17 +249,38 @@ struct Scene
         visible[i] = Candidate;
       }
     }
-    if (started && depth.finish())
-      for (size_t i = 0; i < items.size(); ++i)
-        if (visible[i] == Candidate && depth.hidden(items[i].bounds))
+    if (mode != Off)
+    {
+      const bool started =
+          mode == Adaptive ? depth.begin(camera, s.candidates) : depth.begin(camera);
+      s.skipped = !started;
+      if (started)
+      {
+        auto add = [&](const Faces &faces, simd_float3 p)
         {
-          visible[i] = Outside;
-          ++s.hidden;
-        }
+          const alloy3d::ModelInstance placement{.position = p};
+          if (mode == Current || (mode == Both && faces.preferred.source == Source::Authored))
+            depth.add(faces.current, placement);
+          if (mode != Current)
+            depth.add(faces.preferred, placement);
+        };
+        if (building && nearby(bounds) && frustum.intersects(bounds))
+          add(sources.front(), {});
+        for (auto i : occluders)
+          add(*items[i].faces, items[i].position);
+        if (depth.finish())
+          for (size_t i = 0; i < items.size(); ++i)
+            if (visible[i] == Candidate && depth.hidden(items[i].bounds))
+            {
+              visible[i] = Outside;
+              ++s.hidden;
+            }
+      }
+    }
     s.occlusion = Ms(start);
     auto draw   = [&](MetalModel *model, simd_float3 p, bool color)
     {
-      [h.draw setModelVisibility:(alloy3d::ModelVisibility3D{color, true})];
+      [h.draw setModelVisibility:(alloy3d::ModelVisibility3D{.occluded = !color})];
       [h.draw drawModel:model position:p rotation:{} scale:{1, 1, 1} color:{1, 1, 1, 1}];
     };
     if (building)
@@ -343,7 +337,7 @@ void Verify(Scene &scene, const Path &out)
       {
         Pixels reference;
         Sample base;
-        for (int mode = 0; mode < 4; ++mode)
+        for (int mode = 0; mode < int(Names.size()); ++mode)
         {
           auto s      = scene.encode(0, frame, mode);
           auto pixels = scene.h.Read(0);
@@ -359,8 +353,8 @@ void Verify(Scene &scene, const Path &out)
                 s.candidates != base.candidates)
               throw std::runtime_error("reference mismatch: " + std::string(Names[mode]) +
                                        " frame " + std::to_string(frame));
-            if (mode == 2 && (scene.city ? frame % CitySegment == 32
-                                         : (frame == 120 || frame == 520 || frame == 720)))
+            if (mode == Authored && (scene.city ? frame % CitySegment == 32
+                                                : (frame == 120 || frame == 520 || frame == 720)))
               Snapshot(out, scene.area(frame), pixels);
             ++checked;
           }
@@ -396,15 +390,15 @@ void Measure(Scene &scene, int mode)
     }
   for (int i = Warmup + frames - 3; i < Warmup + frames; ++i)
     collect(i);
-  std::cout
-      << "frame,area,candidates,hidden,draws,shadows,selection_ms,cpu_ms,gpu_ms,interval_ms\n";
+  std::cout << "frame,area,candidates,hidden,draws,shadows,selection_ms,cpu_ms,gpu_ms,interval_ms,"
+               "skipped\n";
   for (int i = 0; i < frames; ++i)
   {
     const auto &s = results[i + Warmup];
     Check(!s.shadows, "static shadow cache missed");
     std::cout << i << ',' << scene.area(i) << ',' << s.candidates << ',' << s.hidden << ','
               << s.draws << ',' << s.shadows << ',' << s.occlusion << ',' << s.cpu << ',' << s.gpu
-              << ',' << s.interval << '\n';
+              << ',' << s.interval << ',' << s.skipped << '\n';
   }
 }
 } // namespace

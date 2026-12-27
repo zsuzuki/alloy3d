@@ -618,12 +618,15 @@ public:
                 color:color];
   }
 
-  ModelPtr LoadModel(std::string fname) override
+  static ModelPtr Load(id<MTLDevice> device, const std::string &path,
+                       alloy3d::OcclusionWalls3D *walls = nullptr, NSString *directory = nil)
   {
     @autoreleasepool
     {
-      auto fnstr = [NSString stringWithUTF8String:fname.c_str()];
-      auto model = [[MetalModel alloc] initWithFile:fnstr device:device_];
+      auto model = [[MetalModel alloc] initWithFile:[NSString stringWithUTF8String:path.c_str()]
+                                             device:device
+                                          occlusion:walls
+                                     wallsDirectory:directory];
       try
       {
         return std::make_shared<ModelImpl>(model);
@@ -636,24 +639,23 @@ public:
     }
   }
 
+  ModelPtr LoadModel(std::string fname) override { return Load(device_, fname); }
+
   ModelLoader CreateModelLoader() override
   {
     auto device = std::shared_ptr<void>((void *)[device_ retain], [](void *p) { [(id)p release]; });
-    return [device](std::string path) -> ModelPtr
+    return [device](std::string path) { return Load((id<MTLDevice>)device.get(), path); };
+  }
+
+  OcclusionModelLoader CreateOcclusionModelLoader(std::string wallsDirectory) override
+  {
+    auto device = std::shared_ptr<void>((void *)[device_ retain], [](void *p) { [(id)p release]; });
+    return [device, directory = std::move(wallsDirectory)](std::string path,
+                                                            alloy3d::OcclusionWalls3D &walls)
     {
       @autoreleasepool
       {
-        auto model = [[MetalModel alloc] initWithFile:[NSString stringWithUTF8String:path.c_str()]
-                                               device:(id<MTLDevice>)device.get()];
-        try
-        {
-          return std::make_shared<ModelImpl>(model);
-        }
-        catch (...)
-        {
-          [model release];
-          throw;
-        }
+        return Load((id<MTLDevice>)device.get(), path, &walls, StringViewToNSString(directory));
       }
     };
   }

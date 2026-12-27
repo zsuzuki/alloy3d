@@ -444,18 +444,21 @@ static void TestWorldInstances(Harness &h, const std::filesystem::path &root)
   auto reversed = camera(0);
   reversed.buildModelView({0, 0, 4}, {0, 0, 0}, {0, 1, 0});
   reversed.buildOrthographic(2, 1, .1f, 10, alloy3d::DepthMode::Reversed);
-  h.Run(reversed,
-        [&]
-        {
-          [h.draw setModelVisibility:(alloy3d::ModelVisibility3D{false, false})];
-          [h.draw drawModelInstances:model instances:std::span(items).first(32)];
-          [h.draw setModelVisibility:alloy3d::ModelVisibility3D{}];
-          submit();
-        });
-  const auto stats = [h.draw instanceReuse];
-  Check(stats.gpuCulling && stats.indirectDraws == 4 &&
+  auto submitWithHidden = [&]
+  {
+    [h.draw setModelVisibility:(alloy3d::ModelVisibility3D{false, false})];
+    [h.draw drawModelInstances:model instances:std::span(items).first(32)];
+    [h.draw setModelVisibility:{.occluded = true}];
+    [h.draw drawModelInstances:model instances:std::span(items).first(32)];
+    [h.draw setModelVisibility:alloy3d::ModelVisibility3D{}];
+    submit();
+  };
+  const auto expectedVisible = h.Run(reversed, submit);
+  const auto withHidden      = h.Run(reversed, submitWithHidden);
+  const auto stats           = [h.draw instanceReuse];
+  Check(withHidden == expectedVisible && stats.gpuCulling && stats.indirectDraws == 4 &&
             [h.draw verifyInstanceCulling:stats.cullingPage] > 0,
-        "missing boundary contact");
+        "missing boundary contact or displaced indirect draw");
   // One visible tree at the end of a second batch. Compare exact equality,
   // both adjacent floats, a tilted tree and fallback without culling.
   auto                  low = h.Load(root / "normals.glb");

@@ -224,6 +224,8 @@ const bool ready = model && model->IsLoaded() && !model->TextureLoadFailed();
 ## 広域シーン向けの追加API
 
 - `CreateModelLoader()`：コールバックの寿命から独立したバックグラウンドロード用関数。
+- [`LoadModelWithOcclusion` と `CreateOcclusionModelLoader`](visibility-ja.md#壁面の選択) は制作時の壁面を優先し、使えない場合は自動抽出します。
+- [`OcclusionCulling3D`](visibility-ja.md#cpu版hi-zで壁の奥を省く) と `ModelVisibility3D::occluded` を使うと、影・平面反射の設定を保ったまま本描画だけを省けます。
 - `GetModelResourceStats(models)`：共有分を重複排除したモデル集合のMetal資源量。
 - `SetShadowCulling3D(true)`：ライト視錐台で影の対象を絞る任意の機能。初期値OFF。
 - `StreamingCache<T>`：要求数とフレームごとの反映件数を制限する任意の非同期キャッシュ。

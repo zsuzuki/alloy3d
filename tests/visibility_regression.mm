@@ -46,6 +46,26 @@ int main(int argc, char **argv)
           [h.draw drawModelInstances:opaque instances:std::span(&right, 1)];
         });
         Check(sparse == expected, "compacting mixed batches changed visible pixels");
+        auto pair = [&]
+        {
+          [h.draw setModelVisibility:{.occluded = true}];
+          [h.draw drawModel:opaque
+                   position:{-.7f, 0, 0}
+                   rotation:{}
+                      scale:{1, 1, 1}
+                      color:{1, 1, 1, 1}];
+          [h.draw setModelVisibility:{}];
+          [h.draw drawModel:opaque
+                   position:{.7f, 0, 0}
+                   rotation:{}
+                      scale:{1, 1, 1}
+                      color:{1, 1, 1, 1}];
+        };
+        auto one = h.Run(camera, pair);
+        [h.draw setOpaqueBatching:true];
+        Check(one == h.Run(camera, pair) && [h.draw modelDrawCallCount] == 1,
+              "batching merged different occlusion results");
+        [h.draw setOpaqueBatching:false];
         [opaque release];
 
         alloy3d::DirectionalShadow3D shadow;
@@ -80,6 +100,15 @@ int main(int argc, char **argv)
             auto reference = h.Run(camera, submit);
             auto shadows   = [h.draw shadowDrawCallCount];
             auto calls     = [h.draw modelDrawCallCount];
+            h.Run(camera,
+                  [&]
+                  {
+                    [h.draw setModelVisibility:{.occluded = true}];
+                    submit();
+                    [h.draw setModelVisibility:{}];
+                  });
+            Check([h.draw modelDrawCallCount] == 0 && [h.draw shadowDrawCallCount] == shadows,
+                  "main-view occlusion changed shadows or retained color draws");
             [h.draw setFrustumCulling:true];
             Check(reference == h.Run(camera, submit), "culling changed visible pixels or shadows");
             Check([h.draw shadowDrawCallCount] == shadows, "culling removed shadow casters");

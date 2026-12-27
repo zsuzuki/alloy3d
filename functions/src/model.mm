@@ -3,6 +3,7 @@
 //
 #include "shader_def.h"
 #import <alloy3d/metal/model.h>
+#include <alloy3d/metal/occlusion.h>
 
 #include "a3m.h"
 
@@ -1992,6 +1993,16 @@ bool alloy3d::metal::SkinPose::vertexMatrix(simd_uint4 joints, simd_float4 weigh
 
 - (nonnull instancetype)initWithFile:(nonnull NSString *)fname device:(nonnull id<MTLDevice>)device
 {
+  return [self initWithFile:fname device:device occlusion:nullptr wallsDirectory:nil];
+}
+
+- (nonnull instancetype)initWithFile:(nonnull NSString *)fname
+                              device:(nonnull id<MTLDevice>)device
+                           occlusion:(alloy3d::OcclusionWalls3D *_Nullable)walls
+                      wallsDirectory:(nullable NSString *)directory
+{
+  if (walls)
+    *walls = {};
   self = [super init];
   if (self != nil)
   {
@@ -2165,6 +2176,13 @@ bool alloy3d::metal::SkinPose::vertexMatrix(simd_uint4 joints, simd_float4 weigh
     if (loaded_)
     {
       [self updatePoseAtTime:0.0f];
+      if (walls && ![self animationCount])
+      {
+        std::span<const uint8_t> glb;
+        if (data && data->file_type == cgltf_file_type_glb && data->file_data)
+          glb = {static_cast<const uint8_t *>(data->file_data), data->file_size};
+        alloy3d::metal::PrepareOcclusionWalls(*walls, self, path, glb, directory);
+      }
     }
   }
   return self;

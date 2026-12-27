@@ -47,6 +47,16 @@ class Walls(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare({k: runs['off'] * 1440 + v for k, v in runs.items()})
 
+    def test_skip_only_on_lookup(self):
+        base, busy = (20, 0, 12), (20, 4, 8)
+        adaptive = [busy]*320 + [base]*160 + [busy]*160 + [base]*160
+        runs = dict(off=[base]*800, current=[busy]*640 + [base]*160,
+                    authored=[busy]*640 + [base]*160, adaptive=adaptive)
+        compare(runs, city=True)
+        adaptive[400] = busy
+        with self.assertRaises(ValueError):
+            compare(runs, city=True)
+
 
 if __name__ == '__main__':
     unittest.main()

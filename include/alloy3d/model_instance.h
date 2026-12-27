@@ -13,6 +13,7 @@ struct ModelVisibility3D
   bool background = false;
   bool planarReceiver = false; // lit, opaque, upward-facing surfaces within 1 cm of the plane
   bool reflectInPlane = true;  // include in the reflected scene
+  bool occluded = false;       // skip only the main view, preserve reflections and shadows
 };
 
 // Background uses the current camera view, field of view and aspect ratio.

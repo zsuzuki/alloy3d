@@ -75,6 +75,7 @@ static void Street(Harness &h, MetalModel *panel)
   poles[0].scale    = {.32f, .95f, 1};
   poles[1].scale    = {-.38f, .95f, 1};
   float far         = 0;
+  bool  occluded    = false;
   using Timings     = alloy3d::metal::PassTimings;
   auto render       = [&](float    gain,
                           bool     reflect,
@@ -96,7 +97,7 @@ static void Street(Harness &h, MetalModel *panel)
                    rotation:{-1.57079633f, 0, 0}
                       scale:{6, 6, 6}
                       color:{1, 1, 1, 1}];
-          [h.draw setModelVisibility:{true, false, false, false, reflect}];
+          [h.draw setModelVisibility:{true, false, false, false, reflect, occluded}];
           [h.draw drawModelInstances:panel instances:poles];
         },
         timings);
@@ -123,6 +124,12 @@ static void Street(Harness &h, MetalModel *panel)
   Check(wet == render(1, true, true, true, group), "reflection frustum culling changed pixels");
   Check(dry == render(1, false, true, true, group), "excluded model reflected");
   Check(dry == render(1, true, false, true, group), "unmarked surface reflected");
+  occluded     = true;
+  auto noPoles = render(0, true, true, true, group);
+  Check(noPoles != dry && noPoles == render(1, false, true, true, group) &&
+            noPoles != render(1, true, true, true, group),
+        "main-view occlusion must preserve planar reflections");
+  occluded = false;
   far = 2;
   Check(dry == render(1, true, true, true, group), "reflected far plane leaked into main view");
   camera.buildPerspective(.9f, 1, .01f, 50, alloy3d::DepthMode::Reversed);

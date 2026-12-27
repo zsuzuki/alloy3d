@@ -21,6 +21,7 @@ set(SOURCES
   src/a3m.mm
   src/a3m_scene.mm
   src/model.mm
+  src/occlusion.mm
   src/texture.mm
 )
 

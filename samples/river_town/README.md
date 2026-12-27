@@ -6,7 +6,7 @@
 
 **メモリと再訪速度の目安**は[テクスチャキャッシュの容量比較](district-cache-ja.md)を参照。全64街区の最大RSSと、8・16・32・64街区を回り直したときの画像の再作成数と所要時間を比較できる。
 
-**遮蔽に使う壁面の選び方**は[時計店と三日月亭](authored-walls-ja.md)と[ビル1,600棟の合成負荷](towers-ja.md)を参照。AlloyModelで制作時に壁面を用意した場合と、GLBから実行時に拾う場合を同じCPU版Hi-Zで計測した。
+**遮蔽に使う壁面の選び方**は[時計店と三日月亭](authored-walls-ja.md)と[ビル1,600棟の合成負荷](towers-ja.md)を参照。AlloyModelで制作時に壁面を用意した場合と、GLBから実行時に拾う場合を同じCPU版Hi-Zで計測した。アプリからは[公開API](../../docs/visibility-ja.md#cpu版hi-zで壁の奥を省く)で制作壁面の優先と候補の少ない視点での判定省略を利用できる。
 
 ```sh
 b=build/a3m-release

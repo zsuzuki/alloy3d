@@ -18,6 +18,7 @@ FIELDS = ('selection_ms', 'cpu_ms', 'gpu_ms', 'interval_ms')
 
 def summarize(rows):
     result = {k: sum(int(row[k]) for row in rows) for k in ('candidates', 'hidden', 'draws')}
+    result['skipped'] = sum(int(row.get('skipped', 0)) for row in rows)
     for field in FIELDS:
         values = [float(row[field]) for row in rows]
         if any(not math.isfinite(v) or v < 0 for v in values):
@@ -40,6 +41,9 @@ def check(rows, mode, expected, city=False):
             raise ValueError(f'invalid counts at {i}')
         if hidden and (mode == 'off' or row['area'] == 'high'):
             raise ValueError(f'unexpected occlusion at {i}')
+        skip = mode == 'adaptive' and row['area'] == 'lookup'
+        if int(row.get('skipped', 0)) != skip or (skip and hidden):
+            raise ValueError(f'unexpected Hi-Z decision at {i}')
         signature.append((candidates, hidden, draws))
     if expected.setdefault(mode, signature) != signature:
         raise ValueError(f'non-repeatable visibility: {mode}')
@@ -49,12 +53,18 @@ def check(rows, mode, expected, city=False):
 
 def compare(expected, city=False):
     high = 640 if city else 1440
-    for i, rows in enumerate(zip(*(expected[m] for m in MODES))):
-        base, old, new, both = rows
-        if (len({c for c, _, _ in rows}) != 1 or both[1] < max(old[1], new[1])
-                or both[2] > min(old[2], new[2]) or max(old[2], new[2]) > base[2]
+    for i, rows in enumerate(zip(*expected.values())):
+        base, old, new = (expected[m][i] for m in MODES[:3])
+        if (len({c for c, _, _ in rows}) != 1 or max(old[2], new[2]) > base[2]
                 or (i >= high and len(set(rows)) != 1)):
             raise ValueError(f'visibility mismatch at frame {i}')
+        if 'adaptive' in expected:
+            if expected['adaptive'][i] != (base if city and 320 <= i < 480 else new):
+                raise ValueError(f'adaptive visibility mismatch at frame {i}')
+        else:
+            both = expected['both'][i]
+            if both[1] < max(old[1], new[1]) or both[2] > min(old[2], new[2]):
+                raise ValueError(f'combined visibility mismatch at frame {i}')
 
 
 def scenes(records):
@@ -75,7 +85,10 @@ def main():
     parser.add_argument('inputs', type=Path)
     parser.add_argument('out', type=Path)
     parser.add_argument('--verify', action='store_true')
+    parser.add_argument('--adaptive', action='store_true',
+                        help='time automatic skipping in place of the combined control')
     args = parser.parse_args()
+    conditions = (*MODES[:3], 'adaptive') if args.adaptive else MODES
     records = json.loads((args.inputs/'inputs.json').read_text())
     models, areas = scenes(records)
     city = areas == CITY_AREAS
@@ -94,11 +107,11 @@ def main():
         if args.verify:
             subprocess.run([*exe, key, 'verify', folder], env=env, check=True)
             continue
-        runs = report[key] = {mode: [] for mode in MODES}
+        runs = report[key] = {mode: [] for mode in conditions}
         expected = {}
         # Each condition occurs once in each position. Reverse each pair.
-        rotated = MODES[2:]+MODES[:2]
-        for order, modes in enumerate((MODES, MODES[::-1], rotated, rotated[::-1]), 1):
+        rotated = conditions[2:]+conditions[:2]
+        for order, modes in enumerate((conditions, conditions[::-1], rotated, rotated[::-1]), 1):
             for mode in modes:
                 path = folder/f'{order}-{mode}.csv'
                 with path.open('x') as out:

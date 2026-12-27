@@ -6,6 +6,7 @@
 #include "instance_culling.h"
 #include "planar_reflection.h"
 #include "model_shader_source.h"
+#include "model_placement.h"
 #include "point_shadow_cache.h"
 #include "shader_def.h"
 #import <Metal/Metal.h>
@@ -261,6 +262,7 @@ struct DrawModel3D
            screenSpace.maxDistance == other.screenSpace.maxDistance &&
            screenSpace.thickness == other.screenSpace.thickness &&
            softDistance == other.softDistance && visibility.visible == other.visibility.visible &&
+           visibility.occluded == other.visibility.occluded &&
            visibility.planarReceiver == other.visibility.planarReceiver &&
            visibility.reflectInPlane == other.visibility.reflectInPlane &&
            visibility.castShadow == other.visibility.castShadow && shader == other.shader &&
@@ -447,33 +449,8 @@ void BuildBasis(simd_float3 axis, simd_float3 &basisX, simd_float3 &basisZ)
   basisZ      = simd_normalize(simd_cross(axis, basisX));
 }
 
-void BuildEulerBasis(simd_float3 rotation, simd_float3 &axisX, simd_float3 &axisY,
-                     simd_float3 &axisZ)
-{
-  float cx = std::cos(rotation.x);
-  float sx = std::sin(rotation.x);
-  float cy = std::cos(rotation.y);
-  float sy = std::sin(rotation.y);
-  float cz = std::cos(rotation.z);
-  float sz = std::sin(rotation.z);
-
-  axisX = simd_make_float3(cy * cz, sx * sy * cz + cx * sz, -cx * sy * cz + sx * sz);
-  axisY = simd_make_float3(-cy * sz, -sx * sy * sz + cx * cz, cx * sy * sz + sx * cz);
-  axisZ = simd_make_float3(sy, -sx * cy, cx * cy);
-}
-
-simd_float4x4 BuildModelMatrix(simd_float3 position, simd_float3 rotation, simd_float3 scale)
-{
-  simd_float3 axisX;
-  simd_float3 axisY;
-  simd_float3 axisZ;
-  BuildEulerBasis(rotation, axisX, axisY, axisZ);
-
-  return simd_matrix(simd_make_float4(axisX * scale.x, 0.0f),
-                     simd_make_float4(axisY * scale.y, 0.0f),
-                     simd_make_float4(axisZ * scale.z, 0.0f),
-                     simd_make_float4(position.x, position.y, position.z, 1.0f));
-}
+using alloy3d::metal::BuildEulerBasis;
+using alloy3d::metal::BuildModelMatrix;
 
 } // namespace
 
@@ -1817,7 +1794,8 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   auto eye = camera->getEyePosition(), look = camera->getLookAt(), up = camera->getUpDirection();
   if (eye.y <= planar_.height || simd_length_squared(eye - look) < 1e-12f ||
       std::none_of(drawModelList_.begin(), drawModelList_.end(), [](const auto &d) {
-        return d.visibility.visible && !d.visibility.background && d.visibility.planarReceiver;
+        return d.visibility.visible && !d.visibility.occluded && !d.visibility.background &&
+               d.visibility.planarReceiver;
       }))
     return;
   const NSUInteger w = std::max(1u, unsigned(target.width * planar_.resolutionScale));
@@ -1885,7 +1863,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
 - (bool)hasBackground
 {
   return std::any_of(drawModelList_.begin(), drawModelList_.end(), [](const auto &draw) {
-    return draw.visibility.visible && draw.visibility.background;
+    return draw.visibility.visible && !draw.visibility.occluded && draw.visibility.background;
   });
 }
 - (alloy3d::CameraData)backgroundCamera:(const alloy3d::CameraData &)camera
@@ -2096,7 +2074,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
         return false;
       if (indirectWorldInstances_ && part.indexCount > UINT32_MAX)
         return false;
-      if (instanceCuller_ && draw.visibility.visible &&
+      if (instanceCuller_ && draw.visibility.visible && !draw.visibility.occluded &&
           !instanceCuller_->add(part.renderBounds,
                                 draw.instanceOffset,
                                 draw.instanceCount,
@@ -3233,7 +3211,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
       for (const auto &dmodel : drawModelList_)
       {
         if (!dmodel.visibility.visible || dmodel.visibility.background != background ||
-            (mirror && !dmodel.visibility.reflectInPlane))
+            (mirror ? !dmodel.visibility.reflectInPlane : dmodel.visibility.occluded))
           continue;
         if (instanceReuse_.gpuCulling && dmodel.instanceCount)
         {

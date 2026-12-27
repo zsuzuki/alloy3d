@@ -38,6 +38,27 @@ void CheckOcclusion()
     Check(draw(wall(-6, 6, -5)) && depth.hidden(center), "solid wall");
     Check(depth.hidden({{-1.e12f, -1.e12f, -12}, {1.e12f, 1.e12f, -10}}),
           "bounds extending beyond every edge");
+    Check(!depth.begin(camera, 7), "sparse view should skip");
+    depth.add(wall(-6, 6, -5));
+    Check(!depth.finish() && !depth.hidden(center), "skipped view reused a previous depth map");
+    Check(depth.begin(camera, 8) && !depth.finish(), "no occluders");
+    alloy3d::OcclusionWalls3D walls;
+    walls.faces.push_back(wall(-1, 1, 0));
+    Check(depth.begin(camera, 8), "ordinary candidate threshold");
+    depth.add(walls, {.position = {0, 0, -5}, .rotation = {0, .1f, 0}, .scale = {3, 1, 1}});
+    Check(!depth.hidden(center) && depth.finish() && depth.hidden(center), "transformed wall");
+    depth.begin(camera);
+    depth.add(walls, {.position = {0, 0, -5}, .color = {1, 1, 1, .5f}});
+    depth.add(walls, {.position = {0, 0, -5}, .coverage = {.1f, 1}});
+    depth.add(walls, {.position = {0, 0, -5}, .scale = {1, 1, -1}});
+    Check(!depth.finish() && !depth.hidden(center), "faded, partial or mirrored wall");
+    auto up = camera;
+    up.buildModelView({0, 0, 0}, {0, 2, -1}, {0, 1, 0});
+    Check(!depth.begin(up, 47) && depth.begin(up, 48) && depth.begin(up, 1, {1, 1}) &&
+              !depth.begin(up, 0, {0, 0}) && depth.begin(up),
+          "looking up threshold or manual override");
+    up.buildModelView({0, 0, 0}, {0, -2, -1}, {0, 1, 0});
+    Check(depth.begin(up, 8), "looking down is not looking up");
     Check(draw(wall(-6, 1, -5)) && !depth.hidden({{-1, -1, -12}, {1.e12f, 1, -10}}),
           "uncovered screen edge");
     Check(draw(wall(-6, 6, -5)), "reset wall");

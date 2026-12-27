@@ -99,6 +99,11 @@ struct StaticMesh
 };
 } // namespace alloy3d::metal
 
+namespace alloy3d
+{
+struct OcclusionWalls3D;
+}
+
 @interface MetalModel : NSObject
 
 @property(readonly) BOOL loaded;
@@ -111,6 +116,10 @@ struct StaticMesh
 @property(readonly) NSArray<ModelPart *> *_Nonnull parts;
 
 - (nonnull instancetype)initWithFile:(nonnull NSString *)fname device:(nonnull id<MTLDevice>)device;
+- (nonnull instancetype)initWithFile:(nonnull NSString *)fname
+                              device:(nonnull id<MTLDevice>)device
+                           occlusion:(alloy3d::OcclusionWalls3D *_Nullable)walls
+                      wallsDirectory:(nullable NSString *)directory;
 + (nullable MetalModel *)newStaticModel:(std::span<const alloy3d::metal::StaticMesh>)meshes;
 - (nonnull MetalModel *)newInstance;
 - (BOOL)getBounds:(nonnull alloy3d::Bounds3D *)bounds;
