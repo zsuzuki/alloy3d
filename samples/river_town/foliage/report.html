@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>三日月橋の街区 ｜ 植栽の比較</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0 auto;padding:24px 24px 72px;max-width:1312px;background:#f6f6f1;color:#1c3732;font:15px/1.7 -apple-system,BlinkMacSystemFont,"Hiragino Sans",sans-serif;font-variant-numeric:tabular-nums}
+a{color:#116556;text-underline-offset:3px}a:hover{color:#a0522a}
+header,nav,.split,footer{display:flex;gap:16px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+header{border-bottom:1px solid #bfcfc4;padding-bottom:12px;font-size:13px}
+strong{letter-spacing:.09em}nav{gap:16px}
+h1,h2,p{margin:0}h1{font-size:clamp(23px,3vw,34px);letter-spacing:.03em;margin:18px 0 2px}
+h2{font-size:21px;margin:6px 0 10px}p,small{color:#546661}small{font-size:13px}
+main{display:grid;grid-template-columns:minmax(0,1fr) 275px;gap:22px;margin-top:18px}
+#screen{position:relative;overflow:hidden;background:#e4ebe6;aspect-ratio:8/5;border-radius:12px;--cut:50%}
+img,#slide{position:absolute;inset:0;width:100%;height:100%;margin:0}
+#right{clip-path:inset(0 0 0 var(--cut))}
+#slide{opacity:0;cursor:ew-resize}
+#screen:focus-within{outline:3px solid #188176;outline-offset:2px}
+#line{position:absolute;left:var(--cut);top:0;height:100%;width:2px;transform:translateX(-50%);background:#fff;box-shadow:0 0 6px #0007}
+#line::after{content:"‹ ›";position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);color:#14372e;background:white;border-radius:50%;width:38px;text-align:center;font:bold 21px/38px system-ui;white-space:pre}
+.tag{position:absolute;top:12px;padding:5px 12px;font-size:13px;border-radius:6px;background:#132e29e6;color:#fff}
+.a{left:12px}.b{right:12px}
+.split{gap:8px;margin-top:10px;font-size:13px}
+aside{display:flex;flex-direction:column;gap:12px}
+#buttons{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+button{border:1px solid #cad6cc;border-radius:7px;background:#fff;color:inherit;font:inherit;padding:7px 4px;cursor:pointer;font-size:14px}
+button:hover{border-color:#267765}
+button[aria-pressed=true]{color:white;background:#175749;border-color:transparent}
+#caption{min-height:5.1em}#title{font-size:18px;margin:0}
+section{border-top:1px solid #c8d5cc;margin-top:32px;padding-top:20px}
+video{width:100%;border-radius:10px;display:block;background:#112c27;aspect-ratio:16/5}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:26px}
+table{border-collapse:collapse;width:100%;white-space:nowrap;font-size:14px;line-height:1.55}
+th,td{text-align:right;border-bottom:1px solid #d7dfd8;padding:8px 9px}
+th:first-child,td:first-child{text-align:left}
+th{font-weight:500;color:#4d6761;background:#e9eee8;font-size:13px}
+tbody td:last-child{font-weight:600}
+.down{color:#146452}.up{color:#a34c28}
+.sub{overflow-x:auto}section p,details{font-size:14px;margin:12px 0}
+details{cursor:pointer}summary{color:#1a6255;font-weight:600;margin-bottom:12px}
+footer{font-size:13px;margin-top:24px}
+@media(max-width:940px){
+ body{padding:14px 15px 48px}main,.grid{grid-template-columns:minmax(0,1fr)}#buttons{grid-template-columns:repeat(auto-fit,minmax(95px,1fr))}
+ #caption{min-height:auto}aside{gap:8px}.grid{gap:20px}.split{font-size:12px}th,td{padding:7px 5px}}
+</style>
+<header>
+  <strong>ALLOY3D　/　三日月橋の街区</strong>
+  <nav><a href="#screen">14視点</a><a href="#motion">接近動画</a><a href="#measure">計測結果</a></nav>
+</header>
+<h1>植栽版と、枝を共有するLOD版</h1>
+<p>同じ街の広葉樹28本を比較。境界を左右にドラッグすると、同じ場所の葉や木漏れ日を見比べられます。</p>
+<main>
+  <div>
+    <div id="screen">
+      <img id="left" alt="元の植栽版"><img id="right" alt="枝を共有するLOD版">
+      <span class="tag a">植栽版</span><span class="tag b">枝共有＋LOD</span><div id="line"></div>
+      <input id="slide" aria-label="元の植栽版が見える割合" type="range" min="0" max="100" step="0.1" value="50">
+    </div>
+    <div class="split"><a id="original" target="_blank">植栽版を原寸で開く ↗</a><span>1,600 × 1,000</span><a id="trial" target="_blank">LOD版を原寸で開く ↗</a></div>
+  </div>
+  <aside>
+    <div id="buttons"></div>
+    <div aria-live="polite"><h2 id="title"></h2><p id="caption"></p></div>
+    <small>32種類の小枝を計7,560か所に配置。木が小さく映ると、枝葉の画像を貼った2枚の板に切り替えます。さらに遠くでは、樹冠を8方向から投影した画像を使います。</small>
+  </aside>
+</main>
+<section id="motion">
+  <h2>川から木の下まで</h2>
+  <video controls playsinline muted loop preload="metadata" aria-label="植栽版とLOD版に同じカメラで接近"></video>
+  <div class="split"><b>左　植栽版</b><a id="movie">動画を開く　5秒・48 fps ↗</a><b>右　枝共有＋LOD</b></div>
+  <p>右側の中央の木は、約1.2〜2.1秒で中景の板から立体の小枝へ移ります。枝先や空の隙間に注目してください。試作版では影を落とす枝を中景用に固定しています。</p>
+  <button id="slow">切り替えを0.5倍速で見る</button>　<button id="normal">冒頭から等速で見る</button>
+</section>
+<section id="measure">
+  <div class="grid">
+    <div class="sub">
+      <h2>容量と読み込み</h2>
+      <table id="sizes"></table>
+      <p>1 MB は100万バイト。実行データは街本体、すべてのLOD、配置、画像、環境光の合計です。実行ファイルと共通シェーダーを除きます。モデル資源は共有を除いたバッファとテクスチャ。最大RSSは読み込みを含むプロセス全体のピークです。</p>
+      <p>読み込みと最大RSSは各8回の平均です。衝突判定用にGLBを先に読み込むため、モデル読み込みにはファイルキャッシュが効きます。</p>
+    </div>
+    <div class="sub">
+      <h2>区間ごとの平均GPU時間</h2>
+      <table id="areas"></table>
+      <p>単位はms。各区間は240フレームを4回ずつ測定。増減は植栽版が基準で、値が小さいほど短時間です。</p>
+    </div>
+  </div>
+</section>
+<section>
+  <h2>フレームごとの処理時間</h2>
+  <p id="conditions"></p>
+  <div class="sub"><table id="times"></table></div>
+  <p>単位はms。p99は全フレームの99%が収まる時間です。待ちなしでは最大3フレームを並行処理するため、GPUの実行時間と完了間隔は異なります。CPUはフレーム開始からMetalへの送信完了まで。移動や衝突判定の処理は含みません。</p>
+  <div class="sub"><table id="budget"></table></div>
+  <p>120 Hz相当の試行は、各フレームの開始予定からGPU完了までを測っています。スレッドの起床遅れやキューの待ち時間も含み、画面への表示は行っていません。超過回数は各版の全試行を合計し、連続数は試行ごとの最大値を示します。</p>
+  <details><summary>描画条件と再現用データ</summary>
+    <p>Release、Metal検証レイヤー無効、2,560 × 1,600、2× MSAA、HDR、金属表現、IBL、52灯、水面反射、4,096角のキャッシュ付きの影、SSAO、ブルーム。撮影やGPU読み戻しは別走行です。</p>
+    <p>各走行の最初の60フレームを除き、8区間を同じ順で再生します。Aを植栽版、Bを試作版として、待ちなしと120 Hz相当のそれぞれでABBA、BAABの順に実行。区間間のカメラ切り替えを含みます。</p>
+    <a href="measurements.zip">計測CSV 一式</a>　<a href="stats.json">集計値 JSON</a>
+  </details>
+</section>
+<footer><span>三日月橋の街区　/　広葉樹の描画実験</span><a href="#screen">比較に戻る ↑</a></footer>
+<script>
+const {images,movie,natural:a,grove:b}=/*DATA*/;
+const el=id=>document.getElementById(id);
+const names={
+  bank:['船着き場','橋の奥の2本で、枝の隙間と空に接する輪郭を比較できます。'],
+  canopy:['木の真下','どちらも葉は立体です。手前の枝の配置と、枝越しに見える空の形が変わります。'],
+  branches:['枝先','葉の向きや枝分かれを近くで確認できます。'],
+  transition:['川から接近','中央の木の輪郭と、小枝の隙間から見える建物に注目してください。'],
+  quarter:['街の俯瞰','手前の樹冠の密度と、屋根の奥の木々を比較できます。'],
+  distant:['遠方','小さく映る木では樹冠を1枚の板で表現します。'],
+  bridge:['橋の上','橋の両脇の木と水面への映り込みを確認できます。'],
+  promenade:['街路樹','道沿いの樹冠の形や木陰を比較できます。'],
+  underleaf:['道具屋の木陰','葉を透かして見える屋根や空の広さに注目してください。'],
+  copse:['南岸の草地','重なった枝の密度と色合いを比較できます。'],
+  tower:['川を望む塔','見上げたときの枝先と空の境界を確認できます。'],
+  square:['広場','木が占める面積の小さい場所で、建物や看板の見え方を確認できます。'],
+  map:['真上','真上からは立てた板が細く見えるため、遠景の交差面を使います。'],
+  lobby:['宿の中','木の見えない屋内も同じ条件で撮影しています。']
+};
+let selected;
+async function choose(id){
+  selected=id;
+  const pair=images[id];
+  const load=pair.map(src=>{const im=new Image(); im.src=src; return im.decode()});
+  await Promise.all(load);
+  if(selected!==id)return;
+  el('left').src=el('original').href=pair[0];
+  el('right').src=el('trial').href=pair[1];
+  el('title').textContent=names[id][0];
+  el('caption').textContent=names[id][1];
+  for(const btn of el('buttons').children) btn.setAttribute('aria-pressed',btn.value===id);
+}
+for(const [id,[label]] of Object.entries(names)){
+  const btn=document.createElement('button');
+  btn.textContent=label; btn.value=id; btn.onclick=()=>choose(id);
+  el('buttons').append(btn);
+}
+el('slide').oninput=e=>{
+  const value=+e.target.value;
+  el('screen').style.setProperty('--cut',value+'%');
+  document.querySelector('.tag.a').hidden=value<15;
+  document.querySelector('.tag.b').hidden=value>80;
+};
+const video=document.querySelector('video');
+el('movie').href=video.src=movie;
+async function play(time,rate){
+  video.currentTime=time;
+  video.playbackRate=rate;
+  try{await video.play()}
+  catch(error){if(error.name!=='AbortError')el('movie').textContent='別ウィンドウで動画を開く ↗'}
+}
+el('slow').onclick=()=>play(.85,.5);
+el('normal').onclick=()=>play(0,1);
+choose('bank');
+function table(id,cols,rows){
+  el(id).innerHTML='<thead><tr>'+cols.map(c=>'<th>'+c+'</th>').join('')+'</tr></thead><tbody>'+
+    rows.map(row=>'<tr>'+row.map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('')+'</tbody>';
+}
+function delta(label,x,y,precision=2){
+  const d=100*(y/x-1);
+  return [label,x.toFixed(precision),y.toFixed(precision),
+    '<span class="'+(d>0?'up':'down')+'">'+(d>0?'+':'')+d.toFixed(1)+'%</span>'];
+}
+const cols=['項目','植栽版','枝共有＋LOD','増減'];
+table('sizes',cols,[
+  delta('実行データ MB',a.size/1e6,b.size/1e6),
+  delta('モデル資源 MB',a.bytes.avg/1e6,b.bytes.avg/1e6),
+  delta('最大RSS MB',a.rss.avg/1e6,b.rss.avg/1e6,1),
+  delta('モデル読込 ms',a.load_ms.avg,b.load_ms.avg,1),
+  delta('衝突判定の準備 ms',a.collision_ms.avg,b.collision_ms.avg,1)
+]);
+const areas={distant:'遠方',overview:'俯瞰',bridge:'橋の上',bank:'船着き場',approach:'木に接近',canopy:'木の下',square:'広場',inside:'宿の中'};
+table('areas',['区間',...cols.slice(1)],Object.keys(a.groups).map(k=>delta(areas[k],a.groups[k].avg,b.groups[k].avg,3))
+  .concat([delta('全体',a.gpu.avg,b.gpu.avg,3)]));
+el('conditions').textContent=a.device+'　/　2,560 × 1,600　/　各版・各条件 '+a.count.toLocaleString('ja-JP')+' フレーム';
+const rows=[];
+for(const [key,metric] of Object.entries({gpu:'GPU実行',cpu:'CPU処理',interval:'GPU完了間隔',latency:'開始予定からGPU完了'})){
+  for(const [label,x] of [['植栽版',a],['枝共有＋LOD',b]]){
+    rows.push([key==='latency'?'120 Hz相当':'待ちなし',metric,label,...['avg','p50','p95','p99','max'].map(k=>x[key][k].toFixed(3))]);
+  }
+}
+table('times',['条件','計測内容','版','平均','p50','p95','p99','最大'],rows);
+table('budget',['120 Hz相当','8.33 ms超','最大連続超過','16.67 ms超'],
+  [['植栽版',a],['枝共有＋LOD',b]].map(([label,x])=>[label,x.misses+' 回',x.streak+' 回',x.slow+' 回']));
+</script>
+</html>
