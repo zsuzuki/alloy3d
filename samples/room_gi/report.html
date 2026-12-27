@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>三番コート裏の間接光比較 | Alloy3D</title>
+<style>
+:root{color-scheme:dark;--fg:#f0eee8;--sub:#aeb8b9;--line:#344046;--amber:#ffbc78;--blue:#92d7d9;--panel:#192024}
+*{box-sizing:border-box}
+body{margin:0;color:var(--fg);background:#11171a;font:15px/1.65 -apple-system,BlinkMacSystemFont,"Hiragino Sans",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1250px;margin:auto;padding:36px clamp(16px,4vw,56px) 80px}
+header{display:flex;align-items:center;justify-content:space-between;color:var(--sub);font-size:12px;letter-spacing:.11em;border-bottom:1px solid var(--line);padding-bottom:14px;gap:10px;flex-wrap:wrap}
+header b{color:var(--amber)} h1,h2,h3,p{margin:0}h1{font-size:clamp(25px,3.4vw,43px);letter-spacing:.03em;margin:20px 0 4px}
+h2{font-size:22px;margin-top:38px;padding-top:20px;border-top:1px solid var(--line)}h3{font-size:16px;margin-top:24px}
+p{color:var(--sub);margin:6px 0 14px}small{font-size:12px;color:var(--sub)}
+strong{color:var(--fg);font-weight:600} button,select,input{font:inherit;accent-color:var(--amber)}
+select,button{color:var(--fg);background:#222d32;border:1px solid #46565d;border-radius:7px;padding:7px 11px;min-height:40px;cursor:pointer;max-width:100%}
+button:hover,select:hover{border-color:var(--amber)}button[aria-pressed=true]{border-color:var(--amber);color:var(--amber);background:#332c25}
+label{display:grid;gap:5px;color:var(--sub);font-size:13px;min-width:0}label select{font-size:15px;width:100%}
+.controls{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:20px 0 14px}
+.pair{display:grid;gap:10px;grid-template-columns:1fr auto 1fr;align-items:end;margin-bottom:12px}
+.image{background:#0a0d10;aspect-ratio:8/5;position:relative;overflow:hidden;border-radius:9px}
+.image img{position:absolute;width:100%;height:100%;inset:0;object-fit:contain;pointer-events:none}
+#top{clip-path:inset(0 50% 0 0)}
+#line{height:100%;width:2px;background:#ffdea5;position:absolute;left:50%;transform:translateX(-50%);pointer-events:none}
+#line:after{content:"↔";position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);background:#131a1ee6;border:1px solid #ffdea5;border-radius:26px;width:40px;text-align:center;font-size:21px;color:var(--amber)}
+#slider{opacity:0;position:absolute;width:100%;height:100%;inset:0;margin:0;cursor:ew-resize;touch-action:pan-y}
+.image:focus-within{outline:3px solid var(--amber)}
+.tag{position:absolute;top:12px;max-width:44%;padding:3px 10px;color:white;font-size:13px;border-radius:6px;pointer-events:none;background:#081114da}
+#lt{left:12px}#rt{right:12px}
+.row{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;margin-top:10px}
+.group{display:flex;gap:6px;flex-wrap:wrap}
+.readout{font-size:13px;color:var(--sub);line-height:1.9}
+.cards{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin:24px 0}
+.card{background:var(--panel);border-radius:10px;padding:16px;display:grid;gap:4px}
+.card b{font-size:27px;font-weight:500;color:var(--amber)}.card:nth-child(2) b{color:var(--blue)}
+.scroll{overflow-x:auto;margin:12px 0}table{border-collapse:collapse;width:100%;white-space:nowrap;text-align:right}
+th,td{border-bottom:1px solid var(--line);padding:10px 12px} th{font-weight:500;color:var(--sub);font-size:13px}
+td:first-child,th:first-child{text-align:left;padding-left:4px}tr.emph{background:#283335;color:var(--blue)}
+td:last-child,th:last-child{padding-right:6px}
+svg{width:100%;height:244px;display:block}
+#series span{font-size:13px}
+#series{margin-top:10px;display:flex;flex-wrap:wrap;gap:12px}
+details{padding:18px 0;border-bottom:1px solid var(--line)}
+summary{cursor:pointer;font-weight:500}summary:hover{color:var(--amber)}
+footer{margin-top:24px;color:var(--sub);font-size:13px}
+@media(max-width:680px){.controls{grid-template-columns:1fr 1fr}.cards{grid-template-columns:1fr;gap:8px}.card{grid-template-columns:1fr auto;align-items:center;padding:11px 14px}.card small{grid-column:1/-1}.card b{font-size:21px}.pair{grid-template-columns:1fr 1fr}.pair button{display:none}.tag{font-size:10px;top:5px;padding:3px 6px}#lt{left:5px}#rt{right:5px}.row{align-items:flex-start}.group button{min-height:44px;font-size:13px}.readout{font-size:12px}}
+</style>
+<main>
+<header><b>ALLOY3D　/　ROOM GI</b><span><span id="hardware"></span>　 ·　 YANAGIWALK 9304</span></header>
+<h1>三番コート裏の間接光</h1>
+<p>雨宿り横丁と波音荘の13戸で学習。初めて見る3戸で、室内灯の光が一度反射したときの明るさと向きを比較しました。</p>
+<div class="controls">
+<label>住戸<select id="room"><option value="court201">201　箱直し</option><option selected value="court202">202　小分け屋</option><option value="court203">203　夜番</option></select></label>
+<label>照明<select id="state"></select></label>
+<label>視点<select id="view"></select></label>
+<label>引き戸<select id="opening"></select></label>
+</div>
+<div class="pair">
+<label>左の画像<select id="left"></select></label><button id="swap" aria-label="左右の画像を入れ替え">⇄</button>
+<label>右の画像<select id="right"></select></label>
+</div>
+<div class="image">
+<img id="bottom" alt="右の画像"><img id="top" alt="左の画像">
+<span class="tag" id="lt"></span><span class="tag" id="rt"></span><span id="line"></span>
+<input type="range" id="slider" min="0" max="1000" value="500" aria-label="比較境界を左右に移動">
+</div>
+<div class="row">
+<div class="group"><button data-pos="1000">左だけ</button><button data-pos="500">半分ずつ</button><button data-pos="0">右だけ</button></div>
+<div class="readout" id="diff" aria-live="polite"></div>
+</div>
+<p><small>画像上で左右にドラッグすると境界が動きます。照明を変えると、同じ条件で撮影した視点と開き具合だけを選べます。照明は点光源の状態を示し、電球の発光材質はそのままです。</small></p>
+<div class="cards" id="cards"></div>
+<h2>どこまで光を再現できたか</h2>
+<p>室内灯を点けた3戸 × 引き戸9段階で、26万2,144方向の基準と照合しました。数値が小さいほど基準に近くなります。</p>
+<div class="scroll"><table><thead><tr><th>方式</th><th>室内の誤差</th><th>戸口の誤差</th><th>外廊下の誤差</th><th>画像の平均差 / 255</th></tr></thead><tbody id="accuracy"></tbody></table></div>
+<small>光の誤差は各範囲のRGB絶対誤差の合計を基準のRGB合計で割った値です。暗い場所では分母が小さくなります。画像は室内灯のみの27枚の平均で、直射光や背景も含みます。開閉2点の光の誤差は量子化前の補間、画像は量子化後の補間です。</small>
+<h3 id="plot-title"></h3>
+<p>戸口の外の平均輝度。横軸は引き戸の開き具合、縦軸は線形値を1,000倍した値です。</p>
+<div id="series"></div>
+<svg id="graph" role="img" aria-labelledby="plot-title"></svg>
+<h3>光源が小さい場合</h3>
+<p id="candle"></p>
+<h2>202号室での負荷</h2>
+<h3>120Hzで動く引き戸と間接光の更新</h3>
+<p>1,280 × 800、MSAA 2×。扉は0.5秒で全開、その後0.5秒で全閉。1フレームずつ処理して、予定時刻からGPUの描画完了までを計測しました。単位はミリ秒です。</p>
+<div class="scroll"><table><thead><tr><th>方式</th><th>間接光更新</th><th>完了 p50</th><th>p95</th><th>p99</th><th>8.33ms超 / 960</th><th>更新時 p50</th><th>更新時 p99</th></tr></thead><tbody id="paced"></tbody></table></div>
+<small>完了時間にはスレッドの起床遅れを含みます。30Hzでは4フレームに1回、10Hzでは12フレームに1回、間接光を更新します。更新時の列の集計対象はそれぞれ240、80フレームです。実画面への表示は含みません。間接光なしは120Hz更新との比較走行の値です。</small>
+<h3>同じ8方向モデルで推論先を変更</h3>
+<div class="scroll"><table><thead><tr><th>Core ML 指定</th><th>入力GPU</th><th>推論 p50</th><th>更新 p50</th><th>完了 p50</th><th>p95</th><th>p99</th><th>CPU平均</th></tr></thead><tbody id="backends"></tbody></table></div>
+<p id="trace"></p>
+<section id="power-panel" hidden>
+<h3>ANEの推定電力</h3>
+<p id="power-method"></p>
+<div class="scroll"><table><thead><tr><th>方式</th><th>光の更新</th><th>順方向平均</th><th>逆方向平均</th><th>全体平均</th><th>中央値</th><th>最大</th></tr></thead><tbody id="power"></tbody></table></div>
+<small>Mac全体のANEの推定電力。プロセス別の消費電力や演算器の稼働率は分かりません。0の読み値にはカウンタの検出限界も影響します。各条件で2,280フレームを描画し、約0.5秒間隔の32標本のうち後半16標本を採用しました。負荷測定とは別走行です。</small>
+</section>
+<div class="row"><h3 id="motion-title">扉の動きと外廊下に漏れる光</h3><label>間接光の更新頻度（Hz）<select id="rate"><option>120</option><option>60</option><option selected>30</option><option>20</option><option>10</option></select></label></div>
+<p>横軸は一往復の経過時間、縦軸は平均輝度の1,000倍です。<span style="color:#e6e9ee">白は基準光</span>、<span style="color:#75cbcd">青は毎フレームの予測</span>、<span style="color:#ffb467">橙は選択した頻度で保持した予測</span>です。</p>
+<svg id="motion" role="img" aria-labelledby="motion-title"></svg>
+<p id="lag"></p>
+<small>202号室の61段階の実測値を開閉順に並べ、更新の間は前回の値を使いました。ここでは量子化前の光を比較。処理負荷を実際に計測したのは120Hz、30Hz、10Hzです。</small>
+<h3>間接光だけを連続して更新した場合</h3>
+<p>同じ部屋で室内灯2灯を点灯。入力を作るGPU処理、Core ML推論、描画用データへの変換を含む更新時間を各1,000回計測しました。単位はミリ秒です。</p>
+<div class="scroll"><table><thead><tr><th>方式 / 実行先</th><th>入力・待ち込み</th><th>推論</th><th>出力変換</th><th>更新 p50</th><th>p95</th><th>p99</th><th>CPU平均</th></tr></thead><tbody id="timing"></tbody></table></div>
+<small>区間ごとの中央値の和と全体の中央値は一致しません。CPU平均はプロセスの全スレッドのCPU時間です。ANE指定でも入力の計算にはGPUを使います。推論時間にはCore MLの呼び出しと同期待ちが含まれます。</small>
+<h3>待ち時間を設けず連続して描画した場合</h3>
+<p>次のフレームはGPUの完了後すぐに開始。各方式960フレーム。12回に1回の列では戸と光を同時に動かした80フレームを集計しました。この測定では戸も段階的に動きます。</p>
+<div class="scroll"><table><thead><tr><th>方式</th><th>毎回 p50</th><th>p95</th><th>p99</th><th>8.33ms超</th><th>12回に1回 p50</th><th>同 p99</th></tr></thead><tbody id="render"></tbody></table></div>
+<div id="control"></div>
+<h3>モデルと住戸別のデータ量</h3>
+<p id="storage"></p>
+<details><summary>測定の範囲と注意点</summary>
+<p>1戸の10 × 3 × 10 mを32 × 12 × 32地点で表現。形状と直射光を使うモデルと、さらにGPUで8方向だけ反射を計算してから補正するモデルを比べました。モデルは各方式につき全戸共通の1つです。</p>
+<p>描画には三番コート裏のGLBを使い、点光源、戸、カメラ、露出を固定して間接光だけを変えています。天候、太陽光の反射、人物、複数回の反射は対象外です。室内の比較範囲は戸口基準で横 −0.6〜3.6 m、奥行き0.2〜7.7 m、床上2 m未満。家具内の点も含む近似です。</p>
+<p>開閉2点は、その部屋の全閉・全開を事前計算する方式です。2枚の照明データは1つの点灯状態につき192 KiB。2枚を持たない未知の部屋にそのまま適用することはできません。</p>
+<p>CPU＋ANEを指定した測定とInstrumentsによる実行確認は別走行です。計測した時間からANEの稼働率や消費電力は推定できません。全街区での実表示速度も未検証です。</p>
+</details>
+<footer>Alloy3D 実験記録　/　学習13戸・評価3戸　/　撮影と負荷測定は別走行</footer>
+</main>
+<script>
+const data=__DATA__
+const el=id=>document.getElementById(id)
+el('hardware').textContent=data.hardware.toUpperCase()
+const shots=data.images.shots
+const names={base:'間接光なし',reference:'基準光',direct:'形状・直射光 ＋ ANE',hybrid:'8方向 ＋ ANE',64:'GPU 64方向',512:'GPU 512方向',keys:'開閉2点の補間',blur:'GPU 256方向 ＋ 平滑化'}
+const states={main:'室内灯のみ',off:'両方消灯',candle:'ろうそくのみ',both:'両方点灯'}
+const views=['外廊下から','室内から奥へ','食卓','室内から戸口へ']
+const pct=n=>(100*n).toFixed(n>0&&n<.0005?2:1)+'%'
+const ms=n=>n.toFixed(3)
+function options(id,values,label,fallback){
+  const s=el(id),before=String(s.value)
+  s.replaceChildren(...values.map(v=>new Option(label(v),String(v))))
+  if(values.map(String).includes(before)) s.value=before
+  else if(values.map(String).includes(String(fallback))) s.value=String(fallback)
+}
+const distinct=(rows,k)=>[...new Set(rows.map(s=>s[k]))]
+function split(){
+  const p=el('slider').value/10
+  el('top').style.clipPath='inset(0 '+(100-p)+'% 0 0)'
+  el('line').style.left=p+'%'
+  el('lt').hidden=p<18
+  el('rt').hidden=p>82
+  el('line').hidden=(p===0||p===100)
+  document.querySelectorAll('[data-pos]').forEach(b=>b.setAttribute('aria-pressed',String(Number(b.dataset.pos)===p*10)))
+}
+function choose(){
+  let list=shots.filter(s=>s.room===el('room').value)
+  options('state',distinct(list,'state'),s=>states[s],'main')
+  list=list.filter(s=>s.state===el('state').value)
+  options('view',distinct(list,'view'),v=>views[v],1)
+  list=list.filter(s=>s.view===Number(el('view').value))
+  options('opening',distinct(list,'opening'),n=>({0:'全閉',50:'半開',100:'全開'})[n],100)
+  const shot=list.find(s=>s.opening===Number(el('opening').value))
+  const a=el('left').value,b=el('right').value
+  for(const [id,tag,method] of [['top','lt',a],['bottom','rt',b]]){
+    el(id).src=shot.images[method]
+    el(id).alt=shot.room.slice(-3)+'号室 '+states[shot.state]+' '+views[shot.view]+' '+names[method]
+    el(tag).textContent=names[method]
+  }
+  el('diff').textContent='基準画像との平均差（0〜255）　左 '+ms(shot.pixels[a].mae)+'　右 '+ms(shot.pixels[b].mae)
+  graph()
+}
+for(const k of ['left','right']) options(k,['base','reference','direct','hybrid','64','512','blur','keys'],m=>names[m],k==='left'?'base':'hybrid')
+for(const id of ['room','view','state','opening','left','right'])el(id).addEventListener('change',choose)
+el('slider').addEventListener('input',split)
+document.querySelectorAll('[data-pos]').forEach(b=>b.onclick=()=>{el('slider').value=b.dataset.pos;split()})
+el('swap').onclick=()=>{const a=el('left').value;el('left').value=el('right').value;el('right').value=a;choose()}
+function row(where,cells,active){
+  const tr=document.createElement('tr')
+  for(const value of cells){const td=document.createElement('td');td.textContent=value;tr.appendChild(td)}
+  if(active)tr.className='emph'
+  el(where).appendChild(tr)
+}
+const total=data.fields.total, hybrid=total['hybrid-ane']
+const active=data.paced.hybrid
+for(const [label,value,note] of [
+  ['8方向 ＋ ANE の室内誤差',pct(hybrid.room.relative_l1),'評価3戸・室内灯のみ'],
+  ['Core ML 推論',ms(active.predict_ms[0])+' ms','120Hz間隔で描画時の中央値'],
+  ['間接光の更新全体',ms(active.update_ms[0])+' ms','入力・推論・出力変換と待ちの合計の中央値']
+]){
+  const box=document.createElement('div');box.className='card'
+  for(const [tag,text] of [['span',label],['b',value],['small',note]]){const n=document.createElement(tag);n.textContent=text;box.appendChild(n)}
+  el('cards').appendChild(box)
+}
+for(const key of ['base','64','512','blur','direct','hybrid','keys']){
+  const v=key==='blur'?data.blur:total[({base:'none',keys:'two-keys',direct:'direct-ane',hybrid:'hybrid-ane'})[key]||key]
+  row('accuracy',[names[key],...['room','entry','outside'].map(j=>pct(v[j].relative_l1)),ms(data.images.stats[key].mae)],key==='hybrid')
+}
+const candle=data.fields.rooms.court202['hybrid-ane'].candle.room
+const memory=data.storage, mib=x=>(x/1048576).toFixed(1)
+el('storage').textContent='8方向モデルは全戸共通で'+(memory.model/1024).toFixed(1)+' KiB。描画用の光は1戸につき96 KiBです。今回の検証用に展開した形状と材質は202号室で'+mib(memory.rooms.court202.bytes)+' MiBを占めます。3戸のテクスチャ計'+mib(memory.total)+' MiBのうち、重複を除いた容量は'+mib(memory.unique)+' MiB。配布時には元のGLBと資源を共有する余地があります。'
+for(const k of ['base','keys','blur','hybrid']){
+  for(const hz of [120,30,10]){
+    if(k==='base'&&hz!==120)continue
+    const t=(hz===120?data.paced:data['paced'+hz])[k]
+    const u=t.changed_frames||t.complete_ms
+    row('paced',[names[k],k==='base'?'—':hz+' Hz',...t.complete_ms.slice(0,3).map(ms),t.over120+' 回',k==='base'?'—':ms(u[0]),k==='base'?'—':ms(u[2])],k==='hybrid')
+  }
+}
+for(const [device,label] of [['cpu','CPU'],['gpu','CPU ＋ GPU'],['ane','CPU ＋ ANE']]){
+  const t=data.backends['hybrid-'+device]
+  row('backends',[label,ms(t.input_gpu_ms[0]),ms(t.predict_ms[0]),ms(t.update_ms[0]),...t.complete_ms.slice(0,3).map(ms),ms(t.cpu_ms)],device==='ane')
+}
+const evidence=data.traces.hybrid
+if(data.power){
+  el('power-panel').hidden=false
+  el('power-method').textContent=data.power.version+' で同じ202号室を2回ずつ計測しました。描画はすべて120Hz間隔、単位はmWです。'
+  for(const [key,label] of [['base-120',names.base],['blur-120',names.blur],['hybrid-cpu-120','8方向 ＋ CPU'],['hybrid-gpu-120','8方向 ＋ GPU'],['direct-120',names.direct],['hybrid-ane-120',names.hybrid],['hybrid-ane-30',names.hybrid],['hybrid-ane-10',names.hybrid]]){
+    const a=data.power.modes[key].map(x=>x.ane_power.mean*1000)
+    const hz=key.split('-').at(-1)
+    const spread=data.power.spread[key]
+    const watts=[...a,(a[0]+a[1])/2,spread.median*1000,spread.peak*1000]
+    row('power',[label,key==='base-120'?'—':hz+' Hz',...watts.map(v=>v.toFixed(1))],key==='hybrid-ane-30')
+  }
+}
+el('trace').textContent='120Hz間隔の別走行。CPU平均は描画を含むプロセス全体の1フレーム当たりのCPU時間です。CPU ＋ ANEの実行計画では'+data.ops+'演算のうち'+data.preferred+'演算がANE優先でした。'+(evidence?'InstrumentsでANE要求を含むスタックを'+evidence.ane_request+'サンプル、完了待ちを'+evidence.ane_completion+'サンプル確認。CPU限定ではそれぞれ'+data.traces.cpu.ane_request+'、'+data.traces.cpu.ane_completion+'でした。サンプル数は実行回数や稼働率を表しません。':'')
+el('candle').textContent='202号室でろうそくのみを点灯すると、8方向 ＋ ANE の室内誤差は'+pct(candle.relative_l1)+'。基準の平均輝度は'+candle.target.toFixed(6)+'、予測は'+candle.mean.toFixed(6)+'でした。'
+for(const key of ['64','256','512','1024','direct-ane','hybrid-cpu','hybrid-gpu','hybrid-ane','hybrid-auto']){
+  const t=data.solo[key]
+  const label={'direct-ane':names.direct,'hybrid-ane':names.hybrid,'hybrid-cpu':'8方向 ＋ CPU','hybrid-gpu':'8方向 ＋ GPU','hybrid-auto':'8方向 ＋ 自動選択'}[key]||'GPU '+key+'方向'
+  row('timing',[label,ms(t.input_ms[0]),t.predict_ms[0]?ms(t.predict_ms[0]):'—',ms(t.pack_ms[0]),...t.update_ms.slice(0,3).map(ms),ms(t.cpu_ms)],key==='hybrid-ane')
+}
+for(const k of ['base','keys','64','256','512','direct','hybrid']){
+  const t=data.every[k], u=data.occasional[k].changed_frames
+  row('render',[names[k]||'GPU 256方向',...t.frame_ms.slice(0,3).map(ms),t.over120+' 回',ms(u[0]),ms(u[2])],k==='hybrid')
+}
+const note=document.createElement('p')
+note.textContent='平滑化を加えた別走行のフレーム中央値は、GPU 256方向が'+ms(data.control['256'].frame_ms[0])+' ms、GPU 256方向 ＋ 平滑化が'+ms(data.control.blur.frame_ms[0])+' ms、8方向 ＋ ANE が'+ms(data.control.hybrid.frame_ms[0])+' msです。'
+el('control').appendChild(note)
+const series=[['基準光','#e6e9ee',''],['8方向 ＋ ANE','#ffb467',''],['形状・直射光 ＋ ANE','#75cbcd','7 4'],['開閉2点の補間','#bf9ecd','2 5']]
+for (const [name,c] of series){const span=document.createElement('span');span.style.color=c;span.textContent='● '+name;el('series').appendChild(span)}
+function graph(){
+  const room=el('room').value
+  el('plot-title').textContent=room.slice(-3)+'号室から外廊下へ回る光（室内灯のみ）'
+  const m=data.fields.rooms[room]
+  const lines=[data.balcony[room],m['hybrid-ane'].main.balcony,m['direct-ane'].main.balcony,m['two-keys'].main.balcony]
+  plot(el('graph'),lines,series,false)
+}
+function motion(){
+  const rate=Number(el('rate').value), t=data.motion[rate]
+  const lines=[data.motion.reference,data.motion[120].brightness,t.brightness].map(a=>[...a,a[0]])
+  plot(el('motion'),lines,[series[0],series[2],series[1]],true)
+  el('lag').textContent=rate+' Hzでの戸口の誤差は'+pct(t.entry.relative)+'、外廊下では'+pct(t.outside.relative)+'です。毎フレームの予測と比べた外廊下の差は'+pct(t.outside.stale)+'。更新直前の光は最大'+((120/rate-1)*1000/120).toFixed(1)+' ms前の値です。'
+}
+function plot(svg,lines,colors,time){
+  const w=svg.clientWidth, high=Math.max(.25,Math.ceil(Math.max(...lines.flat())*4000)*.25)
+  svg.replaceChildren()
+  const x=i=>46+(w-72)*i/8, y=v=>210-v*188/high
+  function add(tag,attrs,text){
+    const e=document.createElementNS('http://www.w3.org/2000/svg',tag)
+    for(const [k,v] of Object.entries(attrs))e.setAttribute(k,v)
+    if(text!==undefined)e.textContent=text
+    svg.appendChild(e)
+  }
+  const font={fill:'#aeb8b9','font-size':12}
+  for(let i=0;i<6;i++){
+    const cy=y(i*high/5)
+    add('path',{d:'M46 '+cy+'H'+x(8),stroke:'#394247'})
+    add('text',{...font,x:36,y:cy+4,'text-anchor':'end'},(i*high/5).toFixed(2))
+  }
+  for(let i=0;i<=8;i+=w<550?2:1) add('text',{...font,x:x(i),y:232,'text-anchor':'middle'},time? i/8+'秒':i*12.5+'%')
+  lines.forEach((a,k)=>{
+    const [,color,dash]=colors[k]
+    const point=(i,v)=>x(i*8/(a.length-1))+','+y(v*1000)
+    const points=a.flatMap((v,i)=>time&&k===2&&i?[point(i,a[i-1]),point(i,v)]:[point(i,v)])
+    add('polyline',{points:points.join(' '),fill:'none',stroke:color,'stroke-width':2.1,'stroke-dasharray':dash})
+    if(!time)a.forEach((v,i)=>add('circle',{cx:x(i),cy:y(v*1000),r:k<2?3.2:2.2,fill:color}))
+  })
+}
+new ResizeObserver(graph).observe(el('graph'))
+new ResizeObserver(motion).observe(el('motion'))
+el('rate').addEventListener('change',motion)
+motion()
+choose()
+split()
+</script>
+</html>
