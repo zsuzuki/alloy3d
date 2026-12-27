@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>波音大通り ｜ 看板と間接光</title>
+<style>
+:root{--paper:#0e1015;--ink:#eff3f6;--muted:#a3aebd;--edge:#303844;--mint:#75e3df;--panel:#171b22;--red:#ff735d}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:14px/1.6 -apple-system,"Hiragino Sans","Yu Gothic",sans-serif}
+main{width:min(1560px,94%);margin:auto;padding:24px 0}
+header,nav,.line,.seg,.foot,.pick,.switch{display:flex;align-items:center;gap:12px}
+.line,.foot,header{justify-content:space-between}
+header{margin-bottom:20px}
+.brand{display:flex;align-items:center;gap:15px}
+.logo{width:43px;height:43px}
+h1,h2,p{margin:0}
+h1{font-size:clamp(20px,2.1vw,29px);font-weight:650;letter-spacing:.06em}
+h1 span{color:var(--muted);font-size:.62em;font-weight:500;margin-left:13px;letter-spacing:.04em}
+.eyebrow{font:600 11px/1.5 ui-monospace,monospace;letter-spacing:.15em;color:var(--mint)}
+button{background:transparent;border:1px solid transparent;border-radius:8px;color:inherit;font:inherit;cursor:pointer;padding:8px 12px;transition:background .12s,border-color .12s}
+button:hover{background:#252c36}
+button:focus-visible,input:focus-visible{outline:2px solid var(--mint);outline-offset:3px}
+button[aria-pressed=true]{color:var(--ink);background:#313944}
+.subtle{color:var(--muted);border-color:var(--edge);white-space:nowrap}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) clamp(260px,22vw,310px);gap:22px}
+.scene{position:relative;aspect-ratio:16/9;overflow:hidden;isolation:isolate;border-radius:11px;background:#050709}
+canvas{display:block;width:100%;height:100%}
+.scene input{position:absolute;inset:0;z-index:4;margin:0;width:100%;height:100%;cursor:ew-resize;opacity:0;touch-action:pan-y}
+#rule{position:absolute;left:45%;top:0;bottom:0;width:2px;transform:translateX(-50%);background:white;box-shadow:0 0 5px #0009;pointer-events:none}
+#rule b{display:grid;place-items:center;position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);background:#f8fafc;color:#111923;width:36px;height:36px;border-radius:50%;box-shadow:0 1px 6px #0008;font:700 17px/1 system-ui}
+.scene:focus-within #rule b{outline:3px solid var(--mint)}
+.chip{position:absolute;bottom:14px;padding:5px 10px;border-radius:6px;font-weight:600;font-size:12px;letter-spacing:.03em;pointer-events:none;background:#0b101adc;border:1px solid #ffffff3d}
+#left{left:14px}
+#right{right:14px;color:var(--mint)}
+#expand{position:absolute;top:12px;right:12px;z-index:5;display:grid;place-items:center;padding:7px;background:#0b101ac9}
+.scene:fullscreen{border-radius:0;background:#000;display:grid;align-items:center}
+.scene:fullscreen canvas{height:auto}
+.foot{margin-top:12px;flex-wrap:wrap}
+#caption{font-size:13px;color:#c1c9d4}
+.seg{gap:3px;padding:3px;background:var(--panel);border-radius:9px}
+.seg button{color:var(--muted);font-size:13px;padding:5px 11px;white-space:nowrap}
+nav{margin-top:16px;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+nav button{display:flex;align-items:center;gap:12px;padding:7px;text-align:left;background:var(--panel);color:var(--muted);line-height:1.55}
+nav img{display:block;object-fit:cover;width:34%;max-width:112px;aspect-ratio:16/9;border-radius:5px}
+nav small{display:block;font:11px/1.8 ui-monospace,monospace;letter-spacing:.09em}
+nav button[aria-pressed=true]{border-color:var(--mint);background:#192a2f}
+nav button[aria-pressed=true] small{color:var(--mint)}
+aside{padding:18px 19px;border-radius:11px;background:var(--panel);align-self:start}
+h2{font-size:15px;font-weight:600;letter-spacing:.05em}
+#cycle{font-size:12px;padding:5px 9px;color:var(--mint);border-color:#385356}
+#cycle[aria-pressed=true]{background:#264145}
+.switch{--glow:var(--red);padding:9px 0;border-radius:0;width:100%;font-weight:500}
+.switch[aria-pressed=true],.switch:hover{background:transparent}
+.switch[aria-pressed=false]{color:var(--muted)}
+#cyan{--glow:#42dce4}
+.switch::before{content:"";width:9px;height:9px;border-radius:50%;border:1px solid var(--glow)}
+.switch[aria-pressed=true]::before{background:var(--glow);box-shadow:0 0 9px color-mix(in srgb,var(--glow) 45%,transparent)}
+.switch i{display:flex;background:#353c48;align-items:center;width:38px;height:22px;border-radius:18px;padding:3px;margin-left:auto}
+.switch i::after{content:"";width:16px;height:16px;border-radius:50%;background:#c1c8d0}
+.switch[aria-pressed=true] i{justify-content:flex-end;background:var(--glow)}
+.switch[aria-pressed=true] i::after{background:#151a20}
+hr{border:0;border-top:1px solid var(--edge);margin:14px 0}
+.choices{display:grid;gap:5px;margin:11px 0}
+.pick{font-size:14px;text-align:left;padding:8px 10px;gap:10px;line-height:1.5}
+.pick::before{content:"";width:12px;height:12px;border-radius:100%;border:1px solid #717e8d;flex:none}
+.pick[aria-pressed=true]{background:#223537}
+.pick[aria-pressed=true]::before{border-color:var(--mint);box-shadow:inset 0 0 0 3px #223537;background:var(--mint)}
+.pick small{color:var(--muted);font-size:11px;margin-left:auto}
+#baseline{display:block;font-size:13px;margin:0 0 9px}
+#baseline input{accent-color:var(--mint);vertical-align:middle;margin-right:8px}
+#info,footer,p.note{color:var(--muted);font-size:12px;line-height:1.75}
+#info{min-height:3.5em}
+#percent{font:500 23px/1.4 ui-monospace,monospace;color:var(--mint)}
+footer{margin-top:21px;padding-top:12px;border-top:1px solid var(--edge)}
+dialog{border:1px solid var(--edge);border-radius:14px;max-width:min(560px,90%);color:var(--ink);background:var(--panel);padding:24px}
+dialog::backdrop{background:#030509b8}
+dialog p{color:#c3ccda;margin:13px 0}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+td,th{padding:6px 0;border-bottom:1px solid var(--edge);font-size:13px;text-align:right}
+td:first-child,th:first-child{text-align:left}
+[hidden]{display:none!important}
+@media(max-width:1050px){
+ .layout{gap:14px;grid-template-columns:minmax(0,1fr) 247px}
+ aside{padding:14px}.pick{font-size:13px;padding:7px}nav button{gap:7px;font-size:13px}
+}
+@media(max-width:860px){
+ main{padding:15px 0}.layout{display:block}header{margin-bottom:14px}
+ aside{margin-top:16px;display:grid;grid-template-columns:1fr 1fr;gap:18px}
+ aside>hr{display:none}aside section:last-child{grid-area:2/1;align-self:end}
+ aside section:nth-of-type(2){grid-area:1/2/3/3}
+ .foot{gap:8px}#caption{font-size:12px}nav{margin-top:12px}
+}
+@media(max-width:590px){
+ .logo{width:31px;height:31px}.brand{gap:9px}.eyebrow{font-size:9px}
+ h1 span{display:none}header button{font-size:12px;padding:6px 10px}
+ nav{gap:6px}nav button{flex-direction:column;align-items:stretch;text-align:center;font-size:12px;gap:3px;padding:4px}
+ nav img{width:100%;max-width:none}nav small{display:none}
+ .chip{font-size:10px;bottom:7px;padding:3px 6px}#left{left:7px}#right{right:7px}
+ #rule b{width:28px;height:28px;font-size:15px}#expand{top:6px;right:6px;padding:5px}
+ #caption{order:2}.seg{width:100%;display:grid;grid-template-columns:1fr 1fr 1fr}
+ aside{display:block}aside>hr{display:block}.choices{grid-template-columns:1fr 1fr}
+ .pick small{display:none}.pick{gap:6px;font-size:12px}.switch{font-size:14px}
+}
+</style>
+<main>
+<header>
+  <div class="brand">
+    <svg viewBox="0 0 48 48" class="logo" fill="none" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M4 10L21 4V34L4 41Z M10 15L15 13M10 22L15 20M10 29L15 27" stroke="#ff735d"/>
+      <path d="M27 12L44 7V37L27 44Z M33 18L38 16M33 25L38 23M33 32L38 30" stroke="#75e3df"/>
+    </svg>
+    <div><div class="eyebrow">ALLOY3D &nbsp;/&nbsp; AVENUE 78</div><h1>波音大通り<span>看板と間接光</span></h1></div>
+  </div>
+  <button class="subtle" id="about">計測メモ</button>
+</header>
+<div class="layout">
+  <div>
+    <div class="scene" id="scene">
+      <canvas id="display" width="1440" height="810" aria-label="波音大通りの照明比較"></canvas>
+      <span class="chip" id="left"></span><span class="chip" id="right"></span>
+      <input id="split" type="range" min="0" max="100" value="45" step="0.1" aria-label="左右の境界線">
+      <span id="rule"><b>‹ ›</b></span>
+      <button id="expand" aria-label="全画面切替" title="全画面切替"><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.8" fill="none" aria-hidden="true"><path d="M2 7V2H7M13 2H18V7M18 13V18H13M7 18H2V13"/></svg></button>
+    </div>
+    <div class="foot">
+      <div class="seg" aria-label="見比べ方">
+        <button data-display="wipe">左右で比較</button><button data-display="single">全体表示</button><button data-display="delta">差分 ×6</button>
+      </div>
+      <p id="caption"></p>
+    </div>
+    <nav aria-label="カメラ位置">
+      <button data-view="avenue"><img alt=""><span><small>01</small>大通り</span></button>
+      <button data-view="shops"><img alt=""><span><small>02</small>店先</span></button>
+      <button data-view="awning"><img alt=""><span><small>03</small>軒下</span></button>
+    </nav>
+  </div>
+  <aside>
+    <section>
+      <div class="line"><h2>看板の点灯</h2><button id="cycle">▶　点滅を再生</button></div>
+      <button class="switch" id="red" aria-pressed="true">食料品 やなぎ<i></i></button>
+      <button class="switch" id="cyan" aria-pressed="true">汐見製パン<i></i></button>
+    </section>
+    <hr>
+    <section>
+      <h2 id="compareTitle">右側の表示</h2>
+      <div class="choices">
+        <button class="pick" data-method="reference">間接光あり<small>事前計算</small></button>
+        <button class="pick" data-method="hybrid">住戸用モデル<small>色付き入力</small></button>
+        <button class="pick" data-method="tinted">白色で推論<small>あとから着色</small></button>
+        <button class="pick" data-method="boost">間接光を強調<small>4×</small></button>
+        <button class="pick" data-method="signs">看板の発光のみ</button>
+      </div>
+      <label id="baseline" hidden><input type="checkbox" id="vsBaked" checked>事前計算と比べる</label>
+      <p id="info"></p>
+    </section>
+    <hr>
+    <section>
+      <div class="line"><h2>変化した画素</h2><b id="percent"></b></div>
+      <p class="note"><span id="baseName"></span>の画像と比べ、RGBのいずれかで差が5以上ある画素の割合（0〜255）。</p>
+    </section>
+  </aside>
+</div>
+<footer>波音大通りの同一視点をMetalで描画。境界線を左右に動かせます。点滅の再生では点灯状態の異なる4枚を順に切り替えます。</footer>
+</main>
+<dialog id="details">
+  <div class="line"><h2>間接光の計測</h2><button class="subtle" id="close">閉じる</button></div>
+  <p>各店の袖看板と正面看板を1組として点滅させました。看板ごとに点光源を置き、周囲の面で1回反射した光を2店分、計736 KiBに保存。各フレームの描画時に、看板の明るさで混ぜています。</p>
+  <p>カメラ、露出、ブルームは固定。元の街灯など223灯は下向きの広角ライトに置き換えました。影の計算は看板の4灯に割り当てています。</p>
+  <p id="modelNote"></p>
+  <table><thead><tr><th>描画完了まで</th><th>中央値</th><th>p95</th><th>p99</th></tr></thead><tbody id="times"></tbody></table>
+  <p class="note">単位はms。Apple M3 Ultra、1,280 × 720、各2,160フレーム。読み戻しなしで1フレームごとにGPUの完了を待つ条件です。実際の画面の表示間隔とは異なります。</p>
+  <p class="note">間接光の格子間隔は横と奥行きが62.5cm、高さが50cmです。薄い日よけの裏に光が漏れるため、表面から法線方向に60cm離れた点を参照しています。細部の遮蔽には誤差が残ります。</p>
+</dialog>
+<script type="application/json" id="data">@@NEON_DATA@@</script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const data = JSON.parse($('data').textContent);
+$('data').remove();
+const names = {reference:'間接光あり',hybrid:'住戸用モデル',tinted:'白色で推論',boost:'間接光 4×',signs:'看板の発光のみ'};
+const copy = {
+  reference:'直射光に、周囲の面で1回反射した光を加えます。点灯の強さに合わせて反射も変わります。',
+  hybrid:'雨宿り横丁と波音荘で学習したモデルで反射光を予測。追加学習はしていません。',
+  tinted:'同じ住戸用モデルに白い光を入力します。予測した反射光に、各店の看板の色を掛けます。',
+  boost:'反射光だけを描画前に4倍にした確認用です。露出と看板の明るさは変えていません。',
+  signs:'看板の発光とブルームはそのまま。看板用の点光源を消し、街の既存照明は残します。'
+};
+const hints = {avenue:'歩道と店先に広がる色',shops:'日よけの縁と2店の間の柱',awning:'頭上の日よけの縞模様'};
+const canvas = $('display'), ctx = canvas.getContext('2d',{alpha:false});
+const width = canvas.width, height = canvas.height;
+let view='shops', method='reference', mode='wipe', red=true, cyan=true;
+let timer=null, generation=0, pair=null, delta=null;
+const cache=new Map();
+function url(key){return 'data:image/webp;base64,'+data.images[data.keys[key]]}
+function image(key){
+  const hash=data.keys[key];
+  if(!cache.has(hash)){
+    const img=new Image();
+    img.src=url(key);
+    cache.set(hash,img.decode().then(()=>img));
+    if(cache.size>18) cache.delete(cache.keys().next().value);
+  }
+  return cache.get(hash);
+}
+function difference(a,b){
+  const temp=document.createElement('canvas');
+  temp.width=width; temp.height=height;
+  const t=temp.getContext('2d',{willReadFrequently:true});
+  function pixels(img){t.drawImage(img,0,0);return t.getImageData(0,0,width,height)}
+  const first=pixels(a), second=pixels(b).data;
+  const out=first.data;
+  for(let i=0;i<out.length;i+=4){
+    for(let j=i;j<i+3;j++) out[j]=6*Math.abs(out[j]-second[j]);
+  }
+  t.putImageData(first,0,0);
+  return temp;
+}
+function draw(){
+  if(!pair) return;
+  const split=mode==='wipe', pct=Number($('split').value);
+  $('rule').hidden=$('split').hidden=!split;
+  $('rule').style.left=pct+'%';
+  $('left').hidden=!split || pct<22;
+  $('right').hidden=split&&pct>72;
+  $('right').textContent=mode==='delta'?'絶対差 ×6':names[method];
+  if(mode==='delta'){
+    if(!delta) delta=difference(...pair);
+    ctx.drawImage(delta,0,0);
+  }else{
+    ctx.drawImage(pair[1],0,0);
+    const x=Math.round(width*pct/100);
+    if(split && x>0)ctx.drawImage(pair[0],0,0,x,height,0,0,x,height);
+  }
+}
+function pressed(el,value){el.setAttribute('aria-pressed',String(value))}
+async function refresh(){
+  const current=++generation;
+  const state=red?(cyan?'both':'red'):(cyan?'cyan':'off');
+  const prefix=view+'-'+state+'-';
+  pressed($('red'),red); pressed($('cyan'),cyan); pressed($('cycle'),timer!==null);
+  $('cycle').textContent=timer===null?'▶　点滅を再生':'Ⅱ　停止';
+  for(const [field,value] of [['view',view],['method',method],['display',mode]]){
+    for(const button of document.querySelectorAll('[data-'+field+']'))pressed(button,button.dataset[field]===value);
+  }
+  const learned=method==='hybrid'||method==='tinted';
+  const reference=learned&&$('vsBaked').checked;
+  const label=reference?'事前計算':'直射光まで';
+  $('baseline').hidden=!learned;
+  $('left').textContent=$('baseName').textContent=label;
+  $('caption').textContent=mode==='delta'?label+'の画像との差を6倍で表示':hints[view];
+  $('compareTitle').textContent=mode==='wipe'?'右側の表示':mode==='delta'?label+'と比較':'表示する光';
+  $('info').textContent=copy[method];
+  $('percent').textContent=data.metrics[prefix+method+(reference?'_error':'')].changed.toFixed(1)+'%';
+  const images=await Promise.all([image(prefix+(reference?'reference':'direct')),image(prefix+method)]);
+  if(current!==generation) return;
+  pair=images; delta=null; draw();
+  canvas.dataset.key=prefix+method;
+  canvas.dataset.baseline=reference?'reference':'direct';
+}
+function stop(){
+  clearInterval(timer); timer=null;
+}
+for(const b of document.querySelectorAll('[data-view]')){
+  b.querySelector('img').src=url(b.dataset.view+'-both-reference');
+  b.onclick=()=>{view=b.dataset.view;refresh()};
+}
+for(const b of document.querySelectorAll('[data-method]'))b.onclick=()=>{method=b.dataset.method;refresh()};
+for(const b of document.querySelectorAll('[data-display]'))b.onclick=()=>{mode=b.dataset.display;refresh()};
+$('split').oninput=draw;
+$('vsBaked').onchange=refresh;
+$('red').onclick=()=>{stop(); red=!red;refresh()};
+$('cyan').onclick=()=>{stop(); cyan=!cyan;refresh()};
+$('cycle').onclick=()=>{
+  if(timer!==null)stop();
+  else{
+    const states=[[true,true],[false,true],[false,false],[true,false]];
+    let i=states.findIndex(s=>s[0]===red&&s[1]===cyan);
+    timer=setInterval(()=>{
+      i=(i+1)%states.length; [red,cyan]=states[i]; refresh();
+    },1250);
+  }
+  refresh();
+};
+$('about').onclick=()=>{stop();refresh();$('details').showModal()};
+$('close').onclick=()=>$('details').close();
+$('expand').hidden=!document.fullscreenEnabled;
+$('expand').onclick=()=>document.fullscreenElement?document.exitFullscreen():$('scene').requestFullscreen();
+if(data.model){
+  const percentage=(100*data.quality.hybrid.relative_l1).toFixed(1);
+  const tinted=(100*data.quality.tinted.relative_l1).toFixed(1);
+  $('modelNote').textContent='住戸用モデルはCore MLでCPU＋Neural Engineを指定し、各店の全点灯時に推論。格子上の間接光RGBの相対L1誤差は、色付き入力で'+percentage+'%、白色で推論して着色すると'+tinted+'%でした。画面全体の誤差とは異なります。再生中の推論はありません。';
+}else{
+  document.querySelector('[data-method="hybrid"]').hidden=document.querySelector('[data-method="tinted"]').hidden=$('modelNote').hidden=true;
+}
+for(const key of ['direct','reference']){
+  const tr=document.createElement('tr');
+  for(const v of [key==='direct'?'直射光まで':'間接光あり',...data.timings[key]]){
+    const td=document.createElement('td');
+    td.textContent=typeof v==='number'?v.toFixed(2):v;
+    tr.append(td);
+  }
+  $('times').append(tr);
+}
+refresh().catch(()=>{$('caption').textContent='画像の読み込みに失敗しました。'});
+</script>
+</html>
