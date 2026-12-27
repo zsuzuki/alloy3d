@@ -20,7 +20,7 @@ assert VERTEX.itemsize == 28
 
 
 class Asset:
-    """Subset used by these three GLBs. Work in the default pose, excluding actors."""
+    """Read the static environment in its default pose, excluding actors."""
     def __init__(self, path):
         with path.open('rb') as f:
             buf = self.buf = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
@@ -107,11 +107,9 @@ class Asset:
         np.testing.assert_allclose(delta[1:], 0, atol=.0001)
         return float(delta[0])
 
-    def crop(self, origin, sign, leaf, corner):
-        # Retain a margin on every side to include ceilings, the balcony and next-door walls.
+    def geometry(self, origin, sign, leaf, lo, hi):
+        """Clip to local bounds, splitting one named node into a separate acceleration structure."""
         axis = np.array([sign, 1, sign])
-        lo = np.array([corner[0]-1, -.4, corner[1]-1])
-        hi = lo + [12, 4.7, 12]
         a, b = origin + lo*axis, origin + hi*axis
         ids = np.flatnonzero(((self.hi >= np.minimum(a, b)) & (self.lo <= np.maximum(a, b))).all(1))
         static, moving, images, offsets, index = [], [], [], [], {}
@@ -156,13 +154,19 @@ class Asset:
             v['color'][:, :3] = np.rint(np.clip(rgb, 0, 1)*255)
             v['texture'] = index[j]
             (moving if name == leaf else static).append(v)
-        fixed, door = np.concatenate(static), np.concatenate(moving)
+        return np.concatenate(static), np.concatenate(moving), np.asarray(offsets, '<u4'), images, total
+
+    def crop(self, origin, sign, leaf, corner):
+        # Retain a margin on every side to include ceilings, the balcony and next-door walls.
+        lo = np.array([corner[0]-1, -.4, corner[1]-1])
+        hi = lo + [12, 4.7, 12]
+        fixed, door, atlas, images, total = self.geometry(origin, sign, leaf, lo, hi)
         extent = np.ptp(door['p'], axis=0)
         center = door['p'].min(0) + extent/2
         if not (1.30 < extent[0] < 1.43 and 2 < extent[1] < 2.5 and
                 abs(center[0]) < .01 and abs(center[2]) < .01):
             raise ValueError('unexpected door bounds')
-        return fixed, door, np.asarray(offsets, '<u4'), images, total
+        return fixed, door, atlas, images, total
 
     def lamp(self, i, origin, sign):
         p, light = self.lights[i]

@@ -108,11 +108,18 @@ inline float3 incident(thread const Scene &s, float3 p, float3 n, thread float3 
         float3 dir=v/d;
         float cosine=receiver ? max(dot(n,dir),0.f) : 1.f;
         if (cosine<=0) continue;
+#if defined(ALLOY3D_GI_MATCH_POINT_LIGHT)
+        // The avenue's proxies are in open air. Match simple3d.metal's point attenuation.
+        float q=d2/(r*r);
+        float3 light=lamp.color.rgb*(cosine*(1.f-q*q)/max(d2,1.e-8f));
+        float stop=d-.002f;
+#else
         float q=1.f-d2/(r*r);
         float3 light=lamp.color.rgb*(cosine*q*q/(d2+.09f));
+        float stop=d-min(.14f,r*.055f);
+#endif
         float lum=dot(light,weights);
         beforeShadow+=lum;
-        float stop=d-min(.14f,r*.055f);
         if (stop>.002f && shadow(s,ray(p+.0015f*n,dir,.001f,stop))) continue;
         rgb+=light;
         moment+=dir*lum;
