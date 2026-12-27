@@ -6,6 +6,8 @@
 
 **メモリと再訪速度の目安**は[テクスチャキャッシュの容量比較](district-cache-ja.md)を参照。全64街区の最大RSSと、8・16・32・64街区を回り直したときの画像の再作成数と所要時間を比較できる。
 
+**遮蔽に使う壁面の選び方**は[時計店と三日月亭での比較](authored-walls-ja.md)を参照。AlloyModelで制作時に壁面を用意した場合と、GLBから実行時に拾う場合を同じCPU版Hi-Zで計測した。
+
 ```sh
 b=build/a3m-release
 t=../alloy3d-river-town/build

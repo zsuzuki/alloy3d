@@ -109,6 +109,12 @@ if(ALLOY3D_BUILD_MODEL_BENCH)
   target_include_directories(alloy3d_town_bench PRIVATE functions/internal tests shaders)
   target_link_libraries(alloy3d_town_bench PRIVATE Alloy3D::application)
   add_dependencies(alloy3d_town_bench shaders)
+
+  # Opt-in comparison with externally authored AlloyModel fixtures.
+  add_executable(alloy3d_wall_bench EXCLUDE_FROM_ALL samples/river_town/wall_bench.mm)
+  target_include_directories(alloy3d_wall_bench PRIVATE functions/internal tests shaders)
+  target_link_libraries(alloy3d_wall_bench PRIVATE Alloy3D::application)
+  add_dependencies(alloy3d_wall_bench shaders)
 endif()
 
 if(ALLOY3D_BUILD_CONVERTER)

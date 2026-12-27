@@ -1,0 +1,106 @@
+"""Run image checks or the paired performance experiment. No assets downloaded."""
+import argparse
+import csv
+from hashlib import sha256
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+from statistics import mean
+from measure import distribution
+
+MODES = ('off', 'current', 'authored', 'both')
+AREAS = ('street', 'entry', 'inside', 'upper', 'high')
+FIELDS = ('selection_ms', 'cpu_ms', 'gpu_ms', 'interval_ms')
+
+
+def summarize(rows):
+    result = {k: sum(int(row[k]) for row in rows) for k in ('candidates', 'hidden', 'draws')}
+    for field in FIELDS:
+        values = [float(row[field]) for row in rows]
+        if any(not math.isfinite(v) or v < 0 for v in values):
+            raise ValueError(f'invalid {field}')
+        n, mid, p95, p99, peak = distribution(values)
+        result[field] = dict(count=n, mean=mean(values), median=mid, p95=p95, p99=p99, maximum=peak)
+    return result
+
+
+def check(rows, mode, expected):
+    if len(rows) != 1800:
+        raise ValueError("incomplete route")
+    signature = []
+    for i, row in enumerate(rows):
+        if int(row['frame']) != i or row['area'] != AREAS[i//360] or int(row['shadows']):
+            raise ValueError(f'unexpected frame or shadow redraw at {i}')
+        candidates, hidden, draws = (int(row[k]) for k in ('candidates', 'hidden', 'draws'))
+        if not 0 <= hidden <= candidates <= 216 or draws <= 0:
+            raise ValueError(f'invalid counts at {i}')
+        if hidden and (mode == 'off' or row['area'] == 'high'):
+            raise ValueError(f'unexpected occlusion at {i}')
+        signature.append((candidates, hidden, draws))
+    if expected.setdefault(mode, signature) != signature:
+        raise ValueError(f'non-repeatable visibility: {mode}')
+    if mode != 'off' and not any(h for _, h, _ in signature):
+        raise ValueError(f'no occlusion: {mode}')
+
+
+def compare(expected):
+    for i, rows in enumerate(zip(*(expected[m] for m in MODES))):
+        base, old, new, both = rows
+        if (len({c for c, _, _ in rows}) != 1 or both[1] < max(old[1], new[1])
+                or both[2] > min(old[2], new[2]) or max(old[2], new[2]) > base[2]
+                or (i >= 1440 and len(set(rows)) != 1)):
+            raise ValueError(f'visibility mismatch at frame {i}')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('build', type=Path)
+    parser.add_argument('inputs', type=Path)
+    parser.add_argument('out', type=Path)
+    parser.add_argument('--verify', action='store_true')
+    args = parser.parse_args()
+    records = json.loads((args.inputs/'inputs.json').read_text())
+    for key, record in records.items():
+        for suffix, field in (('.glb', 'sha256'), ('.walls', 'sidecar_sha256')):
+            if field in record and sha256((args.inputs/(key+suffix)).read_bytes()).hexdigest() != record[field]:
+                raise ValueError(f'changed fixture: {key+suffix}')
+    args.out.mkdir(parents=True, exist_ok=False)
+    env = dict(os.environ, MTL_DEBUG_LAYER='1' if args.verify else '0')
+    exe = [args.build/'alloy3d_wall_bench', args.build/'shaders/shaders.metallib', args.inputs]
+    report = {}
+    for key in ('clock', 'inn', 'detail'):
+        if key not in records:
+            continue
+        folder = args.out/key
+        folder.mkdir()
+        if args.verify:
+            subprocess.run([*exe, key, 'verify', folder], env=env, check=True)
+            continue
+        runs = report[key] = {mode: [] for mode in MODES}
+        expected = {}
+        # Each condition occurs once in each position. Reverse each pair.
+        rotated = MODES[2:]+MODES[:2]
+        for order, modes in enumerate((MODES, MODES[::-1], rotated, rotated[::-1]), 1):
+            for mode in modes:
+                path = folder/f'{order}-{mode}.csv'
+                with path.open('x') as out:
+                    subprocess.run([*exe, key, 'time', mode], env=env, stdout=out, check=True)
+                with path.open() as source:
+                    rows = list(csv.DictReader(source))
+                check(rows, mode, expected)
+                run = {'all': summarize(rows)}
+                for area in AREAS:
+                    run[area] = summarize([r for r in rows if r['area'] == area])
+                runs[mode].append(run)
+                print(key, order, mode, run['all']['draws'], 'draws, mean GPU interval',
+                      round(run['all']['interval_ms']['mean'], 4), 'ms', flush=True)
+            compare(expected)
+        (folder/'summary.json').write_text(json.dumps(runs, indent=2)+'\n')
+    if not args.verify:
+        (args.out/'summary.json').write_text(json.dumps(report, indent=2)+'\n')
+
+
+if __name__ == '__main__':
+    main()
