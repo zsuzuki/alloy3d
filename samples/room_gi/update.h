@@ -22,7 +22,7 @@ inline double cpuMs()
 // Material/shading comparisons use one fixed white point for every method.
 constexpr float gain = .25f;
 using Bytes          = std::vector<uint8_t>;
-inline void quantize(const float *src, Bytes &dest)
+inline void quantize(const float *src, Bytes &dest, float range = gain)
 {
   dest.resize(points * 8);
   auto v = reinterpret_cast<simd_uchar4 *>(dest.data());
@@ -38,8 +38,8 @@ inline void quantize(const float *src, Bytes &dest)
           simd_clamp(a * scale + offset + .5f, simd_float4{}, simd_float4{255, 255, 255, 0}),
           simd_uchar4);
     };
-    v[j]          = store(0, 255.f / gain, simd_float4{});
-    v[j + points] = store(3, 127.f / gain, simd_float4{128, 128, 128, 0});
+    v[j]          = store(0, 255.f / range, simd_float4{});
+    v[j + points] = store(3, 127.f / range, simd_float4{128, 128, 128, 0});
   }
 }
 
@@ -128,7 +128,7 @@ struct Update
     }
   }
 
-  Timing evaluate(const Frame &frame)
+  Timing evaluate(const Frame &frame, float range = gain)
   {
     @autoreleasepool
     {
@@ -185,7 +185,7 @@ struct Update
       }
       else
         memcpy(field.data(), smooth ? slabs.contents : data.contents, values * sizeof(float));
-      quantize(field.data(), packed);
+      quantize(field.data(), packed, range);
       cost.pack  = elapsed(packing);
       cost.total = elapsed(begin);
       return cost;

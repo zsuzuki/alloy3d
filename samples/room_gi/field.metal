@@ -107,6 +107,13 @@ inline float3 incident(thread const Scene &s, float3 p, float3 n, thread float3 
         float d=sqrt(max(d2,.000001f));
         float3 dir=v/d;
         float cosine=receiver ? max(dot(n,dir),0.f) : 1.f;
+#if defined(ALLOY3D_GI_SPOT_PAIR)
+        // Two parallel headlights. The unused third lamp carries the common
+        // emission axis, cos(outer) and 1/(cos(inner)-cos(outer)).
+        float4 cone=s.frame.lamps[2].positionRange;
+        float edge=saturate((dot(-dir,cone.xyz)-cone.w)*s.frame.lamps[2].color.x);
+        cosine*=edge*edge;
+#endif
         if (cosine<=0) continue;
 #if defined(ALLOY3D_GI_MATCH_POINT_LIGHT)
         // The avenue's proxies are in open air. Match simple3d.metal's point attenuation.

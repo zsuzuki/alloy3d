@@ -45,6 +45,12 @@ def light_model(asset):
                           rotation=[-2**-.5, 0, 0, 2**-.5], extensions={ext: dict(light=len(lights))}))
         lights.append(dict(lamp, type='spot', spot=dict(innerConeAngle=1.18, outerConeAngle=1.56),
                            intensity=lamp['intensity']*.72))
+    return fixture(nodes, lights)
+
+
+def fixture(nodes, lights):
+    """Write a light rig with one inspection card. The card is never submitted to the street."""
+    ext = 'KHR_lights_punctual'
     xyz = np.array([[-18, 0, -12.5], [-4, 0, -12.5], [-4, 7, -12.5], [-18, 7, -12.5]], '<f4')
     data = xyz.tobytes() + struct.pack('<12f6H', *([0, 0, 1]*4), 0, 1, 2, 2, 3, 0)
     doc = dict(asset=dict(version='2.0'), scene=0, scenes=[dict(nodes=list(range(len(nodes))))],
