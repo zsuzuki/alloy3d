@@ -9,6 +9,7 @@ import re
 from statistics import median
 import subprocess
 
+from district_variants import CASES, COMPONENTS, FOLDERS, verify_matrix, verify_pack
 from measure import WARMUP, detail_wait, distribution, far_transitions
 
 
@@ -119,6 +120,55 @@ def stability_checks(timeline):
     return checks
 
 
+def load_summary(raw, stream, variants=None):
+    """Actual reads, including work later cancelled. GLB time is not a frame interval."""
+    data = {k: raw[k] for k in ('peak_textures', 'peak_texture_bytes', 'final_textures',
+                                'final_texture_bytes', 'live_textures', 'live_texture_bytes',
+                                'metal_before_bytes', 'metal_after_bytes')}
+    if (not all(type(v) is int and v >= 0 for v in data.values()) or
+            data['final_textures'] > data['peak_textures'] or
+            data['final_texture_bytes'] > data['peak_texture_bytes'] or
+            (stream and (data['final_textures'] or data['final_texture_bytes']))):
+        raise ValueError('invalid building texture accounting')
+    groups = {name: [] for name in COMPONENTS}
+    slots = {name: set() for name in COMPONENTS}
+    cells, near, shells = set(), set(), set()
+    for slot, filename, ms in raw['events']:
+        part = filename.removesuffix('.glb') if isinstance(filename, str) else None
+        if (type(slot) is not int or not 0 <= slot < 64 * len(FOLDERS) or
+                part not in groups or filename != part + '.glb' or
+                type(ms) not in (int, float) or not 0 <= ms < math.inf):
+            raise ValueError('invalid building read')
+        groups[part].append(ms)
+        slots[part].add(slot)
+        if part != 'distant':
+            cell, family = divmod(slot, len(FOLDERS))
+            cells.add(cell)
+            shape = cell % variants['sets'] if variants and variants['kind'] != 'textures' else 0
+            near.add((shape, family))
+            if part == 'shell':
+                shells.add((shape, family))
+    if len(slots['distant']) != 64 * len(FOLDERS) or not shells:
+        raise ValueError('incomplete district load report')
+    if not stream and any(len(slots[k]) != 64 * len(FOLDERS) or len(v) != len(slots[k])
+                          for k, v in groups.items()):
+        raise ValueError('expected every component once per slot in preload')
+    if not stream and (data['peak_textures'] != data['final_textures'] or
+                       data['final_textures'] != (variants['textures'] if variants else 5) or
+                       data['peak_texture_bytes'] != data['final_texture_bytes']):
+        raise ValueError('preload did not keep the expected distinct textures')
+
+    def stats(values):
+        count, mid, p95, p99, peak = distribution(values)
+        return dict(count=count, total=sum(values), median=mid, p95=p95, p99=p99, maximum=peak)
+
+    data['components_ms'] = {k: stats(v) for k, v in groups.items() if v}
+    data['non_distant_ms'] = stats([ms for k, values in groups.items() if k != 'distant'
+                                   for ms in values])
+    data.update(non_distant_cells=len(cells), non_distant_types=len(near), shell_types=len(shells))
+    return data
+
+
 def summarize(rows, stream, paced):
     """Keep per-run tails. Never combine a paced interval with throughput samples."""
     areas = ('approach', 'entrance', 'exit')
@@ -157,6 +207,8 @@ def summarize(rows, stream, paced):
             first = r
             if 'occlusion_ms' in r:
                 fields += ('occlusion_ms',)
+        if r.get('variant_id') != first.get('variant_id'):
+            raise ValueError(f'district variant changed at frame {i}')
         if 'occlusion_ms' in first:
             skipped = int(r['hidden_placements'])
             removed = int(r['hidden_hlods'])
@@ -288,6 +340,10 @@ def summarize(rows, stream, paced):
                   peak_rss_bytes=int(prev['peak_rss_bytes']), times=stats)
     if draws:
         result['median_draws'] = median(draws)
+    if 'variant_id' in first:
+        if not re.fullmatch('[0-9a-f]{64}', first['variant_id']):
+            raise ValueError('invalid district variant ID')
+        result['variant_id'] = first['variant_id']
     if shared_draws:
         result['shared_positions'] = dict(scenery_bytes=int(first['scenery_position_bytes']),
                                           hlod_bytes=int(first['hlod_position_bytes']),
@@ -366,6 +422,14 @@ def replay_order(args):
         variants.append(('original-', visibility))
         shared = ('--share-positions',)
     variants.append(('', visibility + shared))
+    if args.compare_variants:
+        common = visibility + shared
+        variants = [('baseline-', common)]
+        for case in CASES:
+            prefix = '' if case == 'both' else case + '-'
+            variants.append((prefix, common + ('--variants', args.compare_variants / case)))
+    elif args.variants:
+        variants = [(key, flags + ('--variants', args.variants)) for key, flags in variants]
     loads = ('stream',) if args.pace else ('preload', 'stream')
     order = [(prefix + load, flags) for load in loads for prefix, flags in variants]
     return order + order[::-1] if len(order) > 1 else order
@@ -399,6 +463,12 @@ def main():
                            help='share vertex positions on compatible static flat faces')
     positions.add_argument('--compare-positions', action='store_true',
                            help='compare static geometry with and without position sharing')
+    packs = parser.add_mutually_exclusive_group()
+    packs.add_argument('--variants', type=Path, help='one verified district_variants.py pack')
+    packs.add_argument('--compare-variants', type=Path,
+                       help='baseline, buildings, textures, both and reverse (~102 min with --pace)')
+    parser.add_argument('--profile-loads', action='store_true',
+                        help='measure GLB reads and textures (automatic for variant runs)')
     parser.add_argument('--timeline', action='store_true',
                         help='align CPU, driver and GPU timestamps and report deadline misses')
     rate = parser.add_mutually_exclusive_group()
@@ -408,7 +478,15 @@ def main():
     args = parser.parse_args()
     if args.hz is not None and not 3 <= args.hz <= 120:
         parser.error('--hz must be in 3..120')
+    if args.compare_variants and (args.compare_culling or args.compare_occlusion or
+                                  args.compare_positions):
+        parser.error('choose fixed rendering options for the district variant comparison')
     order = replay_order(args)
+    profiles = {}
+    if args.compare_variants:
+        profiles = verify_matrix(args.town, args.compare_variants)
+    elif args.variants:
+        profiles[args.variants] = verify_pack(args.town, args.variants)
     timeline = args.timeline or args.pace
     hz = 120 if args.pace else args.hz or 3
     command = [args.build / 'alloy3d_town_bench', args.build / 'shaders/shaders.metallib',
@@ -423,6 +501,10 @@ def main():
         path = args.out / f'{i+1}-{mode}.csv'
         stream = mode.endswith('stream')
         flags = (['--stream'] if stream else []) + list(options)
+        profile = profiles[flags[flags.index('--variants')+1]] if '--variants' in flags else None
+        log = path.with_suffix('.loads.json')
+        if args.profile_loads or profiles:
+            flags.extend(('--load-report', log))
         with path.open('x') as output:
             status = subprocess.run(command + flags, stdout=output,
                                     env=dict(os.environ, MTL_DEBUG_LAYER='0')).returncode
@@ -436,6 +518,16 @@ def main():
             raise ValueError('unexpected occlusion data')
         if ('--share-positions' in flags) != ('shared_positions' in run):
             raise ValueError('unexpected shared position data')
+        if run.get('variant_id') != (profile and profile['id']):
+            raise ValueError('unexpected district variant')
+        if profile:
+            run['variants'] = profile
+        if args.profile_loads or profiles:
+            load = run['loading'] = load_summary(json.loads(log.read_text()), stream, profile)
+            timing = load['non_distant_ms']
+            print(f"  {timing['count']} non-distant reads {timing['total']:.1f}ms"
+                  f" p99={timing['p99']:.3f}ms, peak {load['peak_textures']} active textures,"
+                  f" live at finish {load['live_textures']}", flush=True)
         runs.setdefault(mode, []).append(run)
         times = run['times']['all']
         p99 = ' '.join(f"{k}={times[k]['p99']:.3f}" for k in BUDGET if k in times)

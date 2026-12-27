@@ -12,6 +12,51 @@
 
 namespace river_town
 {
+// Optional district diagnostics. The single loader owns events and observed
+// textures until the worker is joined. The render thread owns reference counts.
+// Neither the samples nor the weak table prolong a Metal resource's lifetime.
+struct BuildingLoads
+{
+  using Clock = std::chrono::steady_clock;
+  struct Event
+  {
+    size_t      slot;
+    std::string name;
+    double      ms;
+  };
+  std::vector<Event> events;
+  NSHashTable       *observed = [NSHashTable weakObjectsHashTable];
+  size_t             count = 0, bytes = 0, peakCount = 0, peakBytes = 0;
+
+  void loaded(size_t slot, std::string_view file, Clock::time_point start, MetalModel *model)
+  {
+    const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    events.push_back({slot, std::string(file), ms});
+    for (ModelPart *mesh in model.parts)
+      for (auto texture : {mesh.texture,
+                           mesh.normalTexture,
+                           mesh.roughnessTexture,
+                           mesh.occlusionTexture,
+                           mesh.emissiveTexture})
+        if (texture)
+          [observed addObject:texture];
+  }
+
+  void retainTexture(size_t size)
+  {
+    ++count;
+    bytes += size;
+    peakCount = std::max(peakCount, count);
+    peakBytes = std::max(peakBytes, bytes);
+  }
+
+  void releaseTexture(size_t size)
+  {
+    --count;
+    bytes -= size;
+  }
+};
+
 // One cache for the block. The worker sees only the device and immutable asset records.
 // The owner thread binds the equipment and submits the active models.
 class BuildingStream
@@ -38,6 +83,7 @@ private:
     std::atomic<double> equipment{}, far{};
   } first_;
   Cache                   cache_;
+  BuildingLoads          *loads_;
   NSHashTable            *buffers_; // Borrowed from the verification run. Weak entries only.
   BuildingRequests        requests_;
   size_t                  sharedEquipment_;
@@ -79,10 +125,11 @@ public:
   }
 
 private:
-  static Cache::Loader loader(id<MTLDevice> device, std::vector<Source> sources, FirstLoads *first)
+  static Cache::Loader loader(id<MTLDevice> device, std::vector<Source> sources, FirstLoads *first,
+                              BuildingLoads *loads)
   {
     auto owner = std::shared_ptr<void>((void *)[device retain], [](void *p) { [(id)p release]; });
-    return [owner, sources = std::move(sources), first](uint32_t key) -> Cache::Ptr
+    return [owner, sources = std::move(sources), first, loads](uint32_t key) -> Cache::Ptr
     {
       const auto &source = sources.at(key / Lod::Count);
       const auto  part   = key % Lod::Count;
@@ -92,7 +139,7 @@ private:
                                                      : nullptr;
       using Clock         = std::chrono::steady_clock;
       const bool  measure = timer && !timer->load(std::memory_order_relaxed);
-      const auto  start   = measure ? Clock::now() : Clock::time_point{};
+      const auto  start   = measure || loads ? Clock::now() : Clock::time_point{};
       const auto  path   = source.root / Lod::files[part];
       if (!std::filesystem::is_regular_file(path))
         throw std::runtime_error("missing building GLB: " + path.string());
@@ -103,6 +150,8 @@ private:
         model.reset([[MetalModel alloc] initWithFile:[NSString stringWithUTF8String:path.c_str()]
                                               device:(id<MTLDevice>)owner.get()],
                     [](MetalModel *m) { [m release]; });
+        if (loads)
+          loads->loaded(key / Lod::Count, Lod::files[part], start, model.get());
         error = validate(model.get(), part, source.specs[part]);
         if (!error && part == Lod::Equipment && source.validateEquipment)
           source.validateEquipment(model);
@@ -132,7 +181,11 @@ private:
         if (generation)
           generation->resources.push_back(r);
         if (!references_[r.identity]++)
+        {
           bytes_ += r.bytes;
+          if (loads_ && r.texture)
+            loads_->retainTexture(r.bytes);
+        }
       }
     }
   }
@@ -146,10 +199,10 @@ public:
   };
 
   BuildingStream(id<MTLDevice> device, const std::vector<Source> &sources, NSHashTable *buffers,
-                 size_t sharedEquipment = 0, bool profile = false)
-      : cache_(loader(device, sources, profile ? &first_ : nullptr)), buffers_(buffers),
-        requests_(sources.size()), sharedEquipment_(sharedEquipment), previous_(sources.size()),
-        failures_(sources.size())
+                 size_t sharedEquipment = 0, bool profile = false, BuildingLoads *loads = nullptr)
+      : cache_(loader(device, sources, profile ? &first_ : nullptr, loads)), loads_(loads),
+        buffers_(buffers), requests_(sources.size()), sharedEquipment_(sharedEquipment),
+        previous_(sources.size()), failures_(sources.size())
   {
   }
 
@@ -216,6 +269,8 @@ public:
                       if (--it->second == 0)
                       {
                         bytes_ -= r.bytes;
+                        if (loads_ && r.texture)
+                          loads_->releaseTexture(r.bytes);
                         references_.erase(it);
                       }
                     }

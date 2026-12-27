@@ -117,7 +117,7 @@ struct BuildingRun
   {
     return district ? river_town::DistrictOffset(cell, grid) : river_town::GridOffset(cell, grid);
   }
-  Path                        folder, reference, capture;
+  Path                        folder, reference, capture, variants, loadReport;
   std::map<std::string, Path> additions;
   int                         level     = -1;
   unsigned                    hz        = 0;
@@ -163,7 +163,8 @@ BuildingRun ParseBuilding(int argc, char **argv)
       Check(flag == "--hz" || flag == "--verify" || flag == "--world-shadows" ||
                 flag == "--lod-reference" || flag == "--capture" || flag == "--stream" ||
                 flag == "--pace" || flag == "--settle" || flag == "--all-placements" ||
-                flag == "--timeline" || flag == "--occlusion" || flag == "--share-positions",
+                flag == "--timeline" || flag == "--occlusion" || flag == "--share-positions" ||
+                flag == "--variants" || flag == "--load-report",
             "unexpected district option");
     if (flag == "--verify" && !run.verify)
       run.verify = true;
@@ -175,6 +176,17 @@ BuildingRun ParseBuilding(int argc, char **argv)
       run.sharePositions = true;
     else if (run.district && flag == "--timeline" && !run.timeline)
       run.timeline = true;
+    else if (run.district && flag == "--variants" && run.variants.empty() && i + 1 < argc)
+    {
+      run.variants = argv[++i];
+      Check(!run.variants.empty(), "expected district variants directory");
+    }
+    else if (run.district && flag == "--load-report" && run.loadReport.empty() && i + 1 < argc)
+    {
+      run.loadReport = argv[++i];
+      Check(!run.loadReport.empty() && !std::filesystem::exists(run.loadReport),
+            "expected a new district load report");
+    }
     else if (flag == "--add-lod" && i + 2 < argc)
     {
       std::string asset = argv[++i];
@@ -677,7 +689,8 @@ struct BuildingAsset
   }
 
   void prepare(Harness &h, const BuildingRun &run, const river_town::BuildingStream::Source &source,
-               std::set<void *> &resident, size_t &residentBytes)
+               std::set<void *> &resident, size_t &residentBytes, river_town::BuildingLoads *loads,
+               size_t slot)
   {
     if (!run.stream)
     {
@@ -689,7 +702,10 @@ struct BuildingAsset
           auto &part = models[name];
           if (part)
             continue;
-          part = Load(h, source.root / name);
+          const auto started = loads ? Clock::now() : Clock::time_point{};
+          part               = Load(h, source.root / name);
+          if (loads)
+            loads->loaded(slot, name, started, part.get());
           if (level == Lod::distant)
             if (auto error = river_town::BuildingStream::validate(
                     part.get(), Lod::Distant, source.specs[Lod::Distant]))
@@ -701,7 +717,11 @@ struct BuildingAsset
           for (ModelPart *mesh in part.get().parts)
             for (auto resource : [mesh resourceFootprints])
               if (resident.insert(resource.identity).second)
+              {
                 residentBytes += resource.bytes;
+                if (loads && resource.texture)
+                  loads->retainTexture(resource.bytes);
+              }
           if (level == 0)
           {
             alloy3d::Bounds3D box;
@@ -1063,9 +1083,10 @@ struct BuildingBlock
   bool                    compact        = false;
   Scenery                 scenery;
   std::unique_ptr<DistrictOcclusion> occlusion;
+  std::string                        variantID;
 
   BuildingBlock(Harness &h, NSDictionary *town, const Building::Scene &base, const BuildingRun &run,
-                river_town::EquipmentState &state)
+                river_town::EquipmentState &state, river_town::BuildingLoads *loads)
   {
     NSArray                      *items = town[@"placements"];
     std::set<void *>              resident;
@@ -1078,8 +1099,24 @@ struct BuildingBlock
     std::vector<Stream::Source>   sources(types * sets);
     std::map<std::string, size_t> slots;
     assets.reserve(sources.size());
-    // All replicated cells use the same manifest paths. Validate them once
-    // and replicate only the descriptions, before opening any GLBs.
+    // Cell zero always uses the measured v1 inputs. The other cells can
+    // choose a different exterior or texture set without changing shop IDs.
+    size_t variants     = 1;
+    bool   varyGeometry = false;
+    if (!run.variants.empty())
+    {
+      auto desc        = ReadObject(run.variants / "variants.json");
+      auto kind        = river_town::Name(desc[@"kind"]);
+      variantID        = river_town::Name(desc[@"id"]);
+      const auto count = Number(desc[@"sets"]);
+      varyGeometry     = kind == "buildings" || kind == "both";
+      Check(Number(desc[@"version"]) == 1 && count >= 2 && count <= sets &&
+                count == std::floor(count) && sets % size_t(count) == 0 &&
+                (varyGeometry || kind == "textures") && variantID.size() == 64 &&
+                variantID.find_first_not_of("0123456789abcdef") == std::string::npos,
+            "invalid district variants");
+      variants = size_t(count);
+    }
     auto add = [&](const std::string &expected, const Path &root)
     {
       const auto  slot = assets.size();
@@ -1112,14 +1149,39 @@ struct BuildingBlock
     add({}, run.folder);
     for (const auto &[id, root] : run.additions)
       add(id, root);
-    for (size_t slot = types; slot < sources.size(); ++slot)
-    {
-      sources[slot] = sources[slot % types];
-      assets.push_back(assets[slot % types]);
-    }
+    for (size_t cell = 1; cell < sets; ++cell)
+      @autoreleasepool
+      {
+        const bool distinct = cell < variants;
+        const Path root     = distinct ? run.variants / std::to_string(cell) : Path{};
+        auto       sizes =
+            distinct && varyGeometry ? ReadObject(root / "building-distant/sizes.json") : nil;
+        for (size_t type = 0; type < types; ++type)
+        {
+          const auto original = cell % variants * types + type;
+          auto      &source   = sources[cell * types + type];
+          if (sizes)
+          {
+            const auto &id = assets[type].id;
+            assets.emplace_back(
+                items, run, root / sources[type].root.filename(), sizes, id, source);
+            source.validateEquipment = sources[type].validateEquipment;
+          }
+          else
+          {
+            // The texture-only pack has byte-identical GLBs. Keep the
+            // validated geometry description, redirect only its local root.
+            const auto from = distinct ? type : original;
+            source          = sources[from];
+            assets.push_back(assets[from]);
+            if (distinct)
+              source.root = root / source.root.filename();
+          }
+        }
+      }
     // Each slot still has its own model map or independent streaming keys.
     for (size_t slot = 0; slot < assets.size(); ++slot)
-      assets[slot].prepare(h, run, sources[slot], resident, residentBytes);
+      assets[slot].prepare(h, run, sources[slot], resident, residentBytes, loads, slot);
     auto buffers = run.verify && run.stream ? [NSHashTable weakObjectsHashTable] : nil;
     @autoreleasepool
     {
@@ -1127,11 +1189,8 @@ struct BuildingBlock
       const bool shared  = run.distant == DistantEquipment::Shared && run.stream;
       if (run.stream)
       {
-        stream = std::make_unique<Stream>(h.device,
-                                          sources,
-                                          buffers,
-                                          shared ? types : 0,
-                                          run.loadStats && staticExterior);
+        stream = std::make_unique<Stream>(
+            h.device, sources, buffers, shared ? types : 0, run.loadStats && staticExterior, loads);
         if (!compact)
           stream->prime(run.initialLod(), 0, sources.size());
       }
@@ -1571,17 +1630,52 @@ size_t VerifyEquipment(MetalModel *m, const river_town::BuildingState &building,
   return lights;
 }
 
+void WriteLoads(const Path &path, const river_town::BuildingLoads &loads, size_t initialMetal,
+                size_t finalMetal)
+{
+  auto rows = [NSMutableArray arrayWithCapacity:loads.events.size()];
+  for (const auto &e : loads.events)
+    [rows addObject:@[ @(e.slot), [NSString stringWithUTF8String:e.name.c_str()], @(e.ms) ]];
+  NSArray *textures = loads.observed.allObjects;
+  size_t   live     = 0;
+  for (id<MTLTexture> texture in textures)
+    live += texture.allocatedSize;
+  auto report = @{
+    @"events" : rows,
+    @"peak_textures" : @(loads.peakCount),
+    @"peak_texture_bytes" : @(loads.peakBytes),
+    @"final_textures" : @(loads.count),
+    @"final_texture_bytes" : @(loads.bytes),
+    @"live_textures" : @(textures.count),
+    @"live_texture_bytes" : @(live),
+    @"metal_before_bytes" : @(initialMetal),
+    @"metal_after_bytes" : @(finalMetal)
+  };
+  auto data = [NSJSONSerialization dataWithJSONObject:report options:0 error:nil];
+  Check([data writeToFile:[NSString stringWithUTF8String:path.c_str()]
+                  options:NSDataWritingWithoutOverwriting
+                    error:nil],
+        "cannot write district load report");
+}
+
 void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionary *town,
                     std::vector<Placement> &base, const BuildingRun &run)
 {
   using namespace river_town;
   auto                                 state   = ReadEquipment(town);
   auto                                &spindle = state.at("spindle");
+  std::optional<BuildingLoads>         loads;
+  size_t                               initialMetal = 0;
+  if (!run.loadReport.empty())
+  {
+    loads.emplace().events.reserve(2048);
+    initialMetal = h.device.currentAllocatedSize;
+  }
   const auto                           begin   = Clock::now();
   if (run.sharePositions)
     Check([h.draw setSharedPositionLibrary:h.library], "shared position pipeline unavailable");
   const size_t sceneryPositionBytes = run.sharePositions ? PreparePositions(base, false) : 0;
-  BuildingBlock                        block(h, town, base, run, state);
+  BuildingBlock block(h, town, base, run, state, loads ? &*loads : nullptr);
   if (run.district && !run.allPlacements)
     block.scenery.prepare(base, shadow);
   if (run.occlusion && !block.scenery.bounds.empty())
@@ -1756,6 +1850,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     std::cout << ",occlusion_ms,hidden_placements,hidden_hlods,occlusion_bytes";
   if (run.sharePositions)
     std::cout << ",shared_position_draws,scenery_position_bytes,hlod_position_bytes";
+  if (!block.variantID.empty())
+    std::cout << ",variant_id";
   if (run.pace)
     std::cout << ",pace_hz";
   if (run.adaptive)
@@ -1879,6 +1975,8 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     if (run.sharePositions)
       std::cout << ',' << s.positionDraws << ',' << sceneryPositionBytes << ','
                 << block.blockPositionBytes;
+    if (!block.variantID.empty())
+      std::cout << ',' << block.variantID;
     if (run.pace)
       std::cout << ',' << run.hz;
     if (run.adaptive)
@@ -2151,6 +2249,13 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
     }
   for (size_t i = framesDrawn > 3 ? framesDrawn - 3 : 0; i < framesDrawn; ++i)
     collect(i);
+  if (loads)
+  {
+    // Cancelled requests can complete after pending drops to zero.
+    // Join the loader before reading its events or enumerating weak textures.
+    block.stream.reset();
+    WriteLoads(run.loadReport, *loads, initialMetal, h.device.currentAllocatedSize);
+  }
 }
 
 void Measure(Harness &h, const std::vector<Placement> &scene, const Options &opt, NSString *name,
@@ -2573,6 +2678,7 @@ int main(int argc, char **argv)
             "[--no-cull] [--frames N] [--capture new-directory] OR shaders town_a.json "
             "--cargo-replay OR shaders town.json --equipment-replay OR shaders town.json "
             "--district 2|4|8 [--all-placements | --occlusion] [--share-positions] "
+            "[--variants directory] [--load-report new-file] "
             "[--stream [--pace | --settle]] "
             "[--hz N] [--verify] "
             "[--timeline] [--world-shadows] [--lod-reference file] [--capture new-directory] "

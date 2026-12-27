@@ -1,5 +1,7 @@
 """Exercise the district acceptance rules without Metal, clocks or town assets."""
 import csv
+import hashlib
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -8,14 +10,17 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, sys.argv[1])
-from district import (VISITS, largest_stage, paced_checks, replay_order, stability_checks,
+from district import (VISITS, largest_stage, load_summary, paced_checks, replay_order, stability_checks,
                       summarize, timeline_spans)
 from district_images import replay, select_frames
+from district_variants import (CASES, COMPONENTS, FOLDERS, MAPS, inventory, verify_matrix,
+                               verify_pack)
 
 
 def check_comparisons():
     def order(**changes):
-        args = dict(pace=False, share_positions=False, occlusion=False,
+        args = dict(pace=False, share_positions=False, occlusion=False, variants=None,
+                    compare_variants=None,
                     compare_positions=False, compare_culling=False, compare_occlusion=False)
         args.update(changes)
         return replay_order(SimpleNamespace(**args))
@@ -33,6 +38,101 @@ def check_comparisons():
     assert order(pace=True, occlusion=True, compare_positions=True) == pair + pair[::-1]
     trio = [('frustum-stream', ())] + pair
     assert order(pace=True, compare_occlusion=True, compare_positions=True) == trio + trio[::-1]
+    assert order(pace=True, variants=Path('pack')) == [('stream', ('--variants', Path('pack')))]
+    opts = ('--occlusion', '--share-positions')
+    packs = [('baseline-stream', opts), ('buildings-stream', opts + ('--variants', Path('v/buildings'))),
+             ('textures-stream', opts + ('--variants', Path('v/textures'))),
+             ('stream', opts + ('--variants', Path('v/both')))]
+    assert order(pace=True, occlusion=True, share_positions=True,
+                 compare_variants=Path('v')) == packs + packs[::-1]
+    assert [k for k, _ in order(compare_variants=Path('v'))][3:6] == [
+        'preload', 'baseline-stream', 'buildings-stream']
+
+
+def check_loads():
+    raw = dict(peak_textures=10, peak_texture_bytes=14254080, final_textures=0,
+               final_texture_bytes=0, live_textures=15, live_texture_bytes=21381120,
+               metal_before_bytes=100, metal_after_bytes=300)
+    distant = [(i, 'distant.glb', 1) for i in range(256)]
+    reads = [(0, 'shell.glb', 5), (4, 'shell.glb', 1), (8, 'shell.glb', 3), (5, 'far.glb', 1)]
+    events = distant + reads
+    profile = dict(kind='both', sets=2, textures=10)
+    report = load_summary(dict(raw, events=events), True, profile)
+    assert report['components_ms']['shell'] == dict(count=3, total=9, median=3, p95=5,
+                                                    p99=5, maximum=5)
+    assert report['non_distant_ms']['total'] == 10 and report['non_distant_cells'] == 3
+    assert report['non_distant_types'] == 3 and report['shell_types'] == 2
+    for pack in (None, dict(kind='textures', sets=2)):
+        report = load_summary(dict(raw, events=events), True, pack)
+        assert report['shell_types'] == 1 and report['non_distant_types'] == 2
+    full = [(i, k + '.glb', 1) for k in COMPONENTS for i in range(256)]
+    loaded = dict(raw, events=full, final_textures=10, final_texture_bytes=14254080)
+    assert load_summary(loaded, False, profile)['shell_types'] == 8
+    for broken in [dict(loaded, events=full[1:]), dict(loaded, final_textures=9)]:
+        try:
+            load_summary(broken, False, profile)
+        except ValueError:
+            continue
+        raise AssertionError('accepted an incomplete preload')
+    for broken in [dict(events=events, final_textures=1), dict(events=events, peak_textures=-1),
+                   dict(events=distant), dict(events=events[1:]+[distant[-1]]),
+                   *(dict(events=events+[e]) for e in [(256, 'far.glb', 2), (0, 'missing.glb', 0),
+                                                      (4, 'far.glb', float('nan'))])]:
+        try:
+            load_summary(dict(raw, **broken), True, profile)
+        except ValueError:
+            continue
+        raise AssertionError('accepted a corrupt load report')
+
+def check_variants():
+    def write_cell(cell, kind):
+        folders = [cell / name for name in FOLDERS]
+        for folder in folders:
+            folder.mkdir(parents=True)
+            for name in ['building-lod.json', 'sizes.json'] + [k + '.glb' for k in COMPONENTS]:
+                shape = kind in ('buildings', 'both') and name == 'shell.glb'
+                (folder / name).write_text(f'{folder.name} {name} {shape}')
+            for name in MAPS:
+                (folder / (name + '.png')).write_text(f"{name} {kind in ('textures', 'both')}")
+        (cell / 'building-distant').mkdir()
+        (cell / 'building-distant/sizes.json').write_text('{}')
+        return inventory(cell, folders)[0]
+
+    def manifest(pack, files):
+        content = json.dumps([base, files]).encode()
+        (pack / 'files.json').write_bytes(content)
+        desc = dict(version=1, kind=pack.name, id=hashlib.sha256(content).hexdigest(), sets=2,
+                    buildings=4 if pack.name == 'textures' else 8,
+                    textures=5 if pack.name == 'buildings' else 10)
+        (pack / 'variants.json').write_text(json.dumps(desc))
+
+    def reject(reason):
+        try:
+            verify_matrix(town, packs)
+        except ValueError as e:
+            assert reason in str(e), e
+            return
+        raise AssertionError(f'accepted invalid packs: {reason}')
+
+    with tempfile.TemporaryDirectory() as tmp:
+        town, packs = Path(tmp) / 'town', Path(tmp) / 'packs'
+        base = write_cell(town, 'base')
+        for kind in CASES:
+            manifest(packs / kind, write_cell(packs / kind / '1', kind))
+        assert len(verify_matrix(town, packs)) == 3
+        # Change one image across all four families. The local count stays
+        # correct, but the combined case no longer isolates the two inputs.
+        combined = packs / 'both'
+        cell = combined / '1'
+        for name in FOLDERS:
+            (cell / name / 'tiles.png').write_text('different')
+        reject('changed district variant inputs')
+        manifest(combined, inventory(cell, [cell / name for name in FOLDERS])[0])
+        assert verify_pack(town, combined)['textures'] == 10
+        reject('combined pack differs from textures')
+        (cell / FOLDERS[0] / 'equipment.glb').write_text('changed')
+        manifest(combined, inventory(cell, [cell / name for name in FOLDERS])[0])
+        reject('control input changed')
 
 
 def check_stability():
@@ -64,6 +164,8 @@ def check_stability():
 
 check_comparisons()
 check_stability()
+check_loads()
+check_variants()
 
 
 def check_frame_selection():
@@ -209,6 +311,7 @@ def route():
 
 
 rows = list(route())
+assert summarize((dict(r, variant_id='c'*64) for r in rows), True, False)['variant_id'] == 'c'*64
 run = summarize(rows, True, False)
 assert run['visits'] == 24 and run['waits']['entrance'] == 1 and run['peak_bytes'] == 20
 assert run['scenery_cells'] == dict(color=24, shadow=16, submitted=30)
@@ -338,7 +441,8 @@ for paced in (False, True):
 last = rows[:-1] + [dict(rows[-1], gpu_interval_ms='30')]
 assert summarize(last, True, False)['longest_completion_interval']['commit_interval_3_later_ms'] is None
 
-for i, changes in [(0, {'pixel_hash': '123'}), (120, {'gpu_ms': ''}), (200, {'gpu_ms': 'nan'}),
+for i, changes in [(0, {'pixel_hash': '123'}), (5, {'variant_id': 'd'*64}),
+                   (120, {'gpu_ms': ''}), (200, {'gpu_ms': 'nan'}),
                    (0, {'init_ms': 'nan'}), (-1, {'peak_rss_bytes': '0'}),
                    (12, {'commit_interval_ms': 'nan'}), (1800, {'building_levels': '4'*384}),
                    (1800, {'requested_levels': '-'*384}),

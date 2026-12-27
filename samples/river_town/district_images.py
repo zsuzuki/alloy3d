@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 
 from district import WARMUP, summarize
+from district_variants import verify_pack
 
 
 def select_frames(rows, *, include_late=False):
@@ -67,7 +68,8 @@ def replay(command, out, frames, levels, *, reference=False, occlusion=False, sh
                     fields += ('shared_position_draws',)
                 if original['reused'] == '0':
                     fields += ('shadow_draws',)
-            if (not rendered['pixel_hash'] or rendered['building_levels'] != original[levels] or
+            if (rendered.get('variant_id') != original.get('variant_id') or
+                    not rendered['pixel_hash'] or rendered['building_levels'] != original[levels] or
                     any(rendered[k] != original[k] for k in fields)):
                 raise ValueError(f"replay mismatch at original frame {original['frame']} ({levels})")
             yield rendered['pixel_hash']
@@ -80,6 +82,7 @@ def main():
     parser.add_argument('csv', type=Path, help='one complete stream timing run')
     parser.add_argument('out', type=Path, help='new directory for traces and comparison.csv')
     parser.add_argument('--hz', type=int, help='route sample rate for unpaced CSVs (default 3)')
+    parser.add_argument('--variants', type=Path, help='same variant pack as the measured CSV')
     parser.add_argument('--include-late', action='store_true',
                         help='also check every frame over the 120 Hz budget in a --timeline CSV')
     args = parser.parse_args()
@@ -89,6 +92,9 @@ def main():
         if args.hz is not None and (paced or not 3 <= args.hz <= 120):
             parser.error('--hz requires an unpaced CSV and a rate between 3 and 120')
         run = summarize(reader, True, paced)
+        profile = verify_pack(args.town, args.variants) if args.variants else None
+        if run.get('variant_id') != (profile and profile['id']):
+            parser.error('--variants must match the measured CSV')
         if args.include_late and 'timeline' not in run:
             parser.error('--include-late requires a --timeline CSV')
         source.seek(0)
@@ -103,6 +109,8 @@ def main():
     command = [args.build / 'alloy3d_town_bench', args.build / 'shaders/shaders.metallib',
                args.town / 'assets/town.json', '--district', '8', '--hz', str(hz),
                '--verify', '--world-shadows']
+    if args.variants:
+        command.extend(('--variants', args.variants))
     args.out.mkdir(parents=True)
     # Complete one run before starting the other. Do not time either replay.
     shown = list(replay(command, args.out, frames, 'building_levels', reference=True))
