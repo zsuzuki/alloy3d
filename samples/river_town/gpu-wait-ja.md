@@ -145,7 +145,7 @@ python3 -B samples/river_town/district_images.py "$b" "$t" "$out/combined/1-stre
 
 `--compare-positions` は元のインデックスを使う `original-preload`・`original-stream` と共有する `preload`・`stream` を順逆で比較する。`--occlusion` を外すと視錐台のみで同じ比較ができる。
 
-両方の効果を実時間で比較するには、次の1コマンドで**視錐台 → 遮蔽 → 遮蔽と頂点共有 → 遮蔽と頂点共有 → 遮蔽 → 視錐台**の順に再生する。1走約13分、計約76分。各走行を個別に集計し、`summary.json` の `frustum-stream`、`original-stream`、`stream` に2走ずつ記録する。時間の判定には両方の機能を有効にした `stream` のうち遅い側のp99を使い、場面別の超過も表示する。
+両方の効果を実時間で比較するには、次の1コマンドで**視錐台 → 遮蔽 → 遮蔽と頂点共有 → 遮蔽と頂点共有 → 遮蔽 → 視錐台**の順に再生する。1走約13分、計約76分。各走行を個別に集計し、`summary.json` の `frustum-stream`、`original-stream`、`stream` に2走ずつ記録する。両方の機能を有効にした `stream` の2走を[安定性の条件](district-ja.md#実時間走行の合否)で個別に判定する。
 
 ```sh
 python3 -B samples/river_town/district.py "$b" "$t" "$out/round-trip" \

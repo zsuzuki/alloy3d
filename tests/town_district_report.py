@@ -8,7 +8,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, sys.argv[1])
-from district import VISITS, largest_stage, paced_checks, replay_order, summarize, timeline_spans
+from district import (VISITS, largest_stage, paced_checks, replay_order, stability_checks,
+                      summarize, timeline_spans)
 from district_images import replay, select_frames
 
 
@@ -33,20 +34,36 @@ def check_comparisons():
     trio = [('frustum-stream', ())] + pair
     assert order(pace=True, compare_occlusion=True, compare_positions=True) == trio + trio[::-1]
 
-    def result(p99, entrance=0):
-        return dict(waits=dict(approach=0, entrance=entrance),
-                    timeline=dict(all=dict(target_to_end_ms=dict(p99=p99))))
 
-    runs = {'frustum-stream': [result(35), result(24)], 'stream': [result(6), result(8)]}
-    assert all(paced_checks(runs, True).values())
-    runs['stream'][1] = result(9)
-    assert paced_checks(runs, True) == dict(no_door_waits=True, no_entrance_waits=True,
-                                            target_120=False, minimum_60=True)
-    runs['frustum-stream'][0] = result(8, 1)
-    assert paced_checks(runs, False) == dict(no_door_waits=True, no_entrance_waits=False)
+def check_stability():
+    def result(*, count=91181, late=91, slow=0, longest=1, bad=None, omit=None, entrance=0):
+        total = dict(count=count, over_120=late, over_60=slow, p99=5)
+        sections = {k: dict(target_to_end_ms=dict(p99=9 if k == bad else 1000/120))
+                    for k in ('flight', 'street', 'inside') if k != omit}
+        timeline = dict(all=dict(target_to_end_ms=total), by_area=sections,
+                        longest_over_120=longest)
+        return dict(waits=dict(approach=0, entrance=entrance), stability=stability_checks(timeline))
+
+    # Passing the old overall p99 test is not sufficient. Check each order
+    # separately, including the exact 99.9% boundary.
+    runs = {'frustum-stream': [result(slow=1)], 'stream': [result(late=0, longest=0),
+                                                          result(count=91000)]}
+    assert all(paced_checks(runs).values())
+    for key, changes in [('at_least_99_9_percent', dict(late=92)),
+                         ('at_least_99_9_percent', dict(count=90999)),
+                         ('no_consecutive_over_120', dict(longest=2)),
+                         ('minimum_60', dict(slow=1)),
+                         ('area_p99_120', dict(omit='street')),
+                         *(('area_p99_120', dict(bad=k)) for k in ('flight', 'street', 'inside'))]:
+        runs['stream'][1] = result(**changes)
+        assert {k for k, ok in paced_checks(runs).items() if not ok} == {key, 'target_120'}
+    runs['stream'][1] = result()
+    runs['frustum-stream'][0] = result(entrance=1)
+    assert not paced_checks(runs)['no_entrance_waits']
 
 
 check_comparisons()
+check_stability()
 
 
 def check_frame_selection():

@@ -17,6 +17,7 @@ VISITS = [(str(lap), str(cell), shop) for lap in (1, 2) for cell in (0, 1)
 BUDGET = ('cpu_ms', 'gpu_ms', 'gpu_interval_ms')
 STAGES = ('before_cpu_ms', 'cpu_to_commit_ms', 'previous_gpu_ms', 'to_driver_ms',
           'scheduling_ms', 'after_scheduling_ms', 'unresolved_ms', 'gpu_tail_ms')
+AREAS = ('flight', 'street', 'inside')
 LEVELS = re.compile(r'[0-3]{384}')
 
 
@@ -101,6 +102,21 @@ def largest_stage(spans):
     peak = max(spans.get(k, 0) for k in STAGES)
     matches = [k for k in STAGES if spans.get(k) == peak]
     return matches[0] if len(matches) == 1 else 'tie'
+
+
+def stability_checks(timeline):
+    """Evaluate one paced run after warmup. Never pool the two orders."""
+    total = timeline['all']['target_to_end_ms']
+    sections = timeline['by_area']
+    # Use counts, not the rounded percentage or a rounded 8.33 ms.
+    checks = dict(
+        area_p99_120=all(area in sections and
+                         sections[area]['target_to_end_ms']['p99'] <= 1000/120 for area in AREAS),
+        at_least_99_9_percent=total['over_120'] * 1000 <= total['count'],
+        no_consecutive_over_120=timeline['longest_over_120'] <= 1,
+        minimum_60=total['over_60'] == 0)
+    checks['target_120'] = all(checks.values())
+    return checks
 
 
 def summarize(rows, stream, paced):
@@ -230,7 +246,7 @@ def summarize(rows, stream, paced):
             if 'draws' in r:
                 draws.append(int(r['draws']))
             groups = ['all']
-            if area in ('flight', 'street', 'inside'):
+            if area in AREAS:
                 groups.append(area)
             if r['building_levels'] != prev['building_levels']:
                 groups.append('switch')
@@ -307,12 +323,11 @@ def summarize(rows, stream, paced):
         result['timeline'].update(worst=worst, longest_over_120=longest,
                                   largest_at_start=largest_at_start)
         if paced:
-            # Keep the existing p99 acceptance test. A 13-minute run has
-            # enough samples to expose less frequent misses as well.
             elapsed = result['timeline']['all']['target_to_end_ms']
             n = elapsed['count']
             elapsed['p99_9'] = sorted(timeline['all']['target_to_end_ms'])[math.ceil(.999*n)-1]
             elapsed['within_120_percent'] = 100 * (n - elapsed['over_120']) / n
+            result['stability'] = stability_checks(result['timeline'])
     return result
 
 
@@ -329,7 +344,7 @@ def report_latency(timeline):
           f" over 16.67ms={elapsed['over_60']}")
     print(f"  commit to GPU p99={waiting['p99']:.3f}ms max={waiting['maximum']:.3f}ms,"
           f" late runs={sum(heads.values())}, longest span at start={heads}")
-    for area in ('flight', 'street', 'inside'):
+    for area in AREAS:
         section = timeline['by_area'].get(area)
         if section:
             total = section['target_to_end_ms']
@@ -356,14 +371,14 @@ def replay_order(args):
     return order + order[::-1] if len(order) > 1 else order
 
 
-def paced_checks(runs, timeline):
+def paced_checks(runs):
     waits = [r['waits'] for group in runs.values() for r in group]
     checks = dict(no_door_waits=all(not w['approach'] for w in waits),
                   no_entrance_waits=all(not w['entrance'] for w in waits))
-    if timeline:
-        # Compare both passes of the selected configuration against the budget.
-        worst = max(r['timeline']['all']['target_to_end_ms']['p99'] for r in runs['stream'])
-        checks.update(target_120=worst <= 1000/120, minimum_60=worst <= 1000/60)
+    # Score comparison runs separately. Only the selected configuration
+    # must pass the timing goals, in every run.
+    selected = [r['stability'] for r in runs['stream']]
+    checks.update({key: all(run[key] for run in selected) for key in selected[0]})
     return checks
 
 
@@ -394,7 +409,7 @@ def main():
     if args.hz is not None and not 3 <= args.hz <= 120:
         parser.error('--hz must be in 3..120')
     order = replay_order(args)
-    timeline = args.timeline or (args.pace and len(order) > 1)
+    timeline = args.timeline or args.pace
     hz = 120 if args.pace else args.hz or 3
     command = [args.build / 'alloy3d_town_bench', args.build / 'shaders/shaders.metallib',
                args.town / 'assets/town.json', '--district', '8', '--hz', str(hz)]
@@ -434,10 +449,11 @@ def main():
                   f" consecutive={run['timeline']['longest_over_120']}", flush=True)
             if args.pace:
                 report_latency(run['timeline'])
+                print('  stability', run['stability'], flush=True)
     if len({r['samples'] for group in runs.values() for r in group}) != 1:
         raise ValueError('route sample counts differ')
     if args.pace:
-        checks = paced_checks(runs, timeline)
+        checks = paced_checks(runs)
     else:
         def mid(mode, field):
             return median(r[field] for r in runs[mode])
