@@ -1680,7 +1680,7 @@ void WriteLoads(const Path &path, const river_town::BuildingLoads &loads, size_t
     [starts addObject:@(offset)];
   }
   const auto [liveCount, live] = loads.liveTextures();
-  const auto cache = alloy3d::metal::GetModelTextureCacheStats();
+  const auto cache = alloy3d::GetModelTextureCacheStats();
   auto report = @{
     @"events" : rows,
     @"start_ms" : starts,
@@ -1733,7 +1733,7 @@ void ReplayLoads(Harness &h, const BuildingRun &run)
     {
       Check([reads isKindOfClass:[NSArray class]] && reads.count, "empty load replay pass");
       loads.events.clear();
-      const auto before = alloy3d::metal::GetModelTextureCacheStats();
+      const auto before = alloy3d::GetModelTextureCacheStats();
       for (NSArray *event in reads)
         @autoreleasepool
         {
@@ -1754,7 +1754,7 @@ void ReplayLoads(Harness &h, const BuildingRun &run)
           [model release];
         }
       const auto [count, bytes] = loads.liveTextures();
-      const auto after          = alloy3d::metal::GetModelTextureCacheStats();
+      const auto after          = alloy3d::GetModelTextureCacheStats();
       auto       times          = [NSMutableArray arrayWithCapacity:loads.events.size()];
       for (const auto &event : loads.events)
         [times addObject:@(event.ms)];
@@ -2162,7 +2162,7 @@ void ReplayBuilding(Harness &h, alloy3d::DirectionalShadow3D shadow, NSDictionar
         // The preceding overview drained the building stream. Do not touch
         // the worker's event vector until it has been joined.
         loads->revisitStart  = Clock::now();
-        loads->beforeRevisit = alloy3d::metal::GetModelTextureCacheStats().created;
+        loads->beforeRevisit = alloy3d::GetModelTextureCacheStats().created;
       }
       const auto &previous = samples[(i + 2) % 3];
       // For latency diagnostics only. No display sync or dropped samples.
@@ -2746,7 +2746,7 @@ void ReplayEquipment(Harness &h, alloy3d::DirectionalShadow3D shadow, const Path
 void Run(id<MTLDevice> device, const char *shader, const Path &manifest, const Options &opt)
 {
   if (opt.building.textureCacheMiB)
-    alloy3d::metal::SetModelTextureCacheLimit(size_t(opt.building.textureCacheMiB) << 20);
+    alloy3d::SetModelTextureCacheLimit(size_t(opt.building.textureCacheMiB) << 20);
   NSDictionary *town  = ReadTown(manifest);
   NSDictionary *views = town[@"views"];
   const bool    district = opt.building.district;

@@ -17,6 +17,17 @@
 namespace alloy3d
 {
 
+// Process-wide model texture cache. Set a positive byte budget before loading
+// models (default 512 MiB, zero is ignored). Live models keep their textures.
+// The budget is an eviction hint, not a limit on total GPU memory.
+void SetModelTextureCacheLimit(std::size_t bytes);
+struct ModelTextureCacheStats
+{
+  std::size_t limitBytes;
+  std::size_t created; // Successful creations since process start, excluding reuse.
+};
+ModelTextureCacheStats GetModelTextureCacheStats();
+
 // Absolute model-space node pose, before DrawModel3D placement (not a skin matrix).
 struct RigPoseOverride
 {
@@ -103,6 +114,9 @@ public:
     position = simd_make_float3(transform.columns[3].x, transform.columns[3].y, transform.columns[3].z);
     return true;
   }
+  // A model can load successfully with a missing or invalid texture. Instances
+  // inherit this diagnostic. Implementations without diagnostics return false.
+  virtual bool TextureLoadFailed() const { return false; }
 };
 
 inline constexpr std::size_t ParallelPoseThreshold = 12;

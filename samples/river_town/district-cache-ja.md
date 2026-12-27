@@ -141,7 +141,7 @@ python3 -B samples/river_town/district_cache.py "$b" "$t" "$out/cache-revisit" \
 
 いずれも指定順と逆順で各1回、新規プロセスで測る。出力は新規ディレクトリに限定し、`summary.json` に走行順を保って集計する。描画はフレーム別のCSVと部材別のJSON、固定順の読み込みは入力順のJSONと各回の所要時間を収めたJSONLも残す。今回の入力IDは `7e135fa8e6f3…`、読み込み記録のSHA-256は `467591328243…`。記録を取り直すとワーカーの進み方で順序や件数が変わるため、容量を比較する間は同じ記録を使う。
 
-通常の `district.py` や `alloy3d_town_bench --district` でも `--texture-cache-mib 128` のように正の整数で指定できる。モデルの読み込み開始前にそのプロセスの共有キャッシュへ適用する。設定を省いたときの512MiBと公開APIは維持した。
+通常の `district.py` や `alloy3d_town_bench --district` でも `--texture-cache-mib 128` のように正の整数で指定できる。モデルの読み込み開始前にそのプロセスの共有キャッシュへ適用する。ゲーム側では[公開API](../../docs/api-ja.md#モデルの共有テクスチャキャッシュ)で同じ設定と新規作成数の確認ができる。既定は512MiB。`model_texture_api` では設定の保持、外部・埋め込み画像の共有、同期・非同期読み込みと複製時の画像欠落の検出を確認する。
 
 ### 画素の照合
 

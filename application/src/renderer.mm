@@ -118,6 +118,7 @@ public:
   ~ModelImpl() override { [model_ release]; }
 
   bool IsLoaded() const override { return model_ != nil && model_.loaded; }
+  bool TextureLoadFailed() const override { return model_.textureLoadFailed; }
   bool GetBounds(alloy3d::Bounds3D &bounds) const override
   {
     return model_ != nil && [model_ getBounds:&bounds];

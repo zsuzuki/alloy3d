@@ -490,6 +490,11 @@ add_custom_command(OUTPUT "${EXTERNAL_TEXTURE_FIXTURES}/assets/models/chunks/det
 add_custom_target(alloy3d_external_texture_fixtures DEPENDS "${EXTERNAL_TEXTURE_FIXTURES}/assets/models/chunks/detail/shared_external.glb")
 add_dependencies(alloy3d_external_texture_regression alloy3d_external_texture_fixtures)
 add_dependencies(alloy3d_a3m_regression alloy3d_external_texture_fixtures)
+add_dependencies(alloy3d_renderer_lifecycle alloy3d_external_texture_fixtures)
+add_test(NAME model_texture_api COMMAND alloy3d_renderer_lifecycle 0
+  ${CMAKE_SOURCE_DIR}/assets/tests/materials/mask_checker.glb
+  ${EXTERNAL_TEXTURE_FIXTURES}/assets/models/chunks/detail)
+set_tests_properties(model_texture_api PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77)
 add_test(NAME external_texture_regression COMMAND alloy3d_external_texture_regression
   ${CMAKE_BINARY_DIR}/shaders/shaders.metallib ${EXTERNAL_TEXTURE_FIXTURES})
 set_tests_properties(external_texture_regression PROPERTIES ENVIRONMENT "MTL_DEBUG_LAYER=1" SKIP_RETURN_CODE 77 TIMEOUT 90)

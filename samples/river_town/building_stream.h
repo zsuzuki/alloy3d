@@ -27,7 +27,7 @@ struct BuildingLoads
   };
   std::vector<Event> events;
   NSHashTable       *observed = [NSHashTable weakObjectsHashTable];
-  size_t             initialCreated = alloy3d::metal::GetModelTextureCacheStats().created;
+  size_t             initialCreated = alloy3d::GetModelTextureCacheStats().created;
   Clock::time_point  revisitStart{};
   size_t             beforeRevisit = 0;
   double             descriptionsMs = 0, blockPositionsMs = 0;

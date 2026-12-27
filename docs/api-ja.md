@@ -146,7 +146,8 @@ GLBの透明モード・両面・Unlitは自動反映します。[基本マテ�
 
 - `GetBounds(bounds)`: 現在の姿勢を反映したモデル座標の境界を取得します。
 
-- `IsLoaded()`
+- `IsLoaded()` で描画できるモデルが読み込めたかを確認します。
+- `TextureLoadFailed()` はモデルが参照したテクスチャの読み込みに失敗するとtrueになります。画像の欠落や破損で `IsLoaded()` までfalseにはなりません。画像を指定しない材質は失敗に含めません。`CreateModelInstance` は元の状態を引き継ぎます。診断を実装しない独自の `Model` ではfalseを返します。
 - `AnimationCount()`
 - `AnimationName(index)`
 - `AnimationDuration(index)`
@@ -170,6 +171,24 @@ LINEARの回転キーは最短経路で球面線形補間し、小さな角度�
 再生時刻は秒単位で、負の値は先頭、クリップの長さを超えるとループします。
 ブレンド率は0〜1に制限します。再生時刻またはブレンド率にNaNや無限大を渡すと、
 クリップ、時刻、姿勢を維持したまま、その呼び出しを無視します。
+
+### モデルの共有テクスチャキャッシュ
+
+`<alloy3d/model.h>` の関数で、プロセス内の全モデルと非同期ローダーが共有するキャッシュを設定できます。
+
+```cpp
+// 初期化時に、最初のモデルを読む前に指定します。
+alloy3d::SetModelTextureCacheLimit(128u * 1024 * 1024);
+const auto before = alloy3d::GetModelTextureCacheStats();
+auto model = ctx.LoadModel("shop.glb");
+const auto after = alloy3d::GetModelTextureCacheStats();
+const auto created = after.created - before.created;
+const bool ready = model && model->IsLoaded() && !model->TextureLoadFailed();
+```
+
+- 容量はバイト単位で既定は512 MiB。0を渡すと設定を維持します。キャッシュから画像を外す目安で、表示中のモデルなどが保持する画像はそのまま使えます。GPU全体の使用量はこの値を超えることがあります。
+- `ModelTextureCacheStats::limitBytes` は設定値、`created` はプロセス開始から新規作成に成功したテクスチャの累計です。再利用や失敗は数えません。同じ画像でもsRGB用とリニア用は別に作成されます。前後の差には他スレッドの作成分も含まれます。
+- テクスチャのない状態でも描きたい場合は `IsLoaded()` だけを確認できます。遠景を保持して詳細モデルの差し替えを待つ場合は、上の例のように両方を確認します。[再訪範囲と容量の実測](../samples/river_town/district-cache-ja.md)も参照してください。
 
 ## Sprite
 

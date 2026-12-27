@@ -8,15 +8,10 @@
 
 namespace alloy3d::metal
 {
-// Process-wide diagnostics for model loading benchmarks. Set a positive
-// NSCache cost limit before loading any models. Live models retain their textures.
-void SetModelTextureCacheLimit(size_t bytes);
-struct ModelTextureCacheStats
-{
-  size_t limitBytes;
-  size_t created;
-};
-ModelTextureCacheStats GetModelTextureCacheStats();
+// Keep the old sample names available to existing clients of this internal header.
+using alloy3d::GetModelTextureCacheStats;
+using alloy3d::ModelTextureCacheStats;
+using alloy3d::SetModelTextureCacheLimit;
 
 // Diagnostic snapshot only. Identity is borrowed and never dereferenced.
 struct ResourceFootprint

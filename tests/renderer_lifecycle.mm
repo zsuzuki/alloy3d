@@ -25,12 +25,40 @@
 class LifecycleLoop final : public alloy3d::ApplicationLoop
 {
 public:
+  std::string textureFixtures;
   alloy3d::ApplicationContext::ModelLoader loader;
   alloy3d::ApplicationContext::ModelPtr    loaded;
   alloy3d::ApplicationContext::SpritePtr sprite;
   void Start(alloy3d::ApplicationContext &ctx) override
   {
     loader = ctx.CreateModelLoader();
+    if (!textureFixtures.empty())
+    {
+      const auto before   = alloy3d::GetModelTextureCacheStats();
+      auto       external = ctx.LoadModel(textureFixtures + "/shared_external.glb");
+      const auto after    = alloy3d::GetModelTextureCacheStats();
+      auto       embedded = loader(textureFixtures + "/shared_embedded.glb");
+      if (!external || !external->IsLoaded() || external->TextureLoadFailed() ||
+          !embedded || !embedded->IsLoaded() || embedded->TextureLoadFailed() ||
+          after.created != before.created + 2 || after.limitBytes != (128u << 20) ||
+          alloy3d::GetModelTextureCacheStats().created != after.created)
+        throw std::runtime_error("shared sRGB and linear model texture accounting");
+      auto missing = ctx.LoadModel(textureFixtures + "/missing.glb");
+      alloy3d::ApplicationContext::ModelPtr corrupt;
+      std::thread worker([&] { corrupt = loader(textureFixtures + "/corrupt.glb"); });
+      worker.join();
+      for (const auto &model : {missing, corrupt})
+      {
+        if (!model || !model->IsLoaded() || !model->TextureLoadFailed())
+          throw std::runtime_error("failed texture changed model load status");
+        auto copy = ctx.CreateModelInstance(model);
+        if (!copy || !copy->IsLoaded() || !copy->TextureLoadFailed())
+          throw std::runtime_error("instance lost texture failure");
+      }
+      if (alloy3d::GetModelTextureCacheStats().created != after.created)
+        throw std::runtime_error("failed textures counted as created");
+      textureFixtures.clear();
+    }
     if (ctx.CreateSprite("missing-sprite.png"))
       throw std::runtime_error("missing sprite accepted");
     // Release one request immediately, and configure a second before it loads.
@@ -90,6 +118,14 @@ int main(int argc, char **argv)
       throw std::runtime_error("invalid frame rate override handling");
     const int     frames = argc > 1 ? std::atoi(argv[1]) : 0;
     LifecycleLoop loop;
+    if (argc > 3)
+    {
+      loop.textureFixtures = argv[3];
+      if (alloy3d::GetModelTextureCacheStats().limitBytes != (512u << 20))
+        throw std::runtime_error("unexpected default model texture budget");
+      alloy3d::SetModelTextureCacheLimit(128u << 20);
+      alloy3d::SetModelTextureCacheLimit(0);
+    }
     for (int iteration = 0; iteration < 3; ++iteration)
     {
       auto view   = [[NoDrawableView alloc] initWithFrame:NSMakeRect(0, 0, 64, 64) device:device];

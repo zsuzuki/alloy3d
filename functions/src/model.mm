@@ -1172,14 +1172,16 @@ inline void SamplePoseChannel(const ModelAssetData &asset, const AnimationClipDa
 }
 } // namespace
 
-void alloy3d::metal::SetModelTextureCacheLimit(size_t bytes)
+void alloy3d::SetModelTextureCacheLimit(std::size_t bytes)
 {
+  if (!bytes)
+    return;
   auto &cache = SharedTextureCache();
   std::lock_guard lock(cache.mutex);
   cache.textures.totalCostLimit = bytes;
 }
 
-alloy3d::metal::ModelTextureCacheStats alloy3d::metal::GetModelTextureCacheStats()
+alloy3d::ModelTextureCacheStats alloy3d::GetModelTextureCacheStats()
 {
   auto &cache = SharedTextureCache();
   std::lock_guard lock(cache.mutex);
