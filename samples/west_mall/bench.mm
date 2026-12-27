@@ -1,4 +1,4 @@
-#include "scene.h"
+#include "blocks.h"
 #include <sys/resource.h>
 #include <fstream>
 #include <iostream>
@@ -71,7 +71,8 @@ struct Options
       else
         throw std::runtime_error("unknown option " + key);
     }
-    Check(mode == "reference" || mode == "cull" || mode == "hiz", "invalid mode");
+    Check(mode == "reference" || mode == "cull" || mode == "hiz" || mode == "blocks",
+          "invalid mode");
     Check(width >= 320 && width <= 5120 && width % 8 == 0 && (samples == 2 || samples == 4) &&
               hour >= 0 && hour <= 2,
           "invalid view settings");
@@ -94,7 +95,7 @@ double Millis(Clock::time_point t)
 struct Frame
 {
   double   submit, encode, gpu, interval;
-  size_t   hidden, draws, shadows, lights;
+  size_t   hidden, draws, shadows, lights, before, after;
   uint64_t hash = 0;
 };
 
@@ -111,9 +112,18 @@ void Replay(id<MTLDevice> device, const Options &options, const char *shaders, c
       device, shaders, options.width, options.samples, true, false, options.width * 5 / 8, true);
   [h.draw setFrustumCulling:options.mode != "reference"];
   [h.draw setShadowCulling:options.mode != "reference"];
-  auto   start = Clock::now();
-  Scene  scene(h, root, options.mode == "hiz");
-  double load = Millis(start);
+  auto       start = Clock::now();
+  Scene      scene(h, root, options.mode == "hiz");
+  double     load = Millis(start);
+  Blocks     blocks;
+  const bool split = options.mode == "blocks";
+  if (split)
+  {
+    start = Clock::now();
+    blocks.build(scene);
+    std::cerr << "prepare_ms=" << Millis(start) << " blocks=" << blocks.blockCount
+              << " u16_parts=" << blocks.narrow << " u32_parts=" << blocks.wide << "\n";
+  }
   std::cerr << device.name.UTF8String << " mode=" << options.mode
             << " models=" << scene.owners.count << " walls=" << scene.walls.faces.size()
             << " load_ms=" << load << "\n";
@@ -155,13 +165,16 @@ void Replay(id<MTLDevice> device, const Options &options, const char *shaders, c
       auto      &s     = results[i];
       auto       begin = Clock::now();
       h.Begin(slot);
-      auto camera = scene.update(shot.seconds, shot.hour);
-      s.submit    = Millis(begin);
-      begin       = Clock::now();
-      h.Encode(slot, camera);
+      auto camera   = scene.update(shot.seconds, shot.hour);
+      s.submit      = Millis(begin);
+      begin         = Clock::now();
+      blocks.before = blocks.after = 0;
+      h.Encode(slot, camera, {}, nullptr, split ? &blocks : nullptr);
       [h.commands[slot] commit];
       s.encode  = Millis(begin);
       s.hidden  = scene.hidden;
+      s.before  = blocks.before;
+      s.after   = blocks.after;
       s.draws   = h.draw.modelDrawCallCount;
       s.shadows = h.draw.shadowDrawCallCount;
       s.lights  = h.draw.lightStats.used;
@@ -173,14 +186,15 @@ void Replay(id<MTLDevice> device, const Options &options, const char *shaders, c
   getrusage(RUSAGE_SELF, &usage);
   std::cerr << "peak_rss_bytes=" << usage.ru_maxrss << "\n";
   std::cout << "frame,seconds,hour,draws,shadows,lights,hidden,submit_ms,encode_ms,gpu_ms,interval_"
-               "ms,pixel_hash\n";
+               "ms,pixel_hash,eligible_triangles,kept_triangles\n";
   for (int i = options.warmup; i < n; ++i)
   {
     auto        shot = options.at(i);
     const auto &s    = results[i];
     std::cout << i - options.warmup << ',' << shot.seconds << ',' << shot.hour << ',' << s.draws
               << ',' << s.shadows << ',' << s.lights << ',' << s.hidden << ',' << s.submit << ','
-              << s.encode << ',' << s.gpu << ',' << s.interval << ',' << s.hash << '\n';
+              << s.encode << ',' << s.gpu << ',' << s.interval << ',' << s.hash << ',' << s.before
+              << ',' << s.after << '\n';
   }
 }
 } // namespace

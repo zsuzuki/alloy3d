@@ -12,6 +12,7 @@
 #include <alloy3d/model_texture.h>
 #include <alloy3d/model_wind.h>
 #include <alloy3d/render_memory.h>
+#include <alloy3d/visibility.h>
 #include <simd/vector_types.h>
 #include <span>
 #include <string>
@@ -27,6 +28,14 @@ namespace alloy3d::metal
 {
 class PostProcess;
 class PassTimings;
+// For the external benchmark's single-placement, rigid opaque parts only.
+// Return false for a regular draw. Otherwise supply ordered index ranges
+// (not byte offsets) valid through this draw. An empty selection skips it.
+struct IndexRangeSelector
+{
+  virtual bool select(ModelPart *_Nonnull part, const alloy3d::Frustum3D &frustum,
+                      std::span<const NSRange> &ranges) = 0;
+};
 struct InstanceReuse
 {
   size_t worldTransforms = 0;
@@ -66,6 +75,10 @@ enum class ScenePhase
 - (void)render:(nullable id<MTLRenderCommandEncoder>)encoder
         camera:(nonnull alloy3d::CameraData *)camera
          phase:(ScenePhase)phase;
+- (void)render:(nullable id<MTLRenderCommandEncoder>)encoder
+        camera:(nonnull alloy3d::CameraData *)camera
+         phase:(ScenePhase)phase
+        ranges:(alloy3d::metal::IndexRangeSelector *_Nullable)selector;
 - (void)setModelVisibility:(const alloy3d::ModelVisibility3D &)visibility;
 - (void)setBackgroundProjection:(const alloy3d::BackgroundProjection3D &)projection;
 - (bool)hasBackground;

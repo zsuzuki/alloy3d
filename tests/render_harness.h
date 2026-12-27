@@ -120,7 +120,8 @@ struct Harness
   }
   void Encode(int slot, alloy3d::CameraData &camera,
               const std::function<void(id<MTLRenderCommandEncoder>)> &after = {},
-              alloy3d::metal::PassTimings *timings = nullptr)
+              alloy3d::metal::PassTimings *timings = nullptr,
+              alloy3d::metal::IndexRangeSelector *selector = nullptr)
   {
     auto pass                            = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture     = colors[slot];
@@ -150,7 +151,8 @@ struct Harness
     const bool split = post && post->sceneEffects();
     if (post && post->volumeEnabled())
       [draw configurePostProcess:post.get() camera:camera];
-    [draw render:encoder camera:&camera phase:split ? ScenePhase::Opaque : ScenePhase::All];
+    [draw render:encoder camera:&camera phase:split ? ScenePhase::Opaque : ScenePhase::All
+          ranges:selector];
     if (split)
     {
       [encoder endEncoding];

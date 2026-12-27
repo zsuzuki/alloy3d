@@ -12,7 +12,7 @@ import subprocess
 TIMES = (0, 12.71, 19.25, 23, 27.5, 41.8, 43, 48, 51.3, 81, 110, 138.8, 160.125,
          167.7, 167.7167, 186.2, 187.23611, 225, 225.0167, 227.05555, 231.29166,
          232.98611, 233.83333, 234.68055, 236.375, 260, 261.55, 274.2, 287, 300)
-MODES = ('reference', 'cull', 'hiz')
+MODES = ('reference', 'cull', 'hiz', 'blocks')
 
 
 def report(label, rows):
@@ -49,7 +49,7 @@ def main():
     p.add_argument('build', type=Path)
     p.add_argument('resources', type=Path)
     p.add_argument('output', type=Path)
-    p.add_argument('--modes', nargs='+', choices=MODES, default=MODES)
+    p.add_argument('--modes', nargs='+', choices=MODES, default=MODES[:3])
     p.add_argument('--verify', action='store_true', help='30 camera times at noon, dusk and night')
     p.add_argument('--frames', type=int, default=360, help='measured frames per run')
     args = p.parse_args()
