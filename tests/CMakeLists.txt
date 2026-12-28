@@ -332,6 +332,7 @@ foreach(SUITE material shadow)
 endforeach()
 
 add_test(NAME frame_report COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/frame_report.py")
+add_test(NAME display_check COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/display_check.py")
 add_executable(alloy3d_frame_profile_regression frame_profile_regression.cpp)
 target_include_directories(alloy3d_frame_profile_regression PRIVATE ../application/src)
 add_test(NAME frame_profile_regression COMMAND alloy3d_frame_profile_regression

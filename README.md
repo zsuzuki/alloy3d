@@ -20,6 +20,7 @@ The forest includes AI-generated color textures with [recorded provenance](asset
 日本語ドキュメント:
 
 - [ビルドと利用方法](docs/build-ja.md)
+- [macOSで表示間隔の乱れを調べる](docs/render-quality-ja.md#表示間隔の乱れを再計測する)
 - [描画手法の選択ガイド](docs/rendering-guide-ja.md) ・ [利用側のAGENTS.mdへの記述例](docs/rendering-guide-ja.md#agentsmdへの記述例)
 - [GLB Checker で描画・アニメーション・性能を確認](docs/glb-checker-ja.md)
 - [GLBの自動キャッシュとA3Mへの変換](docs/a3m-ja.md)
