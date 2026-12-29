@@ -442,6 +442,8 @@ fragment half4 modelFrag3d(
     texture3d<half> probes [[texture(14)]],
     texture2d<half> reflectedScene [[texture(15)]],
     constant SkyVisibilityUniforms &field [[buffer(12)]],
+    texture3d<half> iblVisibility [[texture(16)]],
+    constant SkyVisibilityUniforms &cover [[buffer(13)]],
     constant SunlightMaskUniforms &sunlight [[buffer(7)]]
 #ifdef ALLOY3D_CUSTOM_SURFACE
                                                ,
@@ -697,7 +699,7 @@ fragment half4 modelFrag3d(
         continue;
       if (light.shadow.x > 0) {
         float3 delta = cameraData.iblViewToWorld * (in.viewPosition - light.position.xyz);
-        attenuation *= PointVisibility(delta, light.shadow, pointDepth);
+        attenuation *= mix(1.f, PointVisibility(delta, light.shadow, pointDepth), light.direction.w);
       }
       float3 response = albedo * ((1-metallic) * nl);
       if (nv > 0 && (metallic > 0 || material.highlight.x > 0))
@@ -733,9 +735,19 @@ fragment half4 modelFrag3d(
     float2 brdf = float2(environmentBRDF.sample(environmentSampler,float2(nv,roughness)).rg);
     float3 diffuseIBL = irradiance * float3(baseColor.rgb) * (1-metallic) * (1-fresnel) * indirectAO;
     float3 specularIBL = radiance * (f0*brdf.x+brdf.y) * indirectAO;
-    ambientColor = half3(irradiance * (1-fresnel) * indirectAO * cameraData.iblParameters.y);
-    specularColor = half3(min(float3(specularColor) + specularIBL * cameraData.iblParameters.y, float3(65504)));
-    litColor = half3(min(float3(litColor) + (diffuseIBL+specularIBL)*cameraData.iblParameters.y, float3(65504)));
+    float gain = cameraData.iblParameters.y;
+    if (cover.origin.w > 0)
+    {
+      float3 probe = (sunlight.viewToWorld * float4(in.viewPosition + cover.scale.w * n, 1)).xyz;
+      float3 uvw = (probe - cover.origin.xyz) * cover.scale.xyz;
+      if (all(uvw >= 0) && all(uvw <= 1)) {
+        constexpr sampler tri(address::clamp_to_edge, filter::linear);
+        gain *= mix(1.f, float(iblVisibility.sample(tri, uvw, level(0.f)).r), cover.origin.w);
+      }
+    }
+    ambientColor = half3(irradiance * (1-fresnel) * indirectAO * gain);
+    specularColor = half3(min(float3(specularColor) + specularIBL * gain, float3(65504)));
+    litColor = half3(min(float3(litColor) + (diffuseIBL+specularIBL)*gain, float3(65504)));
   }
   if (!unlit && field.origin.w > 0.f && metallic < 1.f)
   {

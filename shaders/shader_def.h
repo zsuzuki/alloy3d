@@ -69,7 +69,7 @@ typedef struct
 struct PunctualUniforms
 {
   simd_float4 position; // view xyz, w = reciprocal range, 0 unlimited, -1 directional
-  simd_float4 direction; // light travel direction, w = spot cosine scale (0 otherwise)
+  simd_float4 direction; // light travel direction, w = spot cosine scale or point shadow opacity
   simd_float4 color; // linear intensity in scene units, w = spot cosine offset
   simd_float4 shadow; // first array slice + 1, depth projection scale, offset, depth bias
 };

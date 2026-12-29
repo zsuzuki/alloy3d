@@ -165,6 +165,15 @@ public:
   virtual bool SetDirectionalShadow3D(const DirectionalShadow3D &shadow) { return false; }
   // Upload once, then pass an empty span to adjust settings or disable.
   virtual bool SetSkyVisibility3D(const SkyVisibility3D &settings, std::span<const uint8_t> texels = {}) { return false; }
+  // The loader owns its device and may run after this call on a worker.
+  // It consumes the supplied bytes before returning. Bind only on the
+  // render thread of the same device. Passing nullptr unbinds the volume.
+  using VisibilityVolumeLoader =
+      std::function<VisibilityVolumePtr(const SkyVisibility3D &, std::span<const uint8_t>)>;
+  virtual VisibilityVolumeLoader CreateVisibilityVolumeLoader() { return {}; }
+  virtual bool SetSkyVisibilityVolume3D(const VisibilityVolumePtr &volume) { return false; }
+  // Optional, independent attenuation of diffuse and specular IBL alone.
+  virtual bool SetImageBasedLightVisibility3D(const VisibilityVolumePtr &volume) { return false; }
   virtual bool SetDiffuseProbeGrid3D(const DiffuseProbeGrid3D &settings, std::span<const uint8_t> texels = {}) { return false; }
   // Upload immutable R8 texels once. Empty texels retain the tile. Default OFF.
   // A changed light direction disables the tile at render time.

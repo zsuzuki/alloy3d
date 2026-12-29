@@ -2,6 +2,7 @@
 #include <alloy3d/bounds.h>
 #include <cstdint>
 #include <cstddef>
+#include <memory>
 #include <string>
 
 namespace alloy3d
@@ -48,6 +49,9 @@ struct ModelLighting3D
   float                  lightCullDistance    = 0;
   float                  lightFadeWidth       = 0;
   float                  shadowCasterDistance = 0;
+  // World distance gap to the nearest unshadowed candidate. Zero keeps
+  // slot hysteresis. A positive width fades only shadow opacity at a tie.
+  float                  pointShadowFadeWidth = 0;
   static ModelLighting3D Game()
   {
     ModelLighting3D result;
@@ -73,6 +77,7 @@ struct LightStats3D
   size_t shadowedLights = 0, updatedShadowFaces = 0, pointShadowDraws = 0;
   size_t distanceCulledLights = 0, fadingLights = 0, distanceCulledCasters = 0;
   bool directionalShadowReused = false;
+  simd_float4 nearestPointShadow{}; // world xyz, opacity. Zero when shadowedLights == 0.
 };
 
 inline constexpr size_t MaxPunctualLights3D = 64;
@@ -138,6 +143,11 @@ struct SkyVisibility3D
   float       strength   = 0; // [0,1], zero bypasses sampling
   float       normalBias = 0; // offset from the surface in world units
 };
+
+// Immutable device-local handle. Prepared volumes can be shared between
+// floors or rebound without a second CPU-to-texture copy.
+struct VisibilityVolume3D;
+using VisibilityVolumePtr = std::shared_ptr<const VisibilityVolume3D>;
 
 // Baked diffuse irradiance. Two consecutive RGBA8 grids (X fastest).
 // RGB of grid 0 = mean incident radiance, RGB of grid 1 = first directional

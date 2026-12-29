@@ -10,4 +10,14 @@ Compile the standalone offline baker with `clang++ -std=c++20 -O3 tools/bake_ibl
 
 Binary v1: little-endian uint32 `[0x314c4249,1,specularSize,mipCount,diffuseSize,lutSize]`, followed by float32 RGBA specular mip-major face-major pixels, RGBA diffuse faces, float32 RG BRDF pixels. Cube faces are +X,-X,+Y,-Y,+Z,-Z, rows top to bottom following Metal cube coordinates. Size must be power of two, specular <=256, diffuse <=64, LUT <=256, complete specular mip chain. Payload length must match exactly and every value must be finite, nonnegative, <=65504. Loader uploads RGBA16Float and RG16Float once; this preserves HDR and bounds memory use. The format is private to this optional bake workflow, not glTF IBL metadata.
 
+## Local IBL visibility and prepared textures
+
+`CreateVisibilityVolumeLoader()` returns a callable that retains the Metal device. It can run on a worker with a `SkyVisibility3D` and a nonempty span of X-fastest R8 bytes. Keep the input alive until the call returns. The resulting `VisibilityVolumePtr` owns the immutable texture. A custom host can return an empty loader to indicate lack of support.
+
+Bind a prepared handle on the render thread of the same device. `SetSkyVisibilityVolume3D(handle)` replaces the ambient field used by `SetSkyVisibility3D`. Keeping the previous handle allows a return trip without another texture allocation or upload. Pass a null handle to unbind and release the renderer's reference. Pending Metal commands keep their references.
+
+`SetImageBasedLightVisibility3D(handle)` binds a second, independent field. It scales only diffuse and specular IBL by `mix(1, sample, strength)` at the shaded world position offset by `normalBias` along its normal. Outside the volume, on background draws or with a null handle, the gain is 1. Contact AO can be disabled without changing the indoor/outdoor lighting. Direct light and emission are independent. The extra field is off by default.
+
+`ibl_regression` checks the two sides of a single surface, worker creation, invalid input, independent bindings and releasing a bound handle. In a 1600 × 900 Metal walk on an M3 Ultra, preparing the next R8 texture and retaining the return texture reduced the application update at eight stair crossings from 7.60–13.21 ms to 0.34–0.55 ms. Nine matching views were pixel-identical. The extra Metal allocation at the landing was about 65 MiB for that layout. Limit the number of prepared handles according to actual device allocation.
+
 Reference derivation: [Filament IBL documentation](https://google.github.io/filament/main/filament.html), independently implemented here with Hammersley sampling and matching GGX/Smith visibility.

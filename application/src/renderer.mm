@@ -499,6 +499,27 @@ public:
 
   bool SetSkyVisibility3D(const alloy3d::SkyVisibility3D &settings, std::span<const uint8_t> texels) override
   { [draw3d_ setSkyVisibility:settings texels:texels]; return true; }
+  VisibilityVolumeLoader CreateVisibilityVolumeLoader() override
+  {
+    auto device = std::shared_ptr<void>((void *)[device_ retain], [](void *p) { [(id)p release]; });
+    return [device](const alloy3d::SkyVisibility3D &settings, std::span<const uint8_t> texels)
+    {
+      @autoreleasepool
+      {
+        return alloy3d::metal::CreateVisibilityVolume3D((id<MTLDevice>)device.get(), settings, texels);
+      }
+    };
+  }
+  bool SetSkyVisibilityVolume3D(const alloy3d::VisibilityVolumePtr &volume) override
+  {
+    [draw3d_ setSkyVisibilityVolume:volume];
+    return true;
+  }
+  bool SetImageBasedLightVisibility3D(const alloy3d::VisibilityVolumePtr &volume) override
+  {
+    [draw3d_ setImageBasedLightVisibility:volume];
+    return true;
+  }
   bool SetDiffuseProbeGrid3D(const alloy3d::DiffuseProbeGrid3D &settings, std::span<const uint8_t> texels) override
   { [draw3d_ setDiffuseProbeGrid:settings texels:texels]; return true; }
   bool SetSunlightMask3D(const alloy3d::SunlightMask3D &mask, std::span<const uint8_t> texels) override

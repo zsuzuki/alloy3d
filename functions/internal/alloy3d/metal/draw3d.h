@@ -27,6 +27,9 @@ namespace alloy3d::metal
 {
 class PostProcess;
 class PassTimings;
+VisibilityVolumePtr CreateVisibilityVolume3D(id<MTLDevice> _Nonnull device,
+                                             const SkyVisibility3D &settings,
+                                             std::span<const uint8_t> texels);
 struct InstanceReuse
 {
   size_t worldTransforms = 0;
@@ -175,6 +178,8 @@ enum class ScenePhase
 // Internal experiment: mark one submitted model for this frame's cached directional pass.
 - (void)setDynamicShadowModel:(nonnull MetalModel *)model;
 - (void)setSkyVisibility:(const alloy3d::SkyVisibility3D &)settings texels:(std::span<const uint8_t>)texels;
+- (void)setSkyVisibilityVolume:(const alloy3d::VisibilityVolumePtr &)volume;
+- (void)setImageBasedLightVisibility:(const alloy3d::VisibilityVolumePtr &)volume;
 - (void)setDiffuseProbeGrid:(const alloy3d::DiffuseProbeGrid3D &)settings texels:(std::span<const uint8_t>)texels;
 - (void)setSunlightMask:(const alloy3d::SunlightMask3D &)settings texels:(std::span<const uint8_t>)texels;
 - (void)setModelSunlightReceiver:(bool)receiver;

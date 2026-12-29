@@ -176,6 +176,15 @@ static void TestDirectionalCache(Harness &h, const std::filesystem::path &root)
   run(caster, false);
   run(caster, true);
   alloy3d::ModelLighting3D range;
+  for (float invalid : {-1.f, float(NAN), float(INFINITY)})
+  {
+    range.pointShadowFadeWidth = invalid;
+    bool rejected = false;
+    try { [h.draw setModelLighting:range]; }
+    catch (const std::invalid_argument &) { rejected = true; }
+    Check(rejected, "invalid point shadow fade width accepted");
+  }
+  range.pointShadowFadeWidth = 0;
   range.shadowCasterDistance = 10;
   [h.draw setModelLighting:range];
   run(caster, false);

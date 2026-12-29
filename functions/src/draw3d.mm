@@ -508,6 +508,28 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   }
 }
 
+namespace alloy3d
+{
+struct VisibilityVolume3D
+{
+  SkyVisibility3D settings;
+  id<MTLTexture>  texture = nil;
+  ~VisibilityVolume3D() { [texture release]; }
+};
+
+VisibilityVolumePtr metal::CreateVisibilityVolume3D(id<MTLDevice> device,
+                                                     const SkyVisibility3D &settings,
+                                                     std::span<const uint8_t> texels)
+{
+  if (!device || texels.empty())
+    throw std::invalid_argument("A visibility volume needs a device and texels");
+  auto volume = std::make_shared<VisibilityVolume3D>();
+  volume->settings = settings;
+  UpdateLightVolume(device, volume->texture, settings, texels, false);
+  return volume;
+}
+} // namespace alloy3d
+
 @implementation Draw3D
 {
   id<MTLDevice>  device_;
@@ -602,6 +624,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
   alloy3d::DirectionalShadow3D shadowSettings_;
   alloy3d::SkyVisibility3D skySettings_;
   id<MTLTexture> skyTexture_, skyFallback_;
+  alloy3d::VisibilityVolumePtr iblVisibility_;
   alloy3d::DiffuseProbeGrid3D probeSettings_;
   id<MTLTexture> probeTexture_;
   alloy3d::SunlightMask3D sunlightSettings_;
@@ -1540,6 +1563,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
       settings.lightCullDistance < 0 || !std::isfinite(settings.lightFadeWidth) ||
       settings.lightFadeWidth < 0 || settings.lightFadeWidth > settings.lightCullDistance ||
       !std::isfinite(settings.shadowCasterDistance) || settings.shadowCasterDistance < 0 ||
+      !std::isfinite(settings.pointShadowFadeWidth) || settings.pointShadowFadeWidth < 0 ||
       (settings.lightCullDistance && !settings.gridEnabled))
     throw std::invalid_argument("Invalid model lighting settings");
   if (!lights_.empty())
@@ -1668,6 +1692,23 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
 {
   UpdateLightVolume(device_, skyTexture_, settings, texels, false);
   skySettings_ = settings;
+}
+
+- (void)setSkyVisibilityVolume:(const alloy3d::VisibilityVolumePtr &)volume
+{
+  if (volume && volume->texture.device != device_)
+    throw std::invalid_argument("Visibility volume belongs to another device");
+  auto texture = volume ? [volume->texture retain] : nil;
+  [skyTexture_ release];
+  skyTexture_ = texture;
+  skySettings_ = volume ? volume->settings : alloy3d::SkyVisibility3D{};
+}
+
+- (void)setImageBasedLightVisibility:(const alloy3d::VisibilityVolumePtr &)volume
+{
+  if (volume && volume->texture.device != device_)
+    throw std::invalid_argument("IBL visibility volume belongs to another device");
+  iblVisibility_ = volume;
 }
 
 - (void)setDiffuseProbeGrid:(const alloy3d::DiffuseProbeGrid3D &)settings texels:(std::span<const uint8_t>)texels
@@ -2296,6 +2337,7 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
     for (auto &l : lights_)
       l.shadow = {};
     lightStats_.shadowedLights = 0;
+    lightStats_.nearestPointShadow = {};
   }
 }
 
@@ -2961,6 +3003,16 @@ static void UpdateLightVolume(id<MTLDevice> device, id<MTLTexture> &textureRef, 
       sky.scale = simd_make_float4(1.f / probeSettings_.extent, probeSettings_.normalBias);
       [renderEncoder setFragmentBytes:&sky length:sizeof(sky) atIndex:12];
       [renderEncoder setFragmentTexture:probeTexture_ ?: skyFallback_ atIndex:14];
+
+      SkyVisibilityUniforms cover{};
+      if (iblVisibility_ && !background)
+      {
+        const auto &s = iblVisibility_->settings;
+        cover.origin = simd_make_float4(s.origin, s.strength);
+        cover.scale = simd_make_float4(1.f / s.extent, s.normalBias);
+      }
+      [renderEncoder setFragmentBytes:&cover length:sizeof(cover) atIndex:13];
+      [renderEncoder setFragmentTexture:iblVisibility_ ? iblVisibility_->texture : skyFallback_ atIndex:16];
 
       SunlightMaskUniforms sunlight{};
       sunlight.viewToWorld = inverseView;

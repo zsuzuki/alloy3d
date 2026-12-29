@@ -1,5 +1,6 @@
 #include "render_harness.h"
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <limits>
 static int R(uint32_t p) { return (p >> 16) & 255; }
@@ -59,6 +60,61 @@ int main(int argc, char **argv) {
                   B(d) < 28,
               "dielectric diffuse/specular energy");
         Check(center(unlit) == ul, "IBL changed explicit unlit");
+        // A worker prepares an immutable texture. Rebinding or releasing the
+        // handle must never replace either volume's contents in place.
+        alloy3d::SkyVisibility3D volume;
+        volume.origin = {-2,-2,-2};
+        volume.extent = {4,4,4};
+        volume.size = {2,2,2};
+        volume.strength = .5f;
+        auto half = std::async(std::launch::async, [device, volume] {
+          @autoreleasepool {
+            uint8_t data[8]{};
+            return alloy3d::metal::CreateVisibilityVolume3D(device, volume, data);
+          }
+        }).get();
+        [h.draw setImageBasedLightVisibility:half];
+        auto dim = center(dielectric);
+        Check(R(dim) < R(d) && R(dim) > 0 && R(center(metal)) < R(m) &&
+                  center(unlit) == ul, "IBL-only visibility");
+        [h.draw setSkyVisibilityVolume:half];
+        Check(R(center(dielectric)) < R(dim), "independent ambient and IBL fields");
+        [h.draw setSkyVisibilityVolume:{}];
+        Check(center(dielectric) == dim, "clearing AO changed IBL visibility");
+        for (size_t n : {0u, 7u}) {
+          bool rejected = false;
+          try {
+            uint8_t data[8]{};
+            alloy3d::metal::CreateVisibilityVolume3D(device, volume, {data,n});
+          } catch (const std::invalid_argument &) { rejected = true; }
+          Check(rejected && center(dielectric) == dim, "invalid prepared volume");
+        }
+        [h.draw setSkyVisibilityVolume:half];
+        [h.draw setImageBasedLightVisibility:{}];
+        half.reset();
+        Check(center(dielectric) == dim, "released handle invalidated bound AO");
+        [h.draw setSkyVisibilityVolume:{}];
+        Check(center(dielectric) == d && center(metal) == m, "unbind prepared volumes");
+        // One surface spans the inside and outside of the field. The side
+        // outside it stays byte-identical in the very same draw.
+        auto open = pixels(dielectric);
+        volume.origin.x = 0;
+        volume.strength = 1;
+        uint8_t black[8]{};
+        auto room = alloy3d::metal::CreateVisibilityVolume3D(device, volume, black);
+        [h.draw setImageBasedLightVisibility:room];
+        auto split = pixels(dielectric);
+        size_t inside = 0, outside = 0;
+        for (size_t i = 0; i < split.size(); ++i) {
+          if (i % 256 < 128) {
+            Check(open[i] == split[i], "IBL field leaked across its boundary");
+            outside += R(open[i]) > 10;
+          } else {
+            inside += R(open[i]) > 10 && !R(split[i]);
+          }
+        }
+        Check(inside > 100 && outside > 100, "IBL field does not vary across a surface");
+        [h.draw setImageBasedLightVisibility:{}];
         std::string emissionError;
         auto emissionProbe =
             [h.draw createModelShader:"float3 alloy3dShade(ModelSurface "

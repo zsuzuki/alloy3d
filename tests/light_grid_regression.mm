@@ -141,6 +141,13 @@ try
                      mask |= 1u << face;
                      return true;
                    });
+      if (settings.pointShadowCount == 1 && frame.shadowedLights)
+      {
+        auto &chosen = lights[lights[0].shadow.x ? 0 : 2];
+        Check(simd_all(frame.nearestPointShadow.xyz == chosen.position.xyz) &&
+                  frame.nearestPointShadow.w == chosen.direction.w,
+              "per-frame point shadow statistics");
+      }
       return mask;
     };
     Check(faces(1, 2) == 63 && faces(1, 2) == 0, "cache warmup");
@@ -150,6 +157,19 @@ try
     Check(faces(2, -2) == 3, "invalidate old and new faces");
     Check(faces(0, 0) == 2 && faces(0, 0) == 0, "removed caster");
     Check(faces(0, 0, 16.1f) == 0 && faces(0, 0, 30) == 63, "shadow selection hysteresis");
+    settings.pointShadowFadeWidth = .32f;
+    Check(faces(0, 0, 17) == 0 && lights[2].direction.w == 1, "full shadow before handover");
+    Check(faces(0, 0, 16.08f) == 0 && std::abs(lights[2].direction.w - .5f) < .001f,
+          "fade on a cached frame");
+    Check(faces(0, 0, 16) == 63 && lights[0].direction.w == 0 && !lights[2].shadow.x,
+          "invisible handover with just one shadow slot");
+    Check(faces(0, 0, 15.92f) == 0 && std::abs(lights[0].direction.w - .5f) < .001f &&
+              faces(0, 0, 15) == 0 && lights[0].direction.w == 1,
+          "fade in and restore full opacity");
+    settings.pointShadowCount = 2;
+    faces(0, 0, 16);
+    Check(lights[0].direction.w == 1 && lights[2].direction.w == 1,
+          "no unshadowed competitor");
     lights[1].position.w = -1;
     lights[1].color      = {1, 1, 1, 1};
     update();

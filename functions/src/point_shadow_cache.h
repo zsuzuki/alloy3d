@@ -2,6 +2,7 @@
 #include "light_grid.h"
 #include <alloy3d/visibility.h>
 #include <array>
+#include <cmath>
 #include <span>
 
 namespace alloy3d::metal
@@ -109,13 +110,14 @@ public:
           simd_all(simd_abs(l.position.xyz) < 16777216.f))
       {
         float distance = simd_distance_squared(l.position.xyz, eye);
-        // Prefer an existing slot when the camera is close to a selection boundary.
-        for (auto p : slots_)
-          if (simd_all(p == l.position))
-          {
-            distance *= .81f;
-            break;
-          }
+        // A faded handover must switch at the actual distance tie.
+        if (!settings.pointShadowFadeWidth)
+          for (auto p : slots_)
+            if (simd_all(p == l.position))
+            {
+              distance *= .81f;
+              break;
+            }
         candidates.emplace_back(distance, i);
       }
     }
@@ -125,7 +127,8 @@ public:
       clear();
       return true;
     }
-    std::partial_sort(candidates.begin(), candidates.begin() + count, candidates.end());
+    const bool fade = settings.pointShadowFadeWidth > 0 && count < candidates.size();
+    std::partial_sort(candidates.begin(), candidates.begin() + count + fade, candidates.end());
     stats.shadowedLights = count;
     if (!depth_ || depth_.width != settings.shadowResolution ||
         depth_.arrayLength != settings.pointShadowCount * 6)
@@ -170,6 +173,18 @@ public:
       }
       auto       &light     = lights[candidates[assignment[k]].second];
       const auto  pos       = light.position.xyz;
+      // The cone axis is zero on point lights. Keep this factor in the
+      // unused cone scale, including on frames reusing all six faces.
+      light.direction.w = 1;
+      if (fade)
+      {
+        const float gap = std::sqrt(candidates[count].first) -
+                          std::sqrt(candidates[assignment[k]].first);
+        const float t = std::clamp(gap / settings.pointShadowFadeWidth, 0.f, 1.f);
+        light.direction.w = t * t * (3.f - 2.f * t);
+      }
+      if (!assignment[k])
+        stats.nearestPointShadow = simd_make_float4(pos, light.direction.w);
       const float farPlane  = 1.f / light.position.w;
       const float nearPlane = std::min(.03f, .1f * farPlane);
       bool        refresh   = redraw_ || !simd_all(slots_[k] == light.position);
