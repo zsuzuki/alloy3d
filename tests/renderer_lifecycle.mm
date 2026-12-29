@@ -22,6 +22,55 @@
 }
 @end
 
+@interface TestOverlay : NSObject <Alloy3DRenderOverlay>
+@property(nonatomic) NSUInteger calls;
+@end
+@implementation TestOverlay
+- (void)encodeOverlay:(id<MTLRenderCommandEncoder>)encoder size:(CGSize)pixels
+{
+  if (!encoder || !CGSizeEqualToSize(pixels, CGSizeMake(72, 48)))
+    throw std::runtime_error("overlay must use the actual color attachment");
+  [encoder pushDebugGroup:@"TestOverlay"];
+  [encoder popDebugGroup];
+  ++_calls;
+}
+@end
+
+// Pass a size distinct from the view. Missing drawables and subsequent calls
+// through the original API must never invoke a previous frame's overlay.
+static void checkOverlay(Renderer *renderer, NoDrawableView *view)
+{
+  auto overlay = [[TestOverlay alloc] init];
+  if ([renderer drawInMTKView:view offscreen:nil overlay:overlay] || overlay.calls)
+    throw std::runtime_error("overlay encoded without a drawable");
+  auto texture = [&](MTLPixelFormat format)
+  {
+    auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                width:72
+                                                               height:48
+                                                            mipmapped:NO];
+    d.usage       = MTLTextureUsageRenderTarget;
+    d.storageMode = MTLStorageModePrivate;
+    return [view.device newTextureWithDescriptor:d];
+  };
+  auto color = texture(view.colorPixelFormat);
+  auto depth = texture(view.depthStencilPixelFormat);
+  auto pass  = [MTLRenderPassDescriptor renderPassDescriptor];
+  pass.colorAttachments[0].texture     = color;
+  pass.colorAttachments[0].loadAction  = MTLLoadActionClear;
+  pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+  pass.depthAttachment.texture         = depth;
+  pass.depthAttachment.loadAction      = MTLLoadActionClear;
+  pass.stencilAttachment.texture       = depth;
+  pass.stencilAttachment.loadAction    = MTLLoadActionClear;
+  if (![renderer drawInMTKView:view offscreen:pass overlay:overlay] || overlay.calls != 1 ||
+      ![renderer drawInMTKView:view offscreen:pass] || overlay.calls != 1)
+    throw std::runtime_error("overlay must run once, only on the requested frame");
+  [depth release];
+  [color release];
+  [overlay release];
+}
+
 class LifecycleLoop final : public alloy3d::ApplicationLoop
 {
 public:
@@ -225,6 +274,8 @@ int main(int argc, char **argv)
       surface.sampleCount = view.sampleCount;
       surface.delegate = renderer;
       loop.expectNoDrawable = false;
+      if (frames == 3 && view.sampleCount == 1)
+        checkOverlay(renderer, view);
       for (int frame = 0; frame < frames; ++frame)
         [surface draw];
       loop.expectNoDrawable = true;

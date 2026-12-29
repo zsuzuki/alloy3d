@@ -883,6 +883,13 @@ public:
 
 - (BOOL)drawInMTKView:(MTKView *)view offscreen:(MTLRenderPassDescriptor *)pass
 {
+  return [self drawInMTKView:view offscreen:pass overlay:nil];
+}
+
+- (BOOL)drawInMTKView:(MTKView *)view
+            offscreen:(MTLRenderPassDescriptor *)pass
+              overlay:(id<Alloy3DRenderOverlay>)overlay
+{
   using alloy3d::internal::profileNow;
   auto profile=profiler_;
   auto row=profile?std::make_shared<alloy3d::internal::FrameProfile>():nullptr;
@@ -1044,7 +1051,11 @@ public:
     [renderEncoder setCullMode:MTLCullModeNone];
     [draw2d_ render:renderEncoder];
 
-    // Game Render End
+    if (overlay)
+    {
+      auto target = renderPassDescriptor.colorAttachments[0].texture;
+      [overlay encodeOverlay:renderEncoder size:CGSizeMake(target.width, target.height)];
+    }
 
     [renderEncoder endEncoding];
     if (drawable)
