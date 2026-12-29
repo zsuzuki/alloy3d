@@ -1,5 +1,6 @@
-"""Optional KazamidaiWalk 0.3.1 adapter for display_check.py. Only write under build/."""
+"""Optional KazamidaiWalk 0.3.1/0.16 adapter for display_check.py. Only write under build/."""
 import json
+import os
 import shutil
 import subprocess
 
@@ -38,7 +39,12 @@ def instrument(name, text):
             ('floor,models,animated', 'floor,models,animated,deadline_ms'),
             ('<< r.animated <<', "<< r.animated << ',' << r.deadline * 1000 <<")],
     }
+    # Recent hosts already record both display-link timestamps.
+    if name == 'FrameTrace.hpp' and 'deadline_ms' in text:
+        return text
     for old, new in edits.get(name, []):
+        if old == 'row->supplied = true;' and '_view.update.targetTimestamp' in text:
+            continue
         if text.count(old) != 1:
             raise ValueError(f'散策の計測箇所が変わっています。{name} の {old} を確認してください')
         text = text.replace(old, new)
@@ -51,7 +57,11 @@ def prepare(root, work, walk, log):
     for path in [walk/'City/catalog.json', walk/'art/title.png', model/'native/auto_loop.hpp']:
         if not path.is_file():
             raise ValueError(f'{path} がありません。単色描画だけなら --quick で実行できます')
-    source, build = work/'walk', work/'native'
+    # xcrun metal also reads the environment. Keep the new build separate
+    # from cached metallibs compiled for the local SDK's default target.
+    source, build = work/'walk', work/'native-27.0'
+    env = dict(os.environ, MACOSX_DEPLOYMENT_TARGET='27.0')
+    metal_hud = (walk/'src/Hud.metal').is_file()
     (source/'src').mkdir(parents=True, exist_ok=True)
     (source/'tests').mkdir(exist_ok=True)
     for path in [walk/'CMakeLists.txt', walk/'tests/audio.mm', walk/'tests/core.cpp', *(walk/'src').glob('*')]:
@@ -67,13 +77,16 @@ def prepare(root, work, walk, log):
     (resources/'shaders').mkdir(parents=True, exist_ok=True)
     with log.open('w') as stream:
         def run(*args):
-            subprocess.run(args, stdout=stream, stderr=subprocess.STDOUT, check=True)
+            subprocess.run(args, stdout=stream, stderr=subprocess.STDOUT, check=True, env=env)
         run('cmake', '-S', source, '-B', build, '-DCMAKE_BUILD_TYPE=Release',
-            '-DCMAKE_OSX_DEPLOYMENT_TARGET=27.0', f'-DALLOY3D_ROOT={root}', f'-DALLOYMODEL_ROOT={model}')
+            '-DCMAKE_OSX_DEPLOYMENT_TARGET=27.0', f'-DALLOY3D_ROOT={root}', f'-DALLOYMODEL_ROOT={model}',
+            *(['-DWALK_METAL_HUD=ON'] if metal_hud else []))
         run('cmake', '--build', build, '--target', 'KazamidaiWalk', '-j', '8')
         shutil.copy(walk/'Info.plist', contents)
         shutil.copy(walk/'art/title.png', resources)
         shutil.copy(build/'engine/shaders/shaders.metallib', resources/'shaders')
+        if metal_hud:
+            shutil.copy(build/'hud.metallib', resources/'shaders')
         shutil.copy(build/'KazamidaiWalk', exe)
         run('codesign', '--force', '--sign', '-', contents.parent)
     return exe
