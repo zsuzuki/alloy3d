@@ -75,7 +75,7 @@ try
        "[--detail] [--no-normal-map]\n"
        "          [--near-mm distance] [--flicker] [--strict]\n"
        "          [--highlight-overlap group [--overlap-hit index] [--overlap-xray]]\n"
-       "          [--lighting standard|glb|both] [--lights all|none|N] [--link-emitters] "
+       "          [--lighting standard|glb|both|studio] [--lights all|none|N] [--link-emitters] "
        "[--ambient 0..1]\n"
        "          [--hdr] [--exposure 0..16] [--eye x,y,z --target x,y,z] [--size WxH]\n"
        "          [--also-view x,y,z tx,ty,tz new.png]...\n"
@@ -295,18 +295,28 @@ try
 
   if (!lighting)
     lighting = game ? @"both" : @"standard";
-  if ((overrideGrid && !game) || (game && [lighting isEqual:@"standard"]))
+  auto preset = [@[ @"standard", @"glb", @"both", @"studio" ] indexOfObject:lighting];
+  if (preset == NSNotFound)
+    return fail(usage, 2);
+  scene.preset = Lighting(preset);
+  if (scene.studio())
+  {
+    if (game || hasAmbient)
+      return fail(@"studio は固定の環境光を使うため --ambient、--game-lights、--open-world "
+                  @"は併用できません。",
+                  2);
+    scene.hdr     = true;
+    scene.ambient = 0;
+  }
+  if ((overrideGrid && !game) || (game && !scene.glbLights()))
     return fail(usage, 2);
   if (game)
   {
     scene.lighting = settings;
     scene.hdr      = true;
   }
-  scene.standardLight = [lighting isEqual:@"standard"] || [lighting isEqual:@"both"];
-  scene.glbLights     = [lighting isEqual:@"glb"] || [lighting isEqual:@"both"];
   scene.fixedCamera   = hasEye && hasTarget;
-  if ((!scene.standardLight && !scene.glbLights) || hasEye != hasTarget ||
-      (!scene.standardLight && scene.shadows) ||
+  if (hasEye != hasTarget || (!scene.standardLight() && scene.shadows) ||
       (scene.fixedCamera && (scene.ortho || direction || zoom != 1 ||
                              !(simd_length(simd_cross(scene.targetPoint - scene.eye,
                                                       simd_make_float3(0, 1, 0))) > 1e-6f))))
@@ -323,7 +333,7 @@ try
       [paths addObject:v.path.stringByStandardizingPath];
     }
   }
-  if (!scene.standardLight && !hasAmbient)
+  if (!scene.standardLight() && !hasAmbient)
     scene.ambient = 0;
 
   auto device = MTLCreateSystemDefaultDevice();
@@ -468,6 +478,7 @@ try
     [report addEntriesFromDictionary:@{
       @"lighting" : @{
         @"mode" : lighting,
+        @"ibl" : @(scene.studio()),
         @"link_emitters" : @(linkEmitters),
         @"ambient" : @(scene.ambient),
         @"hdr" : @(scene.hdr),
@@ -515,7 +526,7 @@ try
       @"mode" : mode,
       @"orthographic" : @(scene.ortho),
       @"shadows" : @(scene.shadows),
-      @"detail" : @(scene.detail),
+      @"detail" : @(scene.materialDetail()),
       @"normal_map" : @(scene.normalMap),
       @"color_draws" : @(scene.draw.modelDrawCallCount),
       @"shadow_draws" : @(scene.draw.shadowDrawCallCount),

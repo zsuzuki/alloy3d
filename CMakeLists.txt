@@ -174,8 +174,18 @@ if(ALLOY3D_BUILD_OPEN_WORLD)
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_BINARY_DIR}/shaders/shaders.metallib" "$<TARGET_BUNDLE_DIR:alloy3d_open_world>/Contents/Resources/shaders/shaders.metallib")
 endif()
 
+if(ALLOY3D_BUILD_GLB_CHECKER OR ALLOY3D_BUILD_TESTS)
+  add_executable(alloy3d_bake_ibl tools/bake_ibl.cpp)
+endif()
+
 if(ALLOY3D_BUILD_GLB_CHECKER)
+  set(CHECKER_STUDIO "${CMAKE_CURRENT_BINARY_DIR}/studio.ibl")
+  add_custom_command(OUTPUT "${CHECKER_STUDIO}"
+    COMMAND alloy3d_bake_ibl "${CHECKER_STUDIO}" studio 128
+    DEPENDS alloy3d_bake_ibl VERBATIM)
+  set_source_files_properties("${CHECKER_STUDIO}" PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
   add_executable(alloy3d_glb_checker MACOSX_BUNDLE
+    "${CHECKER_STUDIO}"
     samples/glb_checker/main.mm samples/glb_checker/scene.mm samples/glb_checker/check.mm
     samples/glb_checker/overlaps.mm samples/glb_checker/highlight.mm)
   target_compile_options(alloy3d_glb_checker PRIVATE -fobjc-arc)

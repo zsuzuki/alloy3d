@@ -23,6 +23,20 @@ NSString *Scene::initialize(MTKView *view)
       [[Draw3D alloc] initWithMetalKitView:view
                                  shaderlib:library
                                colorFormat:hdr ? MTLPixelFormatRGBA16Float : view.colorPixelFormat];
+  if (studio())
+  {
+    try
+    {
+      // The softboxes provide dielectric highlights too. Adding Blinn-Phong
+      // would leave a hard light boundary on rough, dark materials.
+      [draw setImageBasedLight:alloy3d::ImageBasedLight3D{true, "studio.ibl"}];
+    }
+    catch (const std::exception &e)
+    {
+      return
+          [NSString stringWithFormat:@"スタジオ照明 (studio.ibl) を読み込めません。%s", e.what()];
+    }
+  }
   if (hdr)
   {
     post = std::make_unique<alloy3d::metal::PostProcess>(view.device,
@@ -387,10 +401,13 @@ id<MTLCommandBuffer> Scene::encode(MTLRenderPassDescriptor *pass, float shift)
     return nil;
   [draw beginFrame];
   [draw setModelLighting:lighting];
-  [draw setLightDirection:simd_make_float3(-sinf(light), -.8f, -cosf(light))
+  const float angle = studio() ? defaultLight : light;
+  [draw setLightDirection:simd_make_float3(-sinf(angle), -.8f, -cosf(angle))
                   ambient:ambient
-                  diffuse:standardLight ? .82f : 0.f];
-  if (glbLights)
+                  diffuse:studio()          ? .55f
+                          : standardLight() ? .82f
+                                            : 0.f];
+  if (glbLights())
     [draw submitModelLights:model
                    position:-pivot
                    rotation:simd_make_float3(0)
@@ -400,7 +417,7 @@ id<MTLCommandBuffer> Scene::encode(MTLRenderPassDescriptor *pass, float shift)
   simd_float3 extent = std::max(1e-5f, simd_length(half)) * 1.2f;
   shadow.bounds      = {offset - extent, offset + extent};
   [draw setDirectionalShadow:shadow];
-  [draw setModelMaterialDetail:alloy3d::ModelMaterialDetail3D{detail}];
+  [draw setModelMaterialDetail:alloy3d::ModelMaterialDetail3D{materialDetail()}];
   [draw setModelNormalMapping:alloy3d::ModelNormalMapping3D{normalMap ? 1.f : 0.f}];
   [draw setModelShader:mode == Lit ? nullptr : diagnostic
             parameters:simd_make_float4(float(mode), 0, 0, 0)];

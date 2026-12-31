@@ -45,6 +45,8 @@ with tempfile.TemporaryDirectory() as directory:
     report = run(cube, "--clip", "1", "--time", "0.4", "--shadows", "--png", png)
     assert report["clips"][1]["name"] == "BackJump" and report["clip"] == 1
     assert report["shadow_draws"] > 0
+    assert report["lighting"]["mode"] == "standard" and not report["lighting"]["ibl"]
+    assert not report["detail"] and not report["lighting"]["hdr"]
     pixels(png)
     # The first view retains its strict checks. The others share the same loaded pose.
     fixed = ["--eye", "1,2,4", "--target", "0,0,0"]
@@ -91,6 +93,33 @@ def write_glb(path, doc, vertices):
     path.write_bytes(struct.pack("<4sIII4s", b"glTF", 2, 28 + len(data) + len(vertices),
                                  len(data), b"JSON") + data +
                      struct.pack("<I4s", len(vertices), b"BIN\0") + vertices)
+
+
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    studio = ["--lighting", "studio", "--view", "front", "--ortho"]
+    for flag in (["--ambient", ".3"], ["--game-lights"], ["--open-world"]):
+        run(cube, *studio, *flag, expected=2)
+
+    # Same sphere and base color. A dark dielectric must reflect the softboxes
+    # even without metallic direct highlights. Roughness should blur them.
+    sphere = (Path(assets) / "tests/highlights/sphere.glb").read_bytes()
+    length, = struct.unpack_from("<I", sphere, 12)
+    doc = json.loads(sphere[20:20+length])
+    material = doc["materials"][0]["pbrMetallicRoughness"]
+    for metal in (0, 1):
+        counts = []
+        for roughness in (.09, .85):
+            material.update(baseColorFactor=[.08, .08, .08, 1], metallicFactor=metal,
+                            roughnessFactor=roughness)
+            path = root / f"sphere-{metal}-{roughness}.glb"
+            write_glb(path, doc, sphere[28+length:])
+            out = path.with_suffix(".png")
+            report = run(path, *studio, "--png", out)
+            light = report["lighting"]
+            assert light["mode"] == "studio" and light["ibl"] and light["hdr"] and report["detail"]
+            counts.append(sum(min(pixel) > 115 for pixel in pixels(out)))
+        assert counts[0] > counts[1] + 100, (metal, counts)
 
 
 def fixture(path, lights, references, *, blocker=False, switch=False):
@@ -142,6 +171,7 @@ with tempfile.TemporaryDirectory() as directory:
         assert report["lighting"]["used_lights"] == int(name != "off")
         images[name] = pixels(out)
     assert images["short"] == images["off"]
+    assert run(fixture_path, *studio)["lighting"]["submitted_lights"] == 0
     def brightness(name):
         return sum(sum(rgb) for rgb in images[name])
     assert brightness("off") < brightness("spot") < brightness("point") < brightness("sun")

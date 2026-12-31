@@ -244,11 +244,12 @@ static constexpr CGFloat Panel = 324;
 
   linkEmitters = [self toggle:@"発光を連動" x:168 y:532];
   [self heading:@"照明" y:568];
-  lightingMode = [self popup:@[ @"標準", @"GLB のみ · HDR", @"併用 · HDR" ]
+  lightingMode = [self popup:@[ @"標準", @"GLB のみ · HDR", @"併用 · HDR", @"スタジオ · HDR" ]
                       action:@selector(settings:)
                            x:16
                            y:590
                            w:155];
+  lightingMode.toolTip = @"スタジオは固定照明と環境マップで金属・粗さ・ツヤを確認できます。";
   cellLimit    = [self popup:@[
     @"全体 64 灯",
     @"区画 8 灯",
@@ -626,10 +627,10 @@ static constexpr CGFloat Panel = 324;
 - (void)selectLamp:(id)sender
 {
   const bool hasLights = scene.model && ![scene.model lights].empty();
-  cellLimit.enabled    = scene.glbLights;
+  cellLimit.enabled    = scene.glbLights();
   pointLimit.enabled   = scene.lighting.gridEnabled;
   lamps.enabled = debugLight.enabled = hasLights;
-  lampOn.enabled = allOn.enabled = allOff.enabled = hasLights && scene.glbLights;
+  lampOn.enabled = allOn.enabled = allOff.enabled = hasLights && scene.glbLights();
   linkEmitters.enabled = scene.model && ![scene.model lightSwitches].empty();
   lampOn.state         = hasLights && [scene.model lightMultipliers][lamps.indexOfSelectedItem] > 0;
   scene.debugLight     = hasLights && debugLight.state ? lamps.indexOfSelectedItem : -1;
@@ -667,15 +668,17 @@ static constexpr CGFloat Panel = 324;
     [self syncEmitters];
   if (sender == lightingMode)
   {
-    const auto index = lightingMode.indexOfSelectedItem;
-    const bool hdr   = index != 0;
-    if (hdr != scene.hdr)
+    const auto preset = Lighting(lightingMode.indexOfSelectedItem);
+    const bool hdr    = preset != Lighting::Standard;
+    const bool studio = preset == Lighting::Studio;
+    if (hdr != scene.hdr || studio != scene.studio())
     {
       Scene next{};
-      next.hdr = hdr;
+      next.hdr    = hdr;
+      next.preset = preset;
       if (auto error = next.initialize(stage))
       {
-        [lightingMode selectItemAtIndex:scene.glbLights ? (scene.standardLight ? 2 : 1) : 0];
+        [lightingMode selectItemAtIndex:NSInteger(scene.preset)];
         [self error:error];
         return;
       }
@@ -691,22 +694,25 @@ static constexpr CGFloat Panel = 324;
       for (int i = 0; i < 3; ++i)
         dispatch_semaphore_signal(slots);
     }
-    scene.glbLights     = hdr;
-    scene.standardLight = index != 1;
-    ambient.floatValue  = scene.standardLight ? .32f : 0.f;
+    scene.preset       = preset;
+    ambient.floatValue = scene.standardLight() && !studio ? .32f : 0.f;
+    ambient.enabled = detail.enabled = !studio;
+    detail.state                     = scene.materialDetail();
+    light.floatValue                 = studio ? Scene::defaultLight : scene.light;
   }
   constexpr unsigned limits[] = {0, 8, 12, 16, 24, 32, 16};
   const auto         index    = cellLimit.indexOfSelectedItem;
   const auto         limit    = limits[index];
   scene.lighting              = {};
-  if (scene.glbLights && limit)
+  if (scene.glbLights() && limit)
   {
     scene.lighting =
         index == 6 ? alloy3d::ModelLighting3D::OpenWorld() : alloy3d::ModelLighting3D::Game();
     scene.lighting.lightsPerCell    = limit;
     scene.lighting.pointShadowCount = pointLimit.indexOfSelectedItem;
   }
-  shadow.enabled = light.enabled = scene.standardLight;
+  shadow.enabled                 = scene.standardLight();
+  light.enabled                  = scene.standardLight() && !scene.studio();
   scene.ambient                  = ambient.floatValue;
   [self selectLamp:nil];
   if (sender == walk)
@@ -729,8 +735,11 @@ static constexpr CGFloat Panel = 324;
   scene.grid       = grid.state;
   scene.shadows    = shadow.enabled && shadow.state;
   scene.normalMap  = normalMap.state;
-  scene.detail     = detail.state;
-  scene.light      = light.floatValue;
+  if (!scene.studio())
+  {
+    scene.detail = detail.state;
+    scene.light  = light.floatValue;
+  }
   scene.background = backgrounds.indexOfSelectedItem == 0   ? MTLClearColorMake(.032, .043, .062, 1)
                      : backgrounds.indexOfSelectedItem == 1 ? MTLClearColorMake(.85, .85, .85, 1)
                                                             : MTLClearColorMake(0, 0, 0, 1);

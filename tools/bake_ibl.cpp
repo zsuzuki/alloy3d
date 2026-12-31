@@ -55,7 +55,30 @@ V face(int f, float u, float v) {
   }
 }
 std::string mode;
+// A neutral cyclorama with a dark horizon band and three softboxes.
+// Project onto each panel so polished surfaces reflect distinct edges.
+V studio(V n) {
+  auto panel = [&](V direction, float width, float height) {
+    V axis = norm(direction);
+    float z = dot(n, axis);
+    if (z <= 0)
+      return 0.f;
+    V right = norm(cross({0, 1, 0}, axis));
+    float x = std::abs(dot(n, right)) / (width * z);
+    float y = std::abs(dot(n, cross(axis, right))) / (height * z);
+    float t = std::clamp((1.f - std::max(x, y)) * 8.f, 0.f, 1.f);
+    return t * t * (3.f - 2.f * t);
+  };
+  float value = .045f + .25f * std::max(n.y, 0.f) +
+                .14f * std::clamp(-n.y * 4.f, 0.f, 1.f) +
+                3.4f * panel({-.85f, .82f, 1}, .58f, .35f) +
+                1.8f * panel({1, .24f, .28f}, .16f, .72f) +
+                2.8f * panel({-.2f, .65f, -1}, .85f, .19f);
+  return {value, value, value};
+}
 V env(V n) {
+  if (mode == "studio")
+    return studio(n);
   if (mode == "white")
     return {1, 1, 1};
   if (mode == "red")
@@ -86,10 +109,10 @@ int main(int argc, char **argv) {
   try {
     if (argc < 3)
       throw std::runtime_error("usage: bake_ibl output.ibl "
-                               "neon|white|red|black|directional [face-size]");
+                               "neon|studio|white|red|black|directional [face-size]");
     mode = argv[2];
     if (mode != "neon" && mode != "white" && mode != "red" && mode != "black" &&
-        mode != "directional")
+        mode != "directional" && mode != "studio")
       throw std::runtime_error("unknown environment");
     uint32_t size = argc > 3 ? std::stoul(argv[3]) : 128;
     if (size < 4 || size > 256 || (size & (size - 1)))

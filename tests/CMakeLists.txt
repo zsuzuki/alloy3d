@@ -444,7 +444,6 @@ add_dependencies(alloy3d_open_world_navigation alloy3d_open_world_assets)
 add_test(NAME open_world_navigation COMMAND alloy3d_open_world_navigation ${OPEN_WORLD_ASSETS})
 set_tests_properties(open_world_navigation PROPERTIES TIMEOUT 20)
 
-add_executable(alloy3d_bake_ibl ../tools/bake_ibl.cpp)
 set(IBL_FIXTURES "${CMAKE_BINARY_DIR}/ibl-fixtures")
 add_custom_command(OUTPUT "${IBL_FIXTURES}/white.ibl" "${IBL_FIXTURES}/red.ibl" "${IBL_FIXTURES}/directional.ibl"
  COMMAND ${CMAKE_COMMAND} -E make_directory "${IBL_FIXTURES}"

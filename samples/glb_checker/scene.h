@@ -21,6 +21,14 @@ enum Mode
   UV,
   Wire
 };
+enum class Lighting : NSInteger
+{
+  Standard,
+  GLB,
+  Both,
+  Studio
+};
+
 struct Highlight
 {
   NSInteger                  group = -1, hit = -1;
@@ -42,16 +50,22 @@ struct Scene
   NSString               *path;
   NSDictionary           *info;
   alloy3d::Bounds3D       bounds, framing; // Preserve camera scale and pivot on reload.
-  float                   yaw = .55f, pitch = .25f, zoom = 1, light = .65f;
+  static constexpr float  defaultLight = .65f;
+  float                   yaw = .55f, pitch = .25f, zoom = 1, light = defaultLight;
   simd_float2             pan  = {};
   Mode                    mode = Lit;
-  bool                    standardLight = true, glbLights = false, hdr = false, fixedCamera = false;
+  Lighting                preset = Lighting::Standard;
+  bool                    hdr = false, fixedCamera = false;
   float                   ambient = .32f, exposure = 1;
   alloy3d::ModelLighting3D                     lighting;
   NSUInteger                                   postPage = 0;
   simd_float3                                  eye{}, targetPoint{};
   std::unique_ptr<alloy3d::metal::PostProcess> post;
   bool ortho = false, grid = false, box = false, shadows = false, normalMap = true, detail = false;
+  bool          studio() const { return preset == Lighting::Studio; }
+  bool          standardLight() const { return preset != Lighting::GLB; }
+  bool          glbLights() const { return preset == Lighting::GLB || preset == Lighting::Both; }
+  bool          materialDetail() const { return studio() || detail; }
   MTLClearColor background = MTLClearColorMake(.032, .043, .062, 1);
 
   double               nearMM = 0;
